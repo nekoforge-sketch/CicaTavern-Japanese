@@ -7,6 +7,7 @@ import { lstat, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises
 import path from 'node:path'
 import { createLocks, httpError, readJsonFile, writeJson } from './store.mjs'
 import { imageKind } from './appearance.mjs'
+import { actorAt, fixedActor } from './actor-history.mjs'
 import { msg } from './i18n.mjs'
 
 const VALID_ID = /^[a-z0-9_-]{1,64}$/i
@@ -111,27 +112,45 @@ function cleanSheets(raw) {
   return sheets
 }
 
+function relationValue(val) {
+  if (!val || typeof val !== 'object') return null
+  const impression = cleanText(val.impression, 180)
+  const bond = cleanText(val.bond, 30)
+  const attitude = cleanText(val.attitude, 30)
+  if (!impression && !bond && !attitude) return null
+  return {
+    label: cleanText(val.label, 40), bond, attitude, impression,
+    locked: Boolean(val.locked),
+    updatedAt: cleanText(val.updatedAt, 40) || new Date().toISOString().slice(0, 10),
+  }
+}
+
 function cleanRelations(raw) {
   if (!raw || typeof raw !== 'object') return {}
   const out = {}
   for (const [rawKey, val] of Object.entries(raw).slice(0, MAX_RELATIONS)) {
     const key = cleanText(rawKey, 64)
-    if (!key || !val || typeof val !== 'object') continue
-    const impression = cleanText(val.impression, 180)
-    const bond = cleanText(val.bond, 30)
-    const attitude = cleanText(val.attitude, 30)
-    const label = cleanText(val.label, 40)
-    if (!impression && !bond && !attitude) continue
-    out[key] = {
-      label,
-      bond,
-      attitude,
-      impression,
-      locked: Boolean(val.locked),
-      updatedAt: cleanText(val.updatedAt, 40) || new Date().toISOString().slice(0, 10),
+    const rel = relationValue(val)
+    if (!key || !rel) continue
+    if (VALID_ID.test(val.originId ?? '')) {
+      rel.originId = val.originId
+      if (val.base) rel.base = relationValue(val.base)
     }
+    out[key] = rel
   }
   return out
+}
+
+function chronicleSource(item) {
+  if (!VALID_ID.test(item.sourceChatId ?? '') || !VALID_ID.test(item.sourceNodeId ?? '')) return {}
+  const source = { sourceChatId: item.sourceChatId, sourceNodeId: item.sourceNodeId }
+  if (VALID_ID.test(item.sourcePlayer ?? '') && VALID_ID.test(item.sourceProof ?? '')) {
+    source.sourcePlayer = item.sourcePlayer
+    source.sourceProof = item.sourceProof
+    source.share = ['player', 'public'].includes(item.share) ? item.share : 'branch'
+    if (item.relation) source.relation = relationValue(item.relation)
+  }
+  return source
 }
 
 export function cleanChronicle(list) {
@@ -143,7 +162,7 @@ export function cleanChronicle(list) {
       id: VALID_ID.test(String(item.id ?? '')) ? String(item.id) : randomBytes(6).toString('hex'),
       at: cleanText(item.at, 40) || new Date().toISOString().slice(0, 10),
       storyTitle: cleanText(item.storyTitle, 80),
-      ...(VALID_ID.test(item.sourceChatId ?? '') && VALID_ID.test(item.sourceNodeId ?? '') ? { sourceChatId: item.sourceChatId, sourceNodeId: item.sourceNodeId } : {}),
+      ...chronicleSource(item),
       summary: cleanText(item.summary, 1200),
       changes: cleanText(item.changes, 400),
       keywords: cleanStringList(item.keywords, 6, 24),
@@ -222,7 +241,7 @@ function frozenChronicleIds(actor) {
 /** Format an actor into a concise frozen system prompt block for `prompt.mjs`. */
 export function actorPromptBlock(actor, { roleLabel = '', isPlayer = false, playerKey = 'player', playerName = '', ruleSystem = 'all', castActors = [] } = {}) {
   if (!actor) return ''
-  const mode = MEMORY_MODES.has(actor.memoryMode) ? actor.memoryMode : 'balanced'
+  actor = fixedActor(actor)
   const treatAsPc = isPlayer || actor.kind === 'pc'
   const lines = [`【${roleLabel || (treatAsPc ? '玩家角色' : '参演人物')}：${actor.name}】`]
   if (actor.aliases?.length) lines.push(`别称：${actor.aliases.join('、')}`)
@@ -251,6 +270,12 @@ export function actorPromptBlock(actor, { roleLabel = '', isPlayer = false, play
     ].filter(Boolean)
     if (parts.length) lines.push(`RPG 面板：${parts.join(' | ')}`)
   }
+  return [...lines, ...actorHistoryLines(actor, { treatAsPc, playerKey, playerName, castActors })].join('\n')
+}
+
+function actorHistoryLines(actor, { treatAsPc, playerKey, playerName, castActors = [] }) {
+  const mode = MEMORY_MODES.has(actor.memoryMode) ? actor.memoryMode : 'balanced'
+  const lines = []
   const seenRelTargets = new Set()
   if (!treatAsPc) {
     const relKey = actor.relations?.[playerKey] ? playerKey : (actor.relations?.player ? 'player' : '')
@@ -285,7 +310,31 @@ export function actorPromptBlock(actor, { roleLabel = '', isPlayer = false, play
     }
     if (formatted.length) lines.push(`过往关键经历：\n${formatted.join('\n')}`)
   }
-  return lines.join('\n')
+  return lines
+}
+
+// Resolve the branch at send time, even after a fork, a rollback or a prefix rebuild.
+// This text must never become part of a saved prompt from which another branch can replay it.
+export function actorHistoryText(actors, scope, input, focus) {
+  const lines = []
+  const eligible = []
+  for (const actor of actors) {
+    if (actor.kind !== 'pc' && focus && !focus.has(actor.name)) continue
+    const view = actorAt(actor, scope)
+    const rel = view.relations[scope.player]
+    const scoped = {
+      ...view,
+      relations: rel?.originId ? { [scope.player]: rel } : {},
+      // In a group the player's private journal cannot stand in for an NPC's own evidence.
+      chronicle: view.chronicle.filter(row => row.sourceChatId && (!focus || actor.kind !== 'pc' || row.share === 'public')),
+    }
+    const details = actorHistoryLines(scoped, { treatAsPc: actor.kind === 'pc', playerKey: scope.player })
+    if (details.length) lines.push('【' + actor.name + '】', ...details)
+    eligible.push(scoped)
+  }
+  const older = recallActorMemories(eligible, input)
+  if (older) lines.push(older)
+  return lines.length ? '\n<人物经历>\n只供各自知情人自然承接，当前印象优先于早先的设定。\n' + lines.join('\n') + '\n</人物经历>' : ''
 }
 
 /**
@@ -636,7 +685,10 @@ export function createActors(root) {
     return withActor(id, async () => {
       await checkWriteAllowed(id)
       const actor = await get(id)
-      if (entry?.sourceChatId && entry.sourceNodeId && actor.chronicle?.some(row => row.sourceChatId === entry.sourceChatId && row.sourceNodeId === entry.sourceNodeId)) return actor
+      if (entry?.sourceChatId && entry.sourceNodeId && actor.chronicle?.some(row => row.sourceChatId === entry.sourceChatId && row.sourceNodeId === entry.sourceNodeId)) {
+        if (receipt) receipt.duplicate = true
+        return actor
+      }
       const nextSheets = structuredClone(actor.sheets ?? {})
       if (sheetDelta?.coc7 && nextSheets.coc7) {
         const d = sheetDelta.coc7
@@ -654,10 +706,17 @@ export function createActors(root) {
         nextSheets.native.statuses = mergeUniqueList(nextSheets.native.statuses, d.addStatuses, 20)
       }
       const nextRelations = structuredClone(actor.relations ?? {})
+      const candidateId = entry && typeof entry === 'object'
+        ? (VALID_ID.test(String(entry.id ?? '')) ? String(entry.id) : randomBytes(6).toString('hex'))
+        : ''
+      const entryWithId = candidateId ? { ...entry, id: candidateId } : entry
       if (relationUpdate && typeof relationUpdate === 'object') {
         const key = cleanText(relationUpdate.targetKey || 'player', 64) || 'player'
-        const prevRel = nextRelations[key]
-        if (!prevRel?.locked) {
+        const current = nextRelations[key]
+        const scoped = receipt?.scope && entryWithId?.sourcePlayer
+        const visible = scoped ? actorAt(actor, receipt.scope).relations : nextRelations
+        const prevRel = visible[key] ?? visible.player
+        if (!current?.locked && !prevRel?.locked) {
           const impression = cleanText(relationUpdate.impression, 180)
           const bond = cleanText(relationUpdate.bond, 30)
           const attitude = cleanText(relationUpdate.attitude, 30)
@@ -670,14 +729,16 @@ export function createActors(root) {
               locked: false,
               updatedAt: new Date().toISOString().slice(0, 10),
             }
+            if (scoped) {
+              entryWithId.relation = { ...nextRelations[key] }
+              nextRelations[key].originId = candidateId
+              const base = current?.originId ? current.base : current
+              if (base) nextRelations[key].base = base
+            }
           }
         }
       }
       const beforeChronicle = structuredClone(actor.chronicle ?? [])
-      const candidateId = entry && typeof entry === 'object'
-        ? (VALID_ID.test(String(entry.id ?? '')) ? String(entry.id) : randomBytes(6).toString('hex'))
-        : ''
-      const entryWithId = candidateId ? { ...entry, id: candidateId } : entry
       const stageOp = receipt && typeof receipt === 'object' && VALID_ID.test(String(receipt.stageOp ?? ''))
         ? String(receipt.stageOp)
         : ''

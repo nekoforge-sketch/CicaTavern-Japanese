@@ -4,6 +4,9 @@
 import { t } from '/i18n.js'
 import { comboBox } from '/menu.js'
 
+const historyScopeLabel = scope => scope === 'public' ? t`其他故事的所有主角（仅共享经历）`
+  : scope === 'player' ? t`同一主角的其他故事` : t`仅当前分支`
+
 const ACTIVE_PC_KEY = 'cicatavern:activePcId'
 const COLLAPSED_GROUPS_KEY = 'cicatavern:collapsedActorGroups'
 const UNGROUPED_KEY = '__ungrouped__'
@@ -1503,6 +1506,7 @@ export function initActors({ api, el, toast, guard, popMenu = null, setChat, ref
                   }),
                 ]),
               ]),
+              item.sourcePlayer ? el('small', { class: 'hint', text: historyScopeLabel(item.share) }) : null,
               el('p', { text: item.summary }),
               item.changes ? el('small', { class: 'hint', text: t`变化：${item.changes}` }) : null,
               item.keywords?.length ? el('div', { class: 'actor-effect-chips', style: 'margin-top:4px' }, item.keywords.map(k => el('span', { class: 'actor-alias-chip', text: k }))) : null,
@@ -2036,6 +2040,8 @@ export function initActors({ api, el, toast, guard, popMenu = null, setChat, ref
     const editors = results.map(item => {
       const check = el('input', { type: 'checkbox', checked: true })
       const pinned = el('input', { type: 'checkbox', checked: Boolean(item.pinned) })
+      const share = el('select', { class: 'settle-share' }, ['branch', 'player', 'public'].map(value =>
+        el('option', { value, text: historyScopeLabel(value) })))
       const summary = el('textarea', { rows: 2, text: item.summary ?? '' })
       const changes = el('input', { value: item.changes ?? '', placeholder: t`如：SAN -4，获得线索「古铜钥匙」` })
       const keywords = el('input', { value: (item.keywords ?? []).join('、'), placeholder: t`触发关键词（用于后续远期记忆召回，逗号隔开）` }) // i18n-ignore: list separator
@@ -2057,6 +2063,7 @@ export function initActors({ api, el, toast, guard, popMenu = null, setChat, ref
           el('label', { class: 'cast-check' }, [pinned, el('span', { text: t`置顶常驻` })]),
         ]),
         el('label', {}, [t`经历摘要`, summary]),
+        el('label', {}, [t`人物记忆沿用范围`, share]),
         el('div', { class: 'grid' }, [
           el('label', {}, [t`文字备注`, changes]),
           el('label', {}, [t`触发关键词（用于远期按需召回）`, keywords]),
@@ -2095,6 +2102,7 @@ export function initActors({ api, el, toast, guard, popMenu = null, setChat, ref
           keywords: parseList(keywords.value),
           importance: item.importance ?? 2,
           pinned: pinned.checked,
+          share: share.value,
           relation: item.kind !== 'pc' ? {
             bond: relBond.value.trim(),
             attitude: relAttitude.value.trim(),
@@ -2193,6 +2201,8 @@ export function initActors({ api, el, toast, guard, popMenu = null, setChat, ref
             const res = await api(`/api/chats/${encodeURIComponent(targetChatId)}/settle/apply`, {
               method: 'POST',
               body: {
+                sourceNodeId: data.sourceNodeId,
+                sourceRevision: data.sourceRevision,
                 storyTitle: data.storyTitle,
                 playerKey: data.playerKey,
                 playerName: data.playerName,
@@ -2208,7 +2218,7 @@ export function initActors({ api, el, toast, guard, popMenu = null, setChat, ref
             const parts = []
             if (res?.count) parts.push(t`${res.count} 张人物卡`)
             if (res?.worldCount) parts.push(t`${res.worldCount} 条世界书事纪`)
-            toast(parts.length ? t`已写回 ${parts.join(t`、`)}` : t`结算完成`)
+            toast(parts.length ? t`已写回 ${parts.join(t`、`)}` : res?.duplicate ? t`本轮已写回，不会重复添加` : t`结算完成`)
           }),
         }),
       ]),

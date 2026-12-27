@@ -7,6 +7,7 @@ import { createHash, createHmac, randomBytes, randomInt } from 'node:crypto'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
 import { settlementEvidence } from './turn-memory.mjs'
+import { actorAt, settlementSource } from './actor-history.mjs'
 import { createReadStream, createWriteStream, existsSync } from 'node:fs'
 import { copyFile, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { pipeline } from 'node:stream/promises'
@@ -3908,14 +3909,15 @@ export function createApp({ dataRoot, isolatedPreview = false, store: customStor
       const active = activePath(chat)
 
       const actorIds = [...new Set([...(chat.playerActorId ? [chat.playerActorId] : []), ...(chat.actorIds ?? [])])]
-      const [actors, card, allBooks] = await Promise.all([
+      const [participants, card, allBooks] = await Promise.all([
         store.actors.getMany(actorIds),
         store.getCard(chat.cardId).catch(() => null),
         store.listBooks(),
       ])
       const rulebook = chat.cardId !== DIRECT_CARD ? await rulebooks.read(chat.cardId).catch(() => null) : null
       const ruleSystem = chat.coc7 ? 'coc7' : (rulebook && rulesOn(rulebook) ? 'native' : 'story')
-      const tip = active.at(-1)
+      const { tip, revision, scope } = settlementSource(chat, active, participants)
+      const actors = participants.map(actor => actorAt(actor, scope))
       const nativeSheet = ruleSystem === 'native' ? sheetOf(rulebook, sheetOnPath(active), tip?.state ?? chat.nodes?.root?.state) : null
       const { byActor, transcript } = settlementEvidence(active, actors)
       const legacyViewpoint = !active.some(node => node.memoryViewpoint)
@@ -3965,6 +3967,7 @@ export function createApp({ dataRoot, isolatedPreview = false, store: customStor
       return {
         storyTitle: chat.title,
         sourceNodeId: tip?.id,
+        sourceRevision: revision,
         ruleSystem,
         playerKey,
         playerName,
@@ -4011,15 +4014,24 @@ export function createApp({ dataRoot, isolatedPreview = false, store: customStor
           .filter(ev => ev.content),
       }
     }],
-    ['POST', /^\/api\/chats\/([\w-]+)\/settle\/apply$/, async ([id], body) => {
+    ['POST', /^\/api\/chats\/([\w-]+)\/settle\/apply$/, ([id], body) => store.withChat(id, async () => {
+      // Selection, hiding and cast changes use the same lock. Validate all items before the first write.
       const chat = await store.getChat(id)
-      if (body?.sourceNodeId && activePath(chat).at(-1)?.id !== body.sourceNodeId) throw httpError(409, msg`对话分支已变化，请重新预览结算。`)
+      const playerKey = chat.playerActorId || 'player'
+      const playerName = chat.names?.user || '玩家'
+      const actors = await store.actors.getMany([chat.playerActorId, ...(chat.actorIds ?? [])].filter(Boolean))
+      const { tip, revision, scope } = settlementSource(chat, activePath(chat), actors)
+      const cast = new Map(actors.map(actor => [actor.id, actor]))
       const items = Array.isArray(body?.items) ? body.items : []
-      const playerKey = String(body?.playerKey || chat.playerActorId || 'player')
-      const playerName = String(body?.playerName || chat.names?.user || '玩家')
-      const updated = []
+      if (!tip || !scope.proofs.has(tip.id) || body?.sourceNodeId !== tip.id || body?.sourceRevision !== revision ||
+          body.playerKey !== playerKey || body.playerName !== playerName || items.some(item => !cast.has(item?.actorId))) {
+        throw httpError(409, msg`对话分支已变化，请重新预览结算。`)
+      }
+      // A receipt on the node outlives the capped chronicle, and covers non-actor worldbook writes too.
+      const applied = new Set(tip.settlement?.actors ?? [])
+      let count = 0
       for (const item of items) {
-        if (!item?.actorId || !String(item.summary ?? '').trim()) continue
+        if (applied.has(item.actorId) || !String(item.summary ?? '').trim()) continue
         const sheetDelta = {}
         const hasAddItems = Array.isArray(item.addItems) && item.addItems.length
         if (item.sanDelta || item.hpDelta || item.luckDelta || hasAddItems) {
@@ -4041,20 +4053,27 @@ export function createApp({ dataRoot, isolatedPreview = false, store: customStor
             addStatuses: item.addStatuses,
           }
         }
-        const relationUpdate = item.relation && (item.relation.impression || item.relation.bond || item.relation.attitude)
-          ? { targetKey: playerKey, label: playerName, ...item.relation }
+        const relationUpdate = cast.get(item.actorId).kind !== 'pc' && item.relation
+          ? { ...item.relation, targetKey: playerKey, label: playerName }
           : null
-        updated.push(await store.actors.appendChronicle(item.actorId, {
-          ...(body.sourceNodeId ? { sourceChatId: chat.forkedFrom?.storyId || chat.forkedFrom?.chatId || chat.id, sourceNodeId: body.sourceNodeId } : {}),
+        const receipt = { scope }
+        await store.actors.appendChronicle(item.actorId, {
+          sourceChatId: scope.story,
+          sourceNodeId: tip.id,
+          sourceProof: scope.proof,
+          sourcePlayer: scope.identity,
+          share: item.share,
           storyTitle: String(body?.storyTitle || chat.title || '').slice(0, 80),
           summary: String(item.summary).trim(),
           changes: String(item.changes ?? '').trim(),
           keywords: Array.isArray(item.keywords) ? item.keywords : [],
           importance: Number(item.importance) || 2,
           pinned: Boolean(item.pinned),
-        }, sheetDelta, relationUpdate))
+        }, sheetDelta, relationUpdate, receipt)
+        applied.add(item.actorId)
+        if (!receipt.duplicate) count++
       }
-      const worldEvents = (Array.isArray(body?.worldEvents) ? body.worldEvents : [])
+      const worldEvents = (!tip.settlement?.worldBookId && Array.isArray(body?.worldEvents) ? body.worldEvents : [])
         .map(ev => ({
           comment: String(ev?.comment ?? '').trim().slice(0, 60) || String(body?.storyTitle || chat.title || msg`剧终纪事`).slice(0, 40),
           keys: Array.isArray(ev?.keys) ? ev.keys.map(k => String(k).trim()).filter(Boolean).slice(0, 8) : [],
@@ -4091,8 +4110,13 @@ export function createApp({ dataRoot, isolatedPreview = false, store: customStor
           worldBookId = saved.id
         }
       }
-      return { ok: true, count: updated.length, worldCount, worldBookId, worldBookCreated }
-    }],
+      if (applied.size !== (tip.settlement?.actors?.length ?? 0) || worldCount) {
+        tip.settlement = { actors: [...applied], worldBookId: worldBookId || tip.settlement?.worldBookId || null }
+        await store.saveChat(chat, { keepTime: true })
+      }
+      const duplicate = !count && !worldCount && (applied.size > 0 || Boolean(tip.settlement?.worldBookId))
+      return { ok: true, count, worldCount, worldBookId, worldBookCreated, duplicate }
+    })],
     ['POST', /^\/api\/chats\/([\w-]+)\/cast\/save-pc\/preview$/, ([id], body) => previewSavePc({
       store,
       rulebooks,

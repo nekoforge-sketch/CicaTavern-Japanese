@@ -18,7 +18,8 @@ import { DIRECT_CARD, VN_ID, BASIC_ID, FOLD_TAG, builtinOptions, choicesOf, isBu
 import { cleanReferences, referenceBlock } from './forge/references.mjs'
 import { appHelp, helpSystem, lookupGate, lookupLabel, lookupLine, lookupOf, MAX_LOOKUPS, retrieve, runLookup, lookupMark } from './help.mjs'
 import { buildTurnPrompt, castTransitionBlocks, chatTemplates, drawnEntries, everyTurnReminder, openingBlock, renderEntry, replaceMacros, templateText, webSearchNote, withCastTransitionPrompt, placeDeep, takeDeep } from './prompt.mjs'
-import { actorPromptBlock, recallActorMemories } from './actors.mjs'
+import { actorHistoryText, actorPromptBlock, recallActorMemories } from './actors.mjs'
+import { actorHistoryScope, fixedActor } from './actor-history.mjs'
 import { applyStateUpdates, applyWrites, displayText, keepReadOnly, stateWrites, visibleStoryText, withoutOpenEnd, writeLabels } from './state.mjs'
 import { choiceFights, cutAtGate, withoutGameMarks, gateOf, sparMark } from '../web/shared/game/marks.js'
 import { formsTold, growsOn, perkOf, perksOn } from '../web/shared/game/growth.js'
@@ -431,6 +432,23 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
    * 直连对话's message: the words as typed and the files that came with them; after a compaction, what it kept first.
    * 应用帮助 on (the default): the help sections a message plainly about the app finds go with it (help.mjs retrieve).
    */
+  async function liveActorHistory(chat, path, input, prepared, viewpoint) {
+    if (!store.actors || chat.original || (viewpoint && viewpoint !== chat.names.user) ||
+        (chat.cardId === DIRECT_CARD && !chat.isActorChat)) return ''
+    const ids = participatingActorIds(chat)
+    if (!ids.length && !chat.playerActorId) return ''
+    const cast = prepared.castActors ?? await store.actors.getMany(ids)
+    const actors = chat.playerActorId ? [...cast, ...await store.actors.getMany([chat.playerActorId])] : cast
+    if (!actors.some(actor => actor.chronicle?.some(row => row.sourceChatId))) return ''
+    const roster = prepared.roster ?? cast
+    let focus = null
+    if (roster.filter(actor => !actor.player).length > 1 || (chat.isActorChat && chat.actorIds?.length > 1)) {
+      const listeners = resolveActorFocus(path, { input, roster, viewpoint, originalPlayer: chat.names.user }).focus
+      focus = new Set(listeners.length === 1 ? listeners : [])
+    }
+    return actorHistoryText(actors, actorHistoryScope(chat, path), input, focus)
+  }
+
   async function directPrompt(chat, parent, input, files) {
     const path = pathTo(chat, parent.id)
     const start = Math.max(0, path.findLastIndex(node => node.compaction))
@@ -722,7 +740,7 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
         stateLeft = leftBefore.filter(name => !returned.back.includes(name))
       }
     }
-    const actorMemory = chatActors.length ? recallActorMemories(chatActors, `${around}\n${said}`, { chatId: chat.forkedFrom?.storyId || chat.forkedFrom?.chatId || chat.id, branchIds: new Set(seen.map(n => n.id)) }) : ''
+    const actorMemory = chatActors.length ? recallActorMemories(chatActors.map(fixedActor), `${around}\n${said}`, { chatId: chat.forkedFrom?.storyId || chat.forkedFrom?.chatId || chat.id, branchIds: new Set(seen.map(n => n.id)) }) : ''
     const castBlocks = castTransitionBlocks({
       pending: pendingTransitionsOnPath(chat, branch),
       departed: departedCharactersOnPath(chat, branch),
@@ -797,6 +815,7 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
     return {
       settings,
       roster: mergedRoster,
+      castActors: chatActors,
       prompt: withMacros + turnInstruction({ path, input: said, roster: mergedRoster, viewpoint, originalPlayer: chat.names.user, memory: settings.memory?.enabled }),
       ...(presetTail ? { presetTail } : {}),
       ...(prefill ? { prefill: await cardScripts.applyMacros(card, resolve(prefill), { role: 'assistant', messageId: path.length, chat }) } : {}),
@@ -1406,6 +1425,7 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
         ;({ prepared, compacted, trimmed, fork, resumedInPlace } = before)
         run = before.options
       }
+      const actorHistory = await liveActorHistory(chat, parentPath, text, prepared, turnViewpoint)
       emit({
         type: 'start',
         fork,
@@ -1491,7 +1511,7 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
         // 聊天中 @深度: this turn's blocks at their depth (historyFor), the message itself as it goes now (`sending`).
         const { messages: history, newest: turnText } = await historyFor(chat, parent, {
           stripAll: Boolean(compacted || userNode?.dynamic?.compacted),
-          newest: prepared.prompt + (smartVoice ? voiceCueInstruction : ''),
+          newest: prepared.prompt + actorHistory + (smartVoice ? voiceCueInstruction : ''),
           replay: prepared.roster ? { input: prepared.input ?? text, roster: prepared.roster } : null,
           originalState: turnOriginalState, materials: turnMaterials, steps: 'keep', viewpoint: turnViewpoint,
         })
@@ -1773,7 +1793,7 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
       } else {
         // The turn's message as the session will hold it: the 屏蔽词 applied (the system prompt in beforeTurn).
         // A 预填 has no place of its own there: after the turn's message, as text.
-        const prompt = prepared.prompt + (smartVoice ? voiceCueInstruction : '')
+        const prompt = prepared.prompt + actorHistory + (smartVoice ? voiceCueInstruction : '')
         const sent = blockSent(prepared.prefill ? `${prompt}\n\n${prepared.prefill}` : prompt, await store.getBlockWords())
         outcome = await subscription.generate(sent, run, { onText, onRate: info => emit({ type: 'rate_limit', info }) })
         if (!outcome.sdk) throw httpError(502, msg`模型没有返回正文`)
@@ -3041,6 +3061,7 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
     const api = isProviderRef(modelFor(chat, prepared.settings))
     const inPlace = subscription?.inPlace(chat, parent) ?? false
     if (prepared.shouldCompact && (api || inPlace)) prepared = await preparePrompt(chat, parent, String(input ?? ''), { forceFull: true, marks, outfits, rules, coc })
+    prepared.prompt += await liveActorHistory(chat, pathTo(chat, parent.id), input, prepared, rules?.heroes?.now)
     // The 预填 goes on its own, as the reply's start: shown after the message, said so.
     const shown = prepared.prefill ? `${prepared.prompt}\n\n${msg`【预填：作为模型回复的开头发送；模型不接受时附在这条消息后面】`}\n${prepared.prefill}` : prepared.prompt
     return { prompt: blockSent(shown, await store.getBlockWords()), injected: prepared.injectedTitles, templateErrors: prepared.templateErrors }

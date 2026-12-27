@@ -4,6 +4,7 @@
 // say out loud what was assumed, keep the lore terse and concrete), written
 // here in this app's own words.
 import { configureEntries } from './configure.mjs'
+import { fixedActor } from '../actor-history.mjs'
 import { httpError } from '../store.mjs'
 import { MAX_CROSSBOOKS, bookWorldLabel, bookWorldPath } from '../../web/shared/crossbook.js'
 import { DISCUSS_CROSSBOOK_RULES, DISCUSS_NOVEL_RULES, DISCUSS_REFERENCE_RULES, DISCUSS_STRUCTURE_RULES, PLAN_CROSSBOOK_RULES, PLAN_NOVEL_RULES, PLAN_REFERENCE_RULES, PLAN_STRUCTURE_RULES, referenceBlock, referenceRules, userMessage } from './references.mjs'
@@ -144,7 +145,7 @@ export const investigatorPremise = setup => setup
 export function actorsPremise(cast) {
   if (!cast) return ''
   const lines = []
-  const pc = cast.playerActor
+  const pc = fixedActor(cast.playerActor)
   if (pc?.name) {
     const bits = [
       pc.summary || pc.identity,
@@ -156,7 +157,7 @@ export function actorsPremise(cast) {
     const latest = (pc.chronicle ?? []).slice(-1)[0]?.summary
     lines.push(`- 玩家已选定由独立人物「${clip(pc.name, 40)}」参演主角${bits.length ? `（${bits.join('；')}）` : ''}${latest ? `；近期经历：${clip(latest, 140)}` : ''}。故事背景与入场安排需契合其设定；正文仍统一称 <user>，不替玩家决定行动。`)
   }
-  const npcs = Array.isArray(cast.npcActors) ? cast.npcActors.filter(a => a?.name) : []
+  const npcs = Array.isArray(cast.npcActors) ? cast.npcActors.filter(a => a?.name).map(fixedActor) : []
   if (npcs.length) {
     lines.push('- 玩家已选定以下既有独立人物参演本故事，必须在剧情构想、方案人物表与开场中让他们作为核心/重要角色登场，姓名与别名须严格沿用下方设定（不得改名），延续其性格、外貌与过往关系：')
     for (const npc of npcs) {
