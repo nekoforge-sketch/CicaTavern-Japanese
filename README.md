@@ -1,3 +1,52 @@
+# CicaTavern 日语学习定制版
+
+[English](README.en.md) · [上游 CicaTavern](https://github.com/Shikasar7/CicaTavern) · [功能与测试索引](features/README.md)
+
+用喜欢的角色练日语，也可以全程用中文玩故事。遇到读不出的汉字，先看假名，再选词查义。想知道自己写得自然不自然，发出前点「检查表达」。学习工具按需使用。
+
+这是基于 **CicaTavern 3.1.0** 的独立定制版，包含 F1 融合版和两轮人物记忆改动（R1、R2）。界面仍显示 **CicaTavern F1**。本仓库提供源码，上游的安装包只包含官方功能。
+
+## 在本机启动
+
+准备 Node.js 24 或更高版本、npm 和 Git。请在一个**新建的空目录**里打开终端，执行以下命令。
+
+```sh
+git clone https://github.com/nekoforge-sketch/CicaTavern-Japanese.git
+cd CicaTavern-Japanese
+npm ci
+npm start
+```
+
+打开终端显示的 `http://127.0.0.1:端口/`，在设置中配置自己的模型。按 `Ctrl+C` 停止。下次在同一个仓库目录运行 `npm start` 即可。
+
+> 启动器会在**仓库的上一级目录**创建 `F1-试用数据`。同一父目录下的两份源码可能共用这份数据。想完全分开，请分别放到不同的父目录中。备份前先停止程序。聊天、笔记和连接信息请留在本机，不要上传到仓库或 Issue。
+
+## 从一段对话开始
+
+| 想做什么 | 可以这样试 |
+| --- | --- |
+| 练习阅读 | 让角色用日语回复，按需开启假名和翻译字幕。打开「学习助手 → 词典管理」，下载并启用词典后再选词查询。 |
+| 练习表达 | 写一句日语，使用「检查表达」或「问学习伙伴」。在「学习笔记」里回顾要记住的内容。 |
+| 练习口语 | 在「设置 → 模型总控」选择连续语音模式。三段式可以配合字幕和朗读，实时语音的效果取决于所选模型与服务。 |
+| 和同一人物续聊 | 结算时确认人物经历和印象的沿用范围。切换分支或聊天对象后，系统会按人物和剧情选择可用的记忆。 |
+
+日语分词和注音资源随源码提供。额外词典需另行下载。模型、语音服务和个人配置需要自行准备。使用外部服务时，会将所需的文本或音频发送给你配置的服务商，可能产生费用。
+
+## 版本与维护
+
+- **F1** 融合日语学习、语音和角色扮演功能。基于 Shikasar7 的 [v3.1.0 源码](https://github.com/Shikasar7/CicaTavern/commit/91a16917196ef77670beaecac0d7097945d526ef)。
+- **R1** 给人物经历和关系印象增加沿用范围，避免重复结算，保留手动锁定的印象。
+- **R2** 改善私聊、群聊和上下文压缩后的记忆衔接。模型实际如何回答仍取决于模型与提示设置。
+
+`npm start` 运行本机隔离试用版，使用独立数据目录，关闭自动更新、跨设备同步和本机语音识别服务的自动启动。不要用上游安装包覆盖这个目录。
+
+运行 `npm test` 可检查测试集。在有 PowerShell 和兼容浏览器的 Windows 环境，可运行 `npm run verify:full` 做完整检查。
+
+本定制版由 [nekoforge-sketch](https://github.com/nekoforge-sketch) 于 2026-12-27 整理发布，沿用 [GNU AGPL-3.0-only](LICENSE)。原作者及贡献者的署名和许可保留在原始提交和源文件中。第三方资源适用各自的许可，详见 [Kuromoji](web/learning/assets/kuromoji/LICENSE-2.0.txt)、[IPADIC](web/learning/assets/kuromoji/NOTICE.md) 和 [词典署名](web/learning/assets/WIKTIONARY-ATTRIBUTION.txt)。
+
+<details>
+<summary>查看上游 3.1.0 的原始说明（下载链接、安装步骤和平台支持均指官方版本）</summary>
+
 <p align="center"><a href="https://cicatavern.com"><img src="docs/screenshots/hero.webp" alt="CicaTavern：Agent 式的 AI 角色扮演酒馆应用，让故事可以像视觉小说和 RPG 游戏一样游玩，免费开源"></a></p>
 
 <p align="center">
@@ -330,3 +379,5 @@ GitHub 下载慢的话，用[国内镜像](https://cnb.cool/cicatavern/CicaTaver
 [GNU AGPL-3.0](LICENSE)，版权归 Shikasar7 所有。免费使用。如修改后再发布要同样开源。提交代码前请看 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 本项目与 Anthropic、OpenAI、Google 等模型服务商没有关联，无商业推广。费用按你自己添加的供应商账号计费。角色卡、世界书、预设的版权归原作者所有。
+
+</details>

@@ -1,3 +1,33 @@
+# CicaTavern Japanese Edition
+
+[简体中文](README.md) · [Upstream](https://github.com/Shikasar7/CicaTavern) · [Feature map](features/README.md)
+
+Practise Japanese while roleplaying with a recurring character. Read furigana, look up words, check a draft before sending it, or switch to voice. Open **Study assistant → Dictionaries** to download and enable a dictionary. Study notes and translation settings are optional.
+
+This independent edition combines [CicaTavern v3.1.0](https://github.com/Shikasar7/CicaTavern/commit/91a16917196ef77670beaecac0d7097945d526ef) with the F1 learning and voice tools. R1 controls which character experiences and impressions carry over to a new conversation. R2 improves recall in private and group chats, including after context compression. The app title remains **CicaTavern F1**.
+
+## Run from source
+
+Install Node.js 24 or later, npm and Git. Start in a new, empty parent directory.
+
+```sh
+git clone https://github.com/nekoforge-sketch/CicaTavern-Japanese.git
+cd CicaTavern-Japanese
+npm ci
+npm start
+```
+
+Open the loopback address printed in the terminal. Configure your own model and voice services. Those services may receive your text or audio and may charge for use. Press `Ctrl+C` to stop.
+
+The preview stores data in `F1-试用数据` **next to the checkout**. Use different parent directories to keep multiple previews separate. Keep chats, credentials and notes private. The preview disables automatic updates, cross-device sync and automatic local speech-server startup.
+
+Run `npm test` for the test suite or `npm run verify:full` on Windows with PowerShell and a compatible browser.
+
+Modified and published by [nekoforge-sketch](https://github.com/nekoforge-sketch) on 2026-12-27 under [GNU AGPL-3.0-only](LICENSE). Credits to Shikasar7 and the upstream contributors. See the separate notices for [Kuromoji](web/learning/assets/kuromoji/LICENSE-2.0.txt), [IPADIC](web/learning/assets/kuromoji/NOTICE.md) and [dictionary data](web/learning/assets/WIKTIONARY-ATTRIBUTION.txt).
+
+<details>
+<summary>Original upstream README for v3.1.0 (downloads and installation instructions refer to the official edition)</summary>
+
 <p align="center"><a href="https://cicatavern.com/en/"><img src="docs/screenshots/hero-en.webp" alt="CicaTavern: an agent-style tavern for AI roleplay. Play your stories like a visual novel or an RPG. Free and open source"></a></p>
 
 <p align="center"><a href="README.md">简体中文</a> | English</p>
@@ -144,3 +174,5 @@ Thank you all for your love and feedback; you are what keeps me going~
 [GNU AGPL-3.0](LICENSE), copyright Shikasar7. Free to use, commercial use included; a modified version you distribute must be open source too. Before contributing code, please read [CONTRIBUTING.md](CONTRIBUTING.md).
 
 This project is not affiliated with Anthropic, OpenAI, Google or any other model provider; costs are billed to your own account. Character cards, world books and presets belong to their original authors.
+
+</details>
