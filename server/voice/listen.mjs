@@ -13,6 +13,7 @@
 import { providerError, providerRequest, withCode } from '../providers.mjs'
 import { httpError, newId } from '../store.mjs'
 import { msg } from '../i18n.mjs'
+import { ensureLocalAsr, isLocalAsrUrl, localAsrAvailable } from './local-asr.mjs'
 
 export const LISTEN_SOURCES = ['provider', 'local', 'browser', 'off']
 // sttSource '' = not chosen yet: the button asks where the audio should go before anything is recorded.
@@ -137,6 +138,27 @@ export function createListen({ providers, proxy = () => null }) {
     }
   }
 
+  async function postChatAudio(provider, { audio, model, language, prompt }, signal) {
+    const ext = audio.filename.split('.').pop() || 'wav'
+    const content = [
+      { type: 'input_audio', input_audio: { data: `data:${audio.type};base64,${audio.buffer.toString('base64')}`, format: ext } },
+      ...(prompt ? [{ type: 'text', text: prompt }] : []),
+    ]
+    const body = {
+      model,
+      messages: [{ role: 'user', content }],
+      stream: false,
+      ...(language ? { extra_body: { asr_options: { language, enable_itn: true } } } : {}),
+    }
+    const res = await providerRequest(provider, '/chat/completions', { body, signal, proxy: proxy() })
+    const data = JSON.parse(res.buffer.toString('utf8'))
+    const raw = data?.choices?.[0]?.message?.content
+    const text = Array.isArray(raw)
+      ? raw.map(part => (typeof part === 'string' ? part : part?.text ?? '')).join('')
+      : String(raw ?? '')
+    return { contentType: 'application/json', buffer: Buffer.from(JSON.stringify({ text })) }
+  }
+
   /**
    * The text of one recording. `media` is the settings to use (the saved ones,
    * or the form's for 试一试); `names` are the chat's names, a spelling hint.
@@ -155,9 +177,19 @@ export function createListen({ providers, proxy = () => null }) {
         result = await post(local, '', { audio, model: media.sttLocalModel, language, prompt }, signal)
       } catch (error) {
         if (signal?.aborted) throw error
-        if (error.providerStatus === 404) throw httpError(502, msg`本地转写服务没有 ${new URL(url).pathname} 这个接口：OpenAI 兼容的服务填到 /v1，whisper.cpp 填到 /inference`)
-        if (error.providerStatus) throw httpError(502, msg`本地转写服务出错：${String(error.message).slice(0, 200)}`)
-        throw httpError(502, withCode(msg`连不上本地转写服务 ${media.sttUrl}：确认它开着、地址和端口没写错（${String(error.message).slice(0, 120)}）`, error))
+        if (!error.providerStatus && isLocalAsrUrl(url) && localAsrAvailable()) {
+          try {
+            await ensureLocalAsr(url, signal)
+            result = await post(local, '', { audio, model: media.sttLocalModel, language, prompt }, signal)
+          } catch (retryError) {
+            if (signal?.aborted) throw retryError
+            throw httpError(502, withCode(msg`连不上本地转写服务 ${media.sttUrl}：确认它开着、地址和端口没写错（${String(retryError.message).slice(0, 120)}）`, retryError))
+          }
+        } else {
+          if (error.providerStatus === 404) throw httpError(502, msg`本地转写服务没有 ${new URL(url).pathname} 这个接口：OpenAI 兼容的服务填到 /v1，whisper.cpp 填到 /inference`)
+          if (error.providerStatus) throw httpError(502, msg`本地转写服务出错：${String(error.message).slice(0, 200)}`)
+          throw httpError(502, withCode(msg`连不上本地转写服务 ${media.sttUrl}：确认它开着、地址和端口没写错（${String(error.message).slice(0, 120)}）`, error))
+        }
       }
       return { text: transcriptText(result), by: new URL(url).host }
     }
@@ -171,8 +203,18 @@ export function createListen({ providers, proxy = () => null }) {
       result = await post(provider, '/audio/transcriptions', { audio, model, language, prompt }, signal)
     } catch (error) {
       if (signal?.aborted) throw error
-      const hint = error.providerStatus === 404 ? msg`（这个供应商可能没有 /audio/transcriptions 语音转写接口，或者模型名 ${model} 不对）` : ''
-      throw httpError(502, `${providerError(provider, error)}${hint}`)
+      const isQwenAsr = /qwen.*asr/i.test(model) || /dashscope/i.test(provider.baseURL ?? '')
+      if (isQwenAsr && [400, 404, 422].includes(error.providerStatus)) {
+        try {
+          result = await postChatAudio(provider, { audio, model, language, prompt }, signal)
+        } catch (fallbackError) {
+          if (signal?.aborted) throw fallbackError
+          throw httpError(502, providerError(provider, fallbackError))
+        }
+      } else {
+        const hint = error.providerStatus === 404 ? msg`（这个供应商可能没有 /audio/transcriptions 语音转写接口，或者模型名 ${model} 不对）` : ''
+        throw httpError(502, `${providerError(provider, error)}${hint}`)
+      }
     }
     try {
       return { text: transcriptText(result), by: provider.name }

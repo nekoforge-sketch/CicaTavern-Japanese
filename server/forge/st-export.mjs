@@ -5,7 +5,8 @@ import { LIST_GROWS, lookVars, withoutLookRule } from '../../web/shared/status.j
 import { COVER_SCRIPT } from '../../web/shared/cover.js'
 import { isInitvar } from '../worldbook.mjs'
 import { BAR_LOAD, MVU_HELPER_ID, OWN_STATUS_SCRIPT, STATUS_DEPTH } from './status.mjs'
-import { withCover } from './cover-frame.mjs'
+import { englishText, withCover } from './cover-frame.mjs'
+import { withCreationForSillyTavern } from './creation.mjs'
 
 // The bar's loader as it was: it reads what Tavern Helper puts in a frame, and shows only its title in anyone else's.
 const OLD_LOAD = `async function load(){
@@ -81,13 +82,14 @@ function stCard(card, raw) {
     // A whole-page bar saved before it was kept to the latest replies goes out kept to them.
     ? { regexScripts: card.regexScripts.map(script => (script.id === OWN_STATUS_SCRIPT ? { ...script, replaceString: currentBar(script.replaceString), ...(script.maxDepth == null && script.replaceString.includes('B.statusBar(') ? { maxDepth: STATUS_DEPTH } : {}) } : script)) }
     : {}
+  const english = englishText(card)
+  const prepared = withCreationForSillyTavern({ ...card, ...scripts }, { english })
   // 开场页: the cover goes out as the first of the card's openings (cover-frame.mjs), whoever made the card.
-  if (!madeHere(card, (raw?.data ?? raw)?.extensions?.tavern_helper?.scripts)) return withCover({ ...card, ...scripts })
+  if (!madeHere(prepared, (raw?.data ?? raw)?.extensions?.tavern_helper?.scripts)) return withCover(prepared)
   return withCover({
-    ...card,
-    ...scripts,
-    firstMes: growingOpening(card.firstMes),
-    alternateGreetings: (card.alternateGreetings ?? []).map(growingOpening),
-    ...(card.book ? { book: { ...card.book, entries: card.book.entries.map(entry => (isInitvar(entry) ? { ...entry, content: growingText(entry.content) } : entry)) } } : {}),
+    ...prepared,
+    firstMes: growingOpening(prepared.firstMes),
+    alternateGreetings: (prepared.alternateGreetings ?? []).map(growingOpening),
+    ...(prepared.book ? { book: { ...prepared.book, entries: prepared.book.entries.map(entry => (isInitvar(entry) ? { ...entry, content: growingText(entry.content) } : entry)) } } : {}),
   })
 }

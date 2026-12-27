@@ -10,6 +10,9 @@ import { replaceMacros } from './prompt.mjs'
 import { newId } from './store.mjs'
 import { withoutHidden } from './recap.mjs'
 import { MEMORY_DEFAULTS } from './context.mjs'
+import { bigrams, branchExperiences, CANCELLED_PROMISE, castActorsIndex, contentTokens, entryMatchesExperience, hasContentMatch, linkExperiences, mentionedActors, normalizeActor, SOLE_ORIGIN_IGNORE } from './turn-memory.mjs'
+
+export { bigrams, entryMatchesExperience }
 
 // settings.memory is cleaned where the settings are (context.mjs cleanMemory, which the launcher's store loads).
 export { cleanMemory, MEMORY_DEFAULTS } from './context.mjs'
@@ -27,6 +30,7 @@ const REMOVE_WORD = /^(删除|删去|移除|作废)$/
 
 // A book of this many entries at most (a few hundred is tens of KB on each snapshot).
 export const MAX_ENTRIES = 300
+const MAX_SOURCES = 512
 const TITLE_MAX = 40
 const TEXT_MAX = 600
 const KEYS_MAX = 12
@@ -59,6 +63,10 @@ export function cleanEntry(raw, { keepId = true } = {}) {
   if (raw.pinned === true) entry.pinned = true
   // Written or changed by the player: the model's later notes leave it as it is.
   if (raw.edited === true) entry.edited = true
+  if (Array.isArray(raw.sources)) {
+    const sources = [...new Set(raw.sources.filter(id => typeof id === 'string' && /^[\w-]{1,64}$/.test(id)))].slice(0, MAX_SOURCES)
+    if (sources.length) entry.sources = sources
+  }
   return entry
 }
 
@@ -110,18 +118,34 @@ export function parseEntries(reply) {
  * pinned kept), a new title is added, a removed one goes. Entries the player wrote or changed
  * (`edited`) stay as they are. `locate` gives each changed entry its source turns.
  */
-export function mergeEntries(entries, notes, { locate = () => ({}) } = {}) {
+export function mergeEntries(entries, notes, { locate = () => ({}), isActive = () => true } = {}) {
   if (!notes) return entries
   const gone = new Set((notes.removed ?? []).map(titleKey))
-  const book = entries.filter(entry => entry.edited || !gone.has(titleKey(entry.title)))
+  // Suspended entries were not shown to the model, so model removals leave them dormant for unhiding.
+  const book = entries.filter(entry => entry.edited || !isActive(entry) || !gone.has(titleKey(entry.title)))
   for (const note of notes.entries ?? []) {
-    const fresh = cleanEntry({ ...note, from: undefined, to: undefined }, { keepId: false })
+    const fresh = cleanEntry({ ...note, from: undefined, to: undefined, sources: undefined }, { keepId: false })
     if (!fresh) continue
     const at = book.findIndex(entry => titleKey(entry.title) === titleKey(fresh.title))
     if (at >= 0 && book[at].edited) continue
-    const merged = at >= 0 ? { ...book[at], kind: fresh.kind, keys: fresh.keys, text: fresh.text } : fresh
+    const active = at >= 0 && isActive(book[at])
+    // A write replacing a suspended entry never saw its hidden source; start its provenance fresh.
+    const merged = at >= 0
+      ? {
+          id: book[at].id,
+          title: book[at].title,
+          ...(book[at].pinned ? { pinned: true } : {}),
+          ...(active && book[at].from !== undefined ? { from: book[at].from } : {}),
+          ...(active && book[at].to !== undefined ? { to: book[at].to } : {}),
+          ...(active && book[at].sources?.length ? { sources: book[at].sources } : {}),
+          kind: fresh.kind,
+          keys: fresh.keys,
+          text: fresh.text,
+        }
+      : fresh
     const found = locate(merged)
     if (found.from !== undefined) Object.assign(merged, { from: found.from, to: found.to })
+    if (found.sources?.length) merged.sources = found.sources.slice(0, MAX_SOURCES)
     if (at >= 0) book[at] = merged
     else book.push(merged)
   }
@@ -149,13 +173,72 @@ export function turnTexts(path) {
     // 删除: one side of a turn can go; the turn keeps its number.
     const user = node.deleted ? '' : node.text ?? ''
     const answer = reply?.deleted ? '' : reply?.text ?? ''
-    if (user || answer) turns.push({ turn, id: node.id, user, reply: answer })
+    const replyId = reply?.role === 'assistant' ? reply.id ?? null : null
+    if (user || answer) turns.push({ turn, id: node.id, replyId, user, reply: answer })
   })
   return turns
 }
 
+// Drop time words before tokenizing: a pair that straddles a common word is not a distinct fact.
+const backgroundWords = new RegExp([...SOLE_ORIGIN_IGNORE].join('|'), 'g')
+const factTokens = text => contentTokens(String(text ?? '').normalize('NFKC').replace(backgroundWords, ' '))
+
+function turnMatchesEntry(entry, text, keys = keysOf(entry), tokens = factTokens(entry.text)) {
+  if (!text) return false
+  const lower = String(text).normalize('NFKC').toLowerCase()
+  return keys.some(key => lower.includes(key)) || hasContentMatch(tokens, text)
+}
+
+/**
+ * The round node ids in `turns` that support `entry`: every turn naming its title/keys or sharing
+ * distinctive content tokens with its text within `range` (or `fallbackRange`), plus any single
+ * turn that is the sole origin of an uncovered fact token in `entry.text`, else all turns in `range`.
+ */
+export function locateSources(entry, turns, range = null, fallbackRange = null) {
+  const keys = keysOf(entry)
+  const tokens = factTokens(entry.text)
+  const scan = list => list.filter(item => turnMatchesEntry(entry, `${item.user ?? ''}\n${item.reply ?? ''}`, keys, tokens))
+  const inRange = range ? turns.filter(item => item.turn >= range.from && item.turn <= range.to) : turns
+  let scopeTurns = inRange
+  let hits = scan(inRange)
+  if (!hits.length && fallbackRange) {
+    const wider = turns.filter(item => item.turn >= fallbackRange.from && item.turn <= fallbackRange.to)
+    const widerHits = scan(wider)
+    if (widerHits.length) {
+      scopeTurns = wider
+      hits = widerHits
+    }
+  }
+  if (hits.length && tokens.size) {
+    const hitSet = new Set(hits)
+    const covered = new Set()
+    const turnTokenCache = new Map()
+    const tokensFor = item => {
+      let cached = turnTokenCache.get(item)
+      if (!cached) {
+        cached = contentTokens(`${item.user ?? ''}\n${item.reply ?? ''}`)
+        turnTokenCache.set(item, cached)
+      }
+      return cached
+    }
+    for (const item of hits) {
+      for (const tok of tokensFor(item)) covered.add(tok)
+    }
+    for (const tok of tokens) {
+      if (covered.has(tok) || SOLE_ORIGIN_IGNORE.has(tok)) continue
+      const origins = scopeTurns.filter(item => tokensFor(item).has(tok))
+      if (origins.length === 1 && !hitSet.has(origins[0])) {
+        hitSet.add(origins[0])
+        hits.push(origins[0])
+      }
+    }
+  }
+  const chosen = hits.length ? hits : inRange
+  return [...new Set(chosen.map(item => item.replyId || item.id).filter(Boolean))].slice(0, MAX_SOURCES)
+}
+
 /** The keys an entry is found by: its title and its keys, two characters or more. */
-const keysOf = entry => [entry.title, ...(entry.keys ?? [])].map(key => key.toLowerCase()).filter(key => key.length >= 2)
+const keysOf = entry => [entry.title, ...(entry.keys ?? [])].map(key => String(key ?? '').normalize('NFKC').toLowerCase()).filter(key => key.length >= 2)
 
 /**
  * Where an entry comes from: the first and last of `turns` (turnTexts) that name it, within
@@ -177,12 +260,126 @@ export function locateEntry(entry, turns, range = null) {
  * read (`range`), else on all of them; one already in the book keeps its first turn and now
  * reaches to the last.
  */
-export function placeEntries(turns, range) {
+export function placeEntries(turns, range, fallbackRange = null, allTurns = turns) {
   return entry => {
     const found = locateEntry(entry, turns, range)
-    if (entry.from === undefined) return found
-    return { from: Math.min(entry.from, found.from ?? entry.from), to: Math.max(entry.to ?? entry.from, found.to ?? entry.from) }
+    const sources = locateSources(entry, allTurns, range, fallbackRange)
+    // Upgrading an active legacy entry (no `sources` yet): backfill its prior range so hiding it later is caught.
+    const prior = entry.sources?.length
+      ? entry.sources
+      : entry.from !== undefined
+        ? locateSources(entry, allTurns, { from: entry.from, to: entry.to ?? entry.from })
+        : []
+    const mergedSources = [...new Set([...prior, ...sources])].slice(0, MAX_SOURCES)
+    const span = entry.from === undefined
+      ? found
+      : { from: Math.min(entry.from, found.from ?? entry.from), to: Math.max(entry.to ?? entry.from, found.to ?? entry.from) }
+    return mergedSources.length ? { ...span, sources: mergedSources } : span
   }
+}
+
+/** Visibility index for every round on a viewpoint-scoped path (before `withoutHidden`). */
+export function pathVisibility(path) {
+  const importedTurns = path[0]?.compaction?.imported ? Number(path[0].compaction.turns) || 0 : 0
+  let turn = importedTurns
+  const rounds = []
+  const visibleNodeIds = new Set()
+  const hiddenRounds = []
+  for (let index = 0; index < path.length; index++) {
+    const node = path[index]
+    if (node.role !== 'user') continue
+    turn++
+    const reply = path[index + 1]?.role === 'assistant' ? path[index + 1] : null
+    const hidden = Boolean(node.hidden || reply?.hidden)
+    const user = node.deleted ? '' : node.text ?? ''
+    const answer = reply?.deleted ? '' : reply?.text ?? ''
+    const deleted = !user && !answer
+    const visible = !hidden && !deleted
+    const round = {
+      turn,
+      id: node.id,
+      replyId: reply?.id ?? null,
+      hidden,
+      deleted,
+      visible,
+      user,
+      reply: answer,
+      rawUser: node.text ?? '',
+      rawReply: reply?.text ?? '',
+    }
+    rounds.push(round)
+    if (visible) {
+      if (node.id) visibleNodeIds.add(node.id)
+      if (reply?.id) visibleNodeIds.add(reply.id)
+    } else if (hidden) {
+      hiddenRounds.push(round)
+    }
+  }
+  // Older books can point only at the question, even when the answer came in a later round.
+  const support = new Map()
+  const hiddenNodeIds = new Set()
+  for (const round of hiddenRounds) {
+    hiddenNodeIds.add(round.id)
+    hiddenNodeIds.add(round.replyId)
+    for (const token of factTokens(round.rawUser + '\n' + round.rawReply)) support.set(token, [])
+  }
+  if (support.size) {
+    for (const round of rounds) {
+      if (!round.visible) continue
+      for (const token of factTokens(round.user + '\n' + round.reply)) support.get(token)?.push(round)
+    }
+  }
+  return { importedTurns, rounds, visibleNodeIds, hiddenRounds, hiddenNodeIds, support }
+}
+
+function restated(entry, vis) {
+  const fact = normalizeActor(entry.text)
+  if (!fact) return false
+  const keys = keysOf(entry)
+  return vis.rounds.some(round => {
+    if (!round.visible) return false
+    const text = (round.user + '\n' + round.reply).normalize('NFKC').toLowerCase()
+    return keys.some(key => text.includes(key)) && normalizeActor(text).includes(fact)
+  })
+}
+
+export function isEntryVisible(entry, vis) {
+  if (!entry) return false
+  if (entry.edited === true) return true
+  const sources = entry.sources ?? []
+  if (!sources.length && entry.from !== undefined && (entry.to ?? entry.from) <= vis.importedTurns) return true
+  if (!sources.every(id => vis.visibleNodeIds.has(id))) {
+    if (!sources.every(id => vis.visibleNodeIds.has(id) || vis.hiddenNodeIds.has(id))) return false
+    return restated(entry, vis)
+  }
+  if (!vis.hiddenRounds.length) return true
+  const keys = keysOf(entry)
+  const tokens = factTokens(entry.text)
+  const inRange = round => round.turn >= entry.from && round.turn <= (entry.to ?? entry.from)
+  const supports = round => {
+    if (sources.length ? sources.includes(round.replyId) || sources.includes(round.id) : inRange(round)) return true
+    const text = (round.user + '\n' + round.reply).normalize('NFKC').toLowerCase()
+    return keys.some(key => text.includes(key))
+  }
+  for (const token of tokens) {
+    const other = vis.support.get(token)
+    if (other && !other.some(supports)) return false
+  }
+  if (sources.length) return true
+  const matches = round => turnMatchesEntry(entry, round.rawUser + '\n' + round.rawReply, keys, tokens)
+  if (entry.from === undefined) return !vis.hiddenRounds.some(matches) || restated(entry, vis)
+  const hidden = vis.hiddenRounds.filter(inRange)
+  if (!hidden.length) return true
+  if (hidden.some(matches)) return restated(entry, vis)
+  return vis.rounds.some(round => round.visible && inRange(round) && turnMatchesEntry(entry, round.user + '\n' + round.reply, keys, tokens)) || restated(entry, vis)
+}
+
+/** Entries from `entries` that remain supported by currently visible rounds on `path`. */
+export function visibleMemoryEntries(entries, path) {
+  if (!Array.isArray(entries) || !entries.length) return []
+  if (!Array.isArray(path)) return entries
+  const vis = pathVisibility(path)
+  return entries.filter(entry => isEntryVisible(entry, vis))
 }
 
 /**
@@ -205,53 +402,125 @@ export function snapshotOf(entries, { turns, model = null, by }) {
   return { entries, turns, at: new Date().toISOString(), model, by }
 }
 
-// Pairs of characters too common to say what a text is about.
-const COMMON = new Set(
-  '的是 一个 我们 你们 他们 她们 自己 什么 没有 这个 那个 这样 那样 已经 还是 就是 不是 可以 知道 时候 现在 然后 因为 所以 但是 如果 一下 一样 一起 起来 出来 过来 回来 下来 这里 那里 怎么 为什么 不会 不要 一点 有点 觉得 看着 说道 轻轻 微微 似乎 仿佛 只是 还有 一边 声音 目光 眼睛 东西 事情'.split(/\s+/),
-)
-const HAN = /[㐀-鿿]/
+// Elliptical CN/JA appointment/promise cues (e.g. 「明日、どこで会うんだっけ？」) when no topic noun is repeated.
+const PROMISE_CUE = /(?:待ち合わせ|どこで会|どこだっけ|いつ会|約束|约好|约在|在哪[里儿]?见|集合|会合|约定|见面)/
 
-/** The distinct pairs of Chinese characters in `text`, the common ones left out. */
-export function bigrams(text) {
-  const pairs = new Set()
-  const chars = [...String(text ?? '')]
-  for (let i = 0; i < chars.length - 1; i++) {
-    if (!HAN.test(chars[i]) || !HAN.test(chars[i + 1])) continue
-    const pair = chars[i] + chars[i + 1]
-    if (!COMMON.has(pair)) pairs.add(pair)
+function replacementMap(experiences) {
+  const replacedBy = new Map()
+  for (const exp of experiences) {
+    if (exp?.replaces) replacedBy.set(exp.replaces, exp)
   }
-  return pairs
+  return replacedBy
 }
 
-/**
- * What this turn recalls from `snapshot`: entries from turns up to `compactedTurns` (the ones
- * before that are out of the model's context), not recalled since that compaction (`recalled`,
- * ids). Pinned entries first; then those whose title or keys `scanText` names (the more the
- * earlier, then the newer); then, among the rest, those sharing at least three uncommon pairs of
- * characters with `focusText` (the input and the reply before it). Within `budget` characters and
- * RECALL_MAX entries, one kind at most half the budget while others are waiting.
- */
-export function recallEntries(snapshot, { compactedTurns, recalled = new Set(), scanText = '', focusText = '', budget = MEMORY_DEFAULTS.budget }) {
+function terminalReplacement(expId, replacedBy) {
+  let cur = replacedBy.get(expId)
+  const seen = new Set([expId])
+  while (cur && !seen.has(cur.id)) {
+    seen.add(cur.id)
+    const next = replacedBy.get(cur.id)
+    if (!next) return cur
+    cur = next
+  }
+  return cur ?? null
+}
+
+// An edit corrects the fact at its original source. A later plot change supersedes it on this branch.
+function supersededByExperience(entry, linked, replacedBy) {
+  for (const old of linked) {
+    if (!replacedBy.has(old.id)) continue
+    const latest = terminalReplacement(old.id, replacedBy)
+    if (!latest) continue
+    if (entry.sources?.length ? entry.sources.includes(latest.sourceId) : latest.turn <= entry.to) continue
+    return true
+  }
+  return false
+}
+
+function canonicalActors(names, index) {
+  return [...new Set(
+    (names ?? [])
+      .map(name => {
+        const clean = String(name ?? '').trim()
+        if (!clean) return ''
+        const key = normalizeActor(clean)
+        return index?.get(key) || clean
+      })
+      .filter(Boolean),
+  )]
+}
+
+function entryKnowers(entry, { vis, index }, matchedExps) {
+  const expKnowers = canonicalActors(matchedExps.flatMap(exp => exp.people ?? []), index)
+  if (expKnowers.length) return { expKnowers, knowers: expKnowers }
+  if (!index?.size) return { expKnowers: [], knowers: [] }
+  const textKnowers = mentionedActors(index, `${entry.title} ${(entry.keys ?? []).join(' ')} ${entry.text}`)
+  if (textKnowers.length) return { expKnowers: [], knowers: textKnowers }
+  if (!vis) return { expKnowers: [], knowers: [] }
+  const sourceSet = Array.isArray(entry.sources) && entry.sources.length ? new Set(entry.sources) : null
+  const rounds = vis.rounds.filter(round => {
+    if (!round.visible) return false
+    if (sourceSet) return sourceSet.has(round.replyId) || sourceSet.has(round.id)
+    if (entry.from !== undefined) return round.turn >= entry.from && round.turn <= (entry.to ?? entry.from)
+    return false
+  })
+  const sourceKnowers = mentionedActors(index, rounds.map(round => `${round.user}\n${round.reply}`).join('\n'))
+  // A name in the source may be a third party. Joint knowledge needs evidence about this fact.
+  return { expKnowers: [], knowers: sourceKnowers.length === 1 ? sourceKnowers : [] }
+}
+
+/** The same eligibility rules apply to new recalls, replayed prompts, and voice reconnects. */
+function eligibleEntries(entries, { path, roster, focusActors, singleActor, experiences }) {
+  const vis = Array.isArray(path) ? pathVisibility(path) : null
+  const rows = experiences ?? (vis ? branchExperiences(path) : [])
+  const replacedBy = replacementMap(rows)
+  const cast = castActorsIndex(roster ?? [], rows)
+  const scoped = roster?.length || Array.isArray(focusActors)
+  const single = singleActor ?? (!scoped || cast.singleActor)
+  const focus = canonicalActors(focusActors ?? [], cast.index)
+  const links = single && !replacedBy.size ? null : linkExperiences(entries, rows)
+  return entries.filter(entry => {
+    if (vis && !isEntryVisible(entry, vis)) return false
+    const linked = links?.get(entry) ?? []
+    if (supersededByExperience(entry, linked, replacedBy)) return false
+    if (single) return true
+    const { expKnowers, knowers } = entryKnowers(entry, { vis, index: cast.index }, linked)
+    if (entry.kind !== 'promise' && !expKnowers.length) return true
+    return focus.length > 0 && focus.every(name => knowers.includes(name))
+  })
+}
+
+export function recallEntries(snapshot, { path = null, compactedTurns, recalled = new Set(), scanText = '', focusText = '', budget = MEMORY_DEFAULTS.budget, roster = null, focusActors = null, singleActor = null, experiences = null }) {
   if (!snapshot?.entries?.length || !(compactedTurns > 0)) return []
-  const pool = snapshot.entries.filter(entry => (entry.from ?? 0) <= compactedTurns && !recalled.has(entry.id))
+  const pool = eligibleEntries(snapshot.entries, { path, roster, focusActors, singleActor, experiences })
+    .filter(entry => (entry.from ?? 0) <= compactedTurns && !recalled.has(entry.id))
   if (!pool.length) return []
-  const scan = String(scanText).toLowerCase()
+  const scan = String(scanText).normalize('NFKC').toLowerCase()
+  const focusNormalized = String(focusText).normalize('NFKC')
   // How many entries hold a pair: a pair most of the book shares says nothing about one of them.
   const pairsOf = new Map(pool.map(entry => [entry, bigrams(`${entry.title} ${(entry.keys ?? []).join(' ')} ${entry.text}`)]))
   const spread = new Map()
   for (const pairs of pairsOf.values()) for (const pair of pairs) spread.set(pair, (spread.get(pair) ?? 0) + 1)
   const rare = Math.max(1, Math.floor(pool.length * 0.2))
-  const focus = bigrams(focusText)
+  const focus = bigrams(focusNormalized)
   const scored = pool.map(entry => {
     const hits = keysOf(entry).filter(key => scan.includes(key)).length
     const shared = hits ? 0 : [...pairsOf.get(entry)].filter(pair => focus.has(pair) && spread.get(pair) <= rare).length
     return { entry, hits, shared }
   })
-  const ordered = [
+  const baseOrdered = [
     ...scored.filter(item => item.entry.pinned),
     ...scored.filter(item => !item.entry.pinned && item.hits > 0).sort((a, b) => b.hits - a.hits || (b.entry.to ?? 0) - (a.entry.to ?? 0)),
     ...scored.filter(item => !item.entry.pinned && !item.hits && item.shared >= 3).sort((a, b) => b.shared - a.shared),
   ]
+  const seenIds = new Set(baseOrdered.map(item => item.entry.id))
+  const ellipticalPromises = PROMISE_CUE.test(focusNormalized)
+    ? scored
+        .filter(item => !seenIds.has(item.entry.id) && item.entry.kind === 'promise')
+        .sort((a, b) => Number(CANCELLED_PROMISE.test(a.entry.text)) - Number(CANCELLED_PROMISE.test(b.entry.text)) || (b.entry.to ?? 0) - (a.entry.to ?? 0))
+        .slice(0, 2)
+    : []
+  const ordered = [...baseOrdered, ...ellipticalPromises]
   const kinds = new Set(ordered.map(item => item.entry.kind))
   const half = Math.floor(budget / 2)
   const picked = []
@@ -268,6 +537,27 @@ export function recallEntries(snapshot, { compactedTurns, recalled = new Set(), 
   return picked
 }
 
+/**
+ * Pending promise entries from turns outside a voice session's verbatim window (`cutoffTurns`),
+ * scoped to `focusActors` when multiple actors exist so private plans never cross characters.
+ */
+export function selectReconnectPromises(snapshot, { path = null, cutoffTurns = 0, roster = null, focusActors = [], singleActor = false, experiences = null, excludeIds = new Set(), budget = 600, limit = 2 } = {}) {
+  if (!snapshot?.entries?.length || !(cutoffTurns > 0) || (!singleActor && !focusActors.length)) return []
+  const pool = eligibleEntries(snapshot.entries, { path, roster, focusActors, singleActor, experiences })
+    .filter(entry => entry.kind === 'promise' && (entry.from ?? 0) <= cutoffTurns && !excludeIds.has(entry.id))
+    .filter(entry => !CANCELLED_PROMISE.test(entry.text))
+    .sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || (b.to ?? 0) - (a.to ?? 0))
+  const picked = []
+  let used = 0
+  for (const entry of pool) {
+    const size = entry.title.length + entry.text.length + 8
+    if (picked.length >= limit || used + size > budget) continue
+    picked.push(entry)
+    used += size
+  }
+  return picked
+}
+
 /** The <往事> block body: the recalled entries as the turn's message carries them. */
 export function memoryText(entries) {
   if (!entries.length) return ''
@@ -277,8 +567,100 @@ export function memoryText(entries) {
   ].join('\n')
 }
 
+/** One entry formatted as <往事> carries it (with {{user}}/{{char}} resolved when `names` is given). */
+export function memoryEntryLine(entry, names = null) {
+  const line = `【${KIND_LABELS[entry.kind]}｜${entry.title}】${entry.text}`
+  return names ? replaceMacros(line, names) : line
+}
+
+const MEMORY_BLOCK_RE = /(\n*)<往事>\n([\s\S]*?)\n<\/往事>(\n*)/
+const ENTRY_HEADER_RE = new RegExp(`(?=^【(?:${Object.values(KIND_LABELS).join('|')})｜)`, 'm')
+
+function splitMemoryBlock(body) {
+  const lines = String(body ?? '').split('\n')
+  const start = lines.findIndex(line => /^【(?:人物|事件|物品与地点|约定与伏笔)｜/.test(line))
+  if (start < 0) return { header: String(body ?? ''), items: [] }
+  return {
+    header: lines.slice(0, start).join('\n'),
+    items: lines.slice(start).join('\n').split(ENTRY_HEADER_RE).map(item => item.trimEnd()).filter(Boolean),
+  }
+}
+
+/**
+ * Revision state of <往事> blocks carried by visible user turns since the latest compaction on `path`.
+ * Only the latest turn recalling an entry whose rendered text still matches the active book stays current;
+ * edited, deleted, suspended, or superseded recalls are dropped from history replay and allowed to re-recall.
+ */
+export function recalledMemoryState(path, snapshot, names = null, listener = null) {
+  const entries = snapshot?.entries ?? []
+  const visible = listener ? eligibleEntries(entries, { path, ...listener }) : visibleMemoryEntries(entries, path)
+  const lineById = new Map(visible.map(entry => [entry.id, memoryEntryLine(entry, names)]))
+  const start = path.findLastIndex(node => node.compaction) + 1
+  const postTurns = withoutHidden(path.slice(start)).filter(node => node.role === 'user')
+  const lastNodeById = new Map()
+  for (const node of postTurns) {
+    for (const id of node.recalled ?? []) lastNodeById.set(id, node.id)
+  }
+  const currentRecalled = new Set()
+  for (const node of postTurns) {
+    if (!node.recalled?.length) continue
+    const match = typeof node.prompt === 'string' ? MEMORY_BLOCK_RE.exec(node.prompt) : null
+    const items = match ? splitMemoryBlock(match[2]).items : null
+    node.recalled.forEach((id, index) => {
+      if (lastNodeById.get(id) !== node.id) return
+      const expected = lineById.get(id)
+      if (!expected) return
+      if (!items) {
+        if (typeof node.prompt !== 'string') currentRecalled.add(id)
+        return
+      }
+      if (items.length === node.recalled.length ? items[index] === expected : items.includes(expected)) {
+        currentRecalled.add(id)
+      }
+    })
+  }
+  return { lineById, lastNodeById, currentRecalled }
+}
+
+/**
+ * Return `prompt` with any stale, deleted, suspended, or superseded entries stripped from its <往事> block.
+ * Unchanged prompts are returned verbatim so prompt prefix caches stay intact.
+ */
+export function cleanStaleMemoryBlock(prompt, node, state) {
+  if (!state || typeof prompt !== 'string' || !prompt.includes('<往事>')) return prompt
+  const match = MEMORY_BLOCK_RE.exec(prompt)
+  if (!match) return prompt
+  const { header, items } = splitMemoryBlock(match[2])
+  if (!items.length) return prompt
+  const recalled = Array.isArray(node?.recalled) ? node.recalled : []
+  const nodeId = node?.id
+  const validLines = new Set(
+    [...state.lineById.entries()]
+      .filter(([id]) => !nodeId || state.lastNodeById.get(id) === nodeId)
+      .map(([, line]) => line),
+  )
+  const kept = items.filter((item, index) => {
+    if (recalled.length === items.length) {
+      const id = recalled[index]
+      if (nodeId && state.lastNodeById.get(id) !== nodeId) return false
+      return state.lineById.get(id) === item
+    }
+    return validLines.has(item)
+  })
+  if (kept.length === items.length) return prompt
+  const before = prompt.slice(0, match.index)
+  const after = prompt.slice(match.index + match[0].length)
+  if (!kept.length) {
+    if (!before) return after.replace(/^\n+/, '')
+    if (!after) return before.replace(/\n+$/, '')
+    return `${before.replace(/\n+$/, '')}\n\n${after.replace(/^\n+/, '')}`
+  }
+  return `${before}${match[1]}<往事>\n${header}\n${kept.join('\n')}\n</往事>${match[3]}${after}`
+}
+
 /** Entries the player messages since the last compaction on `path` recalled (their ids). */
-export function recalledSince(path) {
+export function recalledSince(path, snapshot = null, names = null) {
+  if (snapshot) return recalledMemoryState(path, snapshot, names).currentRecalled
   const ids = new Set()
   const start = path.findLastIndex(node => node.compaction) + 1
   for (const node of withoutHidden(path.slice(start))) for (const id of node.recalled ?? []) ids.add(id)
@@ -292,7 +674,7 @@ const FORMAT = `格式：每条第一行是「[类别] 标题 | 关键词」，�
 文化祭结束后的周末，{{user}}和林雪约好一起去看海，还没有去。
 
 - 类别只用这四种：人物、事件、物品与地点、约定与伏笔。
-- 标题简短，一件事一个标题。关键词写这件事以后在对话里会怎么被提到：人名、别名、称呼、地名、物品名，用逗号隔开。
+- 标题简短，一件事一个标题。关键词写这件事以后在对话里会怎么被提到：人名、别名、称呼、地名、物品名，用逗号隔开（跨语言对话可附常见外语别名）。
 - 正文写具体的事实：发生了什么、说过的原话、约定、物品的来历和去向、地点的样子，一两句到一小段，不超过 150 字。
 - 不要记变量和数值（好感度、金钱、物品数量这些另有记录），不要记文风，不要评论。`
 

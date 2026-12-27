@@ -8,6 +8,7 @@
 // again. The character note goes with every turn; the openings only start new
 // chats; the notes, the creator and the tags never reach the model.
 import { cleanCover } from './cover.js'
+import { cleanNativeCreation, cleanSkipGreetings } from './creation.js'
 
 export const CARD_FIELDS = Object.freeze([
   { key: 'name', prefix: true, max: 200 },
@@ -73,6 +74,22 @@ export function editCard(card, patch = {}) {
       card.firstMes = first
       card.alternateGreetings = alternates
       changed.push('greetings')
+      if (card.creation?.skipGreetings?.length) {
+        const clamped = cleanSkipGreetings(card.creation.skipGreetings, 1 + alternates.length)
+        if (JSON.stringify(clamped) !== JSON.stringify(card.creation.skipGreetings)) {
+          card.creation = cleanNativeCreation({ ...card.creation, skipGreetings: clamped }, { maxGreetings: 1 + alternates.length })
+          changed.push('creationSkip')
+        }
+      }
+    }
+  }
+  if (patch.creationSkip !== undefined && card.creation?.fields?.length) {
+    const count = greetingList(card).length
+    const nextSkip = cleanSkipGreetings(patch.creationSkip, count)
+    const prevSkip = card.creation.skipGreetings ?? []
+    if (JSON.stringify(nextSkip) !== JSON.stringify(prevSkip)) {
+      card.creation = cleanNativeCreation({ ...card.creation, skipGreetings: nextSkip }, { maxGreetings: count })
+      if (!changed.includes('creationSkip')) changed.push('creationSkip')
     }
   }
   // 开场页 (web/shared/cover.js): what shows above the opening; null takes it off. Display only, never in a prefix.

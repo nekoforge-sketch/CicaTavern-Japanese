@@ -6,7 +6,7 @@ import { t } from '/i18n.js'
 import { shrink } from '/theme.js'
 import { hoverPlay, isVideoCg, videoThumb } from '/game-look.js'
 
-const KIND_NAMES = () => ({ reply: t`配图和CG`, scene: t`背景`, sprite: t`立绘`, cg: t`卡的 CG`, foe: t`敌人图鉴` })
+const KIND_NAMES = () => ({ reply: t`配图和CG`, scene: t`背景`, sprite: t`立绘`, cg: t`卡的 CG`, foe: t`敌人图鉴`, avatar: t`人物头像` })
 // 立绘: each character's 立绘 first, then the expressions in this order.
 const FACES = ['neutral', 'smile', 'happy', 'shy', 'angry', 'sad', 'surprised', 'thinking']
 const FACE_NAMES = () => ({ neutral: t`立绘`, smile: t`微笑`, happy: t`开心`, shy: t`害羞`, angry: t`生气`, sad: t`难过`, surprised: t`惊讶`, thinking: t`思考` })
@@ -17,13 +17,12 @@ const PAGE = 240
 let dialog = null
 
 /**
- * @param deps - { api, el, toast, guard, download(path, name, mime), viewPicture(src, caption, meta, options): the image
- *   viewer (web/media.js), for a picture's 看大图 }
+ * @param deps - { api, el, toast, guard, download(path, name, mime), openActor(actorId), viewPicture, onDeleted }
  * @param options.cardId - the card to show at first ('' = all).
  * @param options.pick - 选图: one picture is picked, or a file of the player's own uploaded; resolves to
  *   { gallery: its id } or { image: a data URL } once the window closes, or null when nothing was chosen.
  */
-export async function openGallery({ api, el, toast, guard, download, viewPicture = null }, { cardId = '', pick = false } = {}) {
+export async function openGallery({ api, el, toast, guard, download, openActor, viewPicture = null, onDeleted = null }, { cardId = '', pick = false } = {}) {
   dialog = dialog ?? document.body.appendChild(el('dialog', { class: 'dialog wide gallery', 'aria-label': t`图库` }))
   // 选图 takes a picture for a reply: the card's video CG (动态 CG) is not one, so it is not offered there.
   const usable = list => (pick ? list.filter(item => !isVideoCg(item.src)) : list)
@@ -31,15 +30,30 @@ export async function openGallery({ api, el, toast, guard, download, viewPicture
   const picked = new Set()
   const filter = { card: items.some(item => item.cardId === cardId) ? cardId : '', kind: '', query: '' }
   let shown = PAGE
+  let deleting = false
   // 立绘: the characters whose list is open (kept while the window is).
   const opened = new Set()
 
-  const cards = [...new Map(items.map(item => [item.cardId, item.cardName || t`（已删除的卡）`])).entries()]
-  const cardPick = el('select', { 'aria-label': t`角色卡` }, [el('option', { value: '', text: t`全部卡（${items.length} 张）` }), ...cards.map(([id, name]) => el('option', { value: id, text: t`${name}（${items.filter(item => item.cardId === id).length}）` }))])
-  cardPick.value = filter.card
+  const cards = new Map()
+  const cardPick = el('select', { 'aria-label': t`故事` })
+  function drawCardPick() {
+    const storyItems = items.filter(item => item.kind !== 'avatar')
+    const counts = new Map()
+    for (const item of storyItems) {
+      cards.set(item.cardId, item.cardName || t`（已删除的卡）`)
+      counts.set(item.cardId, (counts.get(item.cardId) ?? 0) + 1)
+    }
+    cardPick.replaceChildren(
+      el('option', { value: '', text: t`全部故事（${storyItems.length} 张图）` }),
+      ...[...cards].filter(([id]) => counts.has(id) || id === filter.card)
+        .map(([id, name]) => el('option', { value: id, text: t`${name}（${counts.get(id) ?? 0}）` })),
+    )
+    cardPick.value = filter.card
+  }
   const query = el('input', { type: 'search', placeholder: t`搜索提示词、对话名、角色名`, autocomplete: 'off', spellcheck: 'false' })
   const kindButtons = [['', t`全部`], ...Object.entries(KIND_NAMES())].map(([kind, text]) => el('button', { type: 'button', text, 'aria-pressed': String(kind === filter.kind), onclick: () => {
     filter.kind = kind
+    cardPick.disabled = kind === 'avatar'
     for (const button of kindButtons) button.setAttribute('aria-pressed', String(button === kindButtons.find(b => b.dataset.kind === kind)))
     shown = PAGE
     draw()
@@ -61,42 +75,56 @@ export async function openGallery({ api, el, toast, guard, download, viewPicture
 
   const matching = () => {
     const words = filter.query.trim().toLowerCase()
-    return items.filter(item => (!filter.card || item.cardId === filter.card) && (!filter.kind || item.kind === filter.kind)
+    return items.filter(item => (!pick || item.kind !== 'avatar') && (!filter.card || filter.kind === 'avatar' || item.cardId === filter.card) && (!filter.kind || item.kind === filter.kind)
       && (!words || [item.prompt, item.chatTitle, item.name, item.cardName].some(text => String(text ?? '').toLowerCase().includes(words))))
   }
 
   // 卡的画风 (plans/37): a picture of a card with a few styles says which it is in.
   const label = item => [KIND_NAMES()[item.kind], item.name || item.chatTitle, item.styleName ?? '', item.at ? new Date(item.at).toLocaleDateString() : ''].filter(Boolean).join(' · ')
 
-  /** One picture to pick: a click picks it or lets it go; its magnifier (top left) shows it full size. */
+  const selectedForDeletion = (list = matching()) => [...new Map(list
+    .filter(item => picked.has(item.id) && (['reply', 'scene', 'cg'].includes(item.kind)))
+    .map(item => [item.id, item])).values()]
+
+  function togglePick(item, tileEl, control, list) {
+    if (deleting) return
+    if (picked.has(item.id)) picked.delete(item.id)
+    else picked.add(item.id)
+    tileEl.classList.toggle('picked', picked.has(item.id))
+    control.setAttribute('aria-pressed', String(picked.has(item.id)))
+    drawCount(list)
+  }
+
   function tile(item, list, text = label(item)) {
-    const video = isVideoCg(item.src)
-    const box = el('button', { type: 'button', class: `gallery-item${picked.has(item.id) ? ' picked' : ''}`, title: [label(item), item.prompt].filter(Boolean).join('\n'), 'aria-pressed': String(picked.has(item.id)) }, [
-      // 动态 CG: its first frame, playing while pointed at.
-      video ? videoThumb(item.src) : el('img', { src: item.src, alt: '', loading: 'lazy', decoding: 'async' }),
-      el('span', { class: 'gallery-check', 'aria-hidden': 'true' }),
-      item.styleName ? el('span', { class: 'vn-style-tag gallery-style', text: item.styleName }) : null,
-      el('span', { class: 'gallery-label', text }),
-    ])
-    if (video) hoverPlay(box)
-    box.addEventListener('click', () => {
-      // 选图: one at a time.
+    const avatar = item.kind === 'avatar'
+    const caption = label(item)
+    const selected = picked.has(item.id)
+    const box = el('div', { class: `gallery-item${selected ? ' picked' : ''}` })
+    const check = el('button', { type: 'button', class: 'gallery-check',
+      'aria-label': avatar ? t`选择头像：${item.name}` : t`选择图片：${caption}`,
+      'aria-pressed': String(selected), onclick: () => select(),
+    })
+    const select = () => {
       if (pick) {
+        if (deleting) return
         const was = picked.has(item.id)
         picked.clear()
         if (!was) picked.add(item.id)
-        return draw()
-      }
-      if (picked.has(item.id)) picked.delete(item.id)
-      else picked.add(item.id)
-      box.classList.toggle('picked', picked.has(item.id))
-      box.setAttribute('aria-pressed', String(picked.has(item.id)))
-      drawCount(list)
-    })
-    if (!viewPicture) return box
-    const zoom = el('button', { type: 'button', class: 'gallery-zoom', title: t`看大图`, 'aria-label': t`看「${text}」的大图`, html: ICON_ZOOM })
-    zoom.addEventListener('click', () => viewPicture(item.src, item.prompt || [item.cardName, item.name || item.chatTitle].filter(Boolean).join(' · '), label(item), { cutout: item.kind === 'sprite' || item.kind === 'foe' }))
-    return el('div', { class: 'gallery-cell' }, [box, zoom])
+        draw()
+      } else togglePick(item, box, check, list)
+    }
+    const open = el('button', { type: 'button', class: avatar ? 'gallery-actor-open' : 'gallery-picture-open',
+      'aria-label': pick ? t`选择图片：${caption}` : avatar ? t`打开人物卡：${item.name}` : t`查看大图：${caption}`,
+      title: [caption, item.prompt].filter(Boolean).join('\n'),
+      onclick: guard(async () => {
+        if (pick) select()
+        else if (avatar) await openActor?.(item.actorId)
+        else viewPicture?.(item.src, item.prompt || '', caption, { cutout: item.kind === 'sprite' || item.kind === 'foe' })
+      }),
+    }, [isVideoCg(item.src) ? videoThumb(item.src) : el('img', { src: item.src, alt: '', loading: 'lazy', decoding: 'async' }), item.styleName ? el('span', { class: 'vn-style-tag gallery-style', text: item.styleName }) : null, el('span', { class: 'gallery-label', text })])
+    if (isVideoCg(item.src)) hoverPlay(open)
+    box.append(open, check)
+    return box
   }
 
   /** The 立绘 and expressions by character: [{ key, cardName, who, items }], by card, then name. */
@@ -132,7 +160,7 @@ export async function openGallery({ api, el, toast, guard, download, viewPicture
     }
     spriteList.replaceChildren(...(groups.length ? groups.map(group => {
       const ids = group.items.map(item => item.id)
-      const pickAll = el('button', { type: 'button', class: 'btn ghost small', text: t`选这组`, onclick: own(() => {
+      const pickAll = pick ? null : el('button', { type: 'button', class: 'btn ghost small', text: t`选这组`, onclick: own(() => {
         const all = ids.every(id => picked.has(id))
         for (const id of ids) {
           if (all) picked.delete(id)
@@ -140,7 +168,7 @@ export async function openGallery({ api, el, toast, guard, download, viewPicture
         }
         draw()
       }) })
-      const save = el('button', { type: 'button', class: 'btn small', text: t`导出`, title: t`把这个角色的立绘和表情导出成一个压缩包`, onclick: own(guard(async () => {
+      const save = pick ? null : el('button', { type: 'button', class: 'btn small', text: t`导出`, title: t`把这个角色的立绘和表情导出成一个压缩包`, onclick: own(guard(async () => {
         save.disabled = true
         try {
           await exportIds(ids, t`${group.cardName}-${group.who}-立绘`)
@@ -198,9 +226,11 @@ export async function openGallery({ api, el, toast, guard, download, viewPicture
       return
     }
     count.textContent = t`列出 ${list.length} 张，已选 ${picked.size} 张`
-    exportButton.disabled = !picked.size
+    exportButton.disabled = deleting || !picked.size
     exportButton.textContent = picked.size ? t`导出所选（${picked.size}）` : t`导出所选`
-    deleteButton.disabled = !picked.size
+    const deletable = selectedForDeletion(list).length
+    deleteButton.disabled = deleting || !deletable
+    deleteButton.textContent = deletable ? t`删除所选（${deletable}）` : t`删除所选`
   }
 
   cardPick.onchange = () => {
@@ -214,10 +244,12 @@ export async function openGallery({ api, el, toast, guard, download, viewPicture
     draw()
   })
   selectAll.onclick = () => {
+    if (deleting) return
     for (const item of matching()) picked.add(item.id)
     draw()
   }
   clear.onclick = () => {
+    if (deleting) return
     picked.clear()
     draw()
   }
@@ -225,35 +257,47 @@ export async function openGallery({ api, el, toast, guard, download, viewPicture
     if (!picked.size) return
     exportButton.disabled = true
     try {
-      await exportIds([...picked], filter.card ? cards.find(([id]) => id === filter.card)?.[1] ?? t`图库` : t`图库`)
+      const name = filter.card && filter.kind !== 'avatar' ? cards.get(filter.card) ?? t`图库` : t`图库`
+      await exportIds([...picked], name)
     } finally {
       drawCount()
     }
   })
 
-  // 删除所选: gone from where each lives (the reply, the card's backgrounds, 立绘, CG), asked once.
   deleteButton.onclick = guard(async () => {
-    if (!picked.size) return
-    const chosenItems = items.filter(item => picked.has(item.id))
-    const kinds = [...new Set(chosenItems.map(item => KIND_NAMES()[item.kind]))].join(t`、`)
-    const base = chosenItems.some(item => item.kind === 'sprite' && item.face === 'neutral') ? t`删掉立绘本身后，表情还在，要的话一起选上。` : ''
-    // 卡的画风 (plans/37): the card's own picture deleted takes the same one in the other styles along, picked or not.
-    const styles = chosenItems.some(item => item.hasStyles) ? t`默认画风的立绘、表情和衣服，别的画风的这张也一起删。` : ''
-    if (!confirm(t`删除选中的 ${picked.size} 张图（${kinds}）？删了找不回来：对话里的配图、卡的背景、立绘、CG 和敌人图鉴的立绘都会跟着没了（敌人本身还留在图鉴里）。${base + styles}`)) return
-    deleteButton.disabled = true
+    if (deleting) return
+    const targets = selectedForDeletion()
+    if (!targets.length) return
+    const replies = targets.filter(item => item.kind === 'reply' || item.kind === 'cg').length
+    const scenes = targets.length - replies
+    const messages = [
+      t`删除选中的 ${targets.length} 张图片？`,
+      replies ? t`${replies} 张配图和 CG 将被移除，保留对话原文。` : '',
+      scenes ? t`${scenes} 张背景图将从对应场景中移除，保留场景名称和触发词。` : '',
+    ]
+    if (!confirm(messages.filter(Boolean).join('\n\n'))) return
+    deleting = true
+    drawCount()
     try {
-      const { removed, missing } = await api('/api/gallery/delete', { method: 'POST', body: { ids: [...picked] } })
-      toast(missing ? t`删了 ${removed} 张，${missing} 张已经不在了` : t`删了 ${removed} 张`, 5000)
-      picked.clear()
+      const { removed } = await api('/api/gallery/delete', { method: 'POST', body: { ids: targets.map(item => item.id), confirmed: true } })
       items = usable((await api('/api/gallery')).items)
-      // The counts in the card list follow.
-      for (const option of cardPick.options) {
-        const many = option.value ? items.filter(item => item.cardId === option.value).length : items.length
-        const name = option.value ? cards.find(([id]) => id === option.value)?.[1] ?? '' : ''
-        option.textContent = option.value ? t`${name}（${many}）` : t`全部卡（${many} 张）`
-      }
+      const remaining = new Set(items.map(item => item.id))
+      const gone = targets.filter(item => !remaining.has(item.id))
+      const missing = Math.max(0, gone.length - removed)
+      const failed = targets.length - gone.length
+      for (const id of picked) if (!remaining.has(id)) picked.delete(id)
+      const scrollTop = grid.scrollTop
+      drawCardPick()
       draw()
+      grid.scrollTop = scrollTop
+      if (gone.length) await onDeleted?.(gone)
+      toast([
+        t`已删除 ${removed} 张图片`,
+        missing ? t`${missing} 张图片已变更或不在图库` : '',
+        failed ? t`${failed} 张图片暂未删除，可重试` : '',
+      ].filter(Boolean).join(t`，`), 5000)
     } finally {
+      deleting = false
       drawCount()
     }
   })
@@ -281,14 +325,15 @@ export async function openGallery({ api, el, toast, guard, download, viewPicture
 
   dialog.replaceChildren(el('form', { method: 'dialog' }, [
     el('div', { class: 'library-head' }, pick
-      ? [el('h2', { text: t`选一张配图` }), el('p', { class: 'muted small', text: t`从画过、传过的图里选一张当这段的配图（每轮的配图、背景、立绘、卡的 CG、敌人图鉴的立绘），也可以上传本地图片。点一张选中，再点「用这张」。` })]
-      : [el('h2', { text: t`图库` }), el('p', { class: 'muted small', text: t`所有卡和对话里画过、传过的图：每轮的配图和 CG、背景、立绘和表情、卡的 CG、敌人图鉴的立绘。点图选中，选好后导出成一个压缩包（按卡和种类分好文件夹），或者删掉。` })]),
+      ? [el('h2', { text: t`选一张配图` }), el('p', { class: 'muted small', text: t`从画过、传过的图里选一张当这段的配图（每轮的配图、背景、立绘、卡的 CG），也可以上传本地图片。点一张选中，再点「用这张」。` })]
+      : [el('h2', { text: t`图库` }), el('p', { class: 'muted small', text: t`点击头像打开人物卡，点击其他图片查看大图。点右上角勾选图片。` })]),
     el('div', { class: 'library-tools gallery-tools' }, [cardPick, query, el('div', { class: 'seg', role: 'group', 'aria-label': t`种类` }, kindButtons), el('span', { class: 'row gallery-fold' }, [openAll, closeAll])]),
     grid,
     spriteList,
     el('div', { class: 'row', style: 'justify-content: center' }, [more]),
-    el('div', { class: 'row between' }, [count, el('div', { class: 'row' }, buttons)]),
+    el('div', { class: 'row between gallery-actions' }, [count, el('div', { class: 'row gallery-actions' }, buttons)]),
   ]))
+  drawCardPick()
   dialog.classList.toggle('picking', pick)
   draw()
   const closed = new Promise(resolve => {

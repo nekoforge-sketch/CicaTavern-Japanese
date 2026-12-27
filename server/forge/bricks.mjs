@@ -5,6 +5,8 @@
 // Everything runs on what SillyTavern has too: entries, regex and {{random}}, so a card keeps them when exported.
 // The prompts name no genre: a brick is for any kind of card.
 import { EVENT_RATES, cleanPath } from '../../web/shared/status.js'
+import { msg } from '../i18n.mjs'
+import { currentStoryBricks } from '../scene-response.mjs'
 import { CREATION_TALK, creationEntry, creationPlan, creationReady, creationScripts, creationText } from './creation.mjs'
 import { regexEntry } from './status.mjs'
 
@@ -493,9 +495,9 @@ export const withWorldStages = (content, stages) => content.split('\n').map(line
 /** A brick entry's text. */
 export function brickContent(part, plan, english, root = english ? 'Protagonist' : '主角') {
   if (part === 'selfcheck') return selfCheckText(plan.selfcheck, english)
-  if (part === 'events') return eventsText(plan.random_events, english)
+  if (part === 'events') return currentStoryBricks(eventsText(plan.random_events, english))
   if (part === 'judge') return judgeText(plan.judge, english)
-  if (part === 'world') return worldText(plan.world_moves, english)
+  if (part === 'world') return currentStoryBricks(worldText(plan.world_moves, english))
   if (part === 'schedule') return scheduleText(plan.schedule, english)
   if (part === 'relations') return relationsText(plan.relations, english)
   if (part === 'routes') return routesText(plan.routes, english)
@@ -623,13 +625,33 @@ export function brickCost(plan, english) {
   return { always: entries + check * 2, reply: check + (judgeReady(plan.judge) ? JUDGMENT : 0) }
 }
 
+/** Localized display name of a brick id. */
+export const brickTitle = brick => ({
+  books: msg`随身记录册`,
+  selfcheck: msg`人设与逻辑自查`,
+  events: msg`随机遭遇事件`,
+  judge: msg`实力境界判定表`,
+  world: msg`后台世界推进`,
+  schedule: msg`角色日程作息`,
+  relations: msg`人物关系网`,
+  routes: msg`多分支与结局`,
+  creation: msg`开局捏人问卷`,
+})[brick] ?? brick
+
+/** What of `bricks` is still missing or invalid on `plan` (story events cannot replace random_events). */
+export function planBrickMissing(plan, bricks = []) {
+  const picked = [...new Set(Array.isArray(bricks) ? bricks : [])]
+  return picked.filter(brick => {
+    if (brick === 'events') return !plan?.random_events?.groups?.length
+    if (brick === 'judge') return !judgeReady(plan?.judge)
+    if (brick === 'world') return !plan?.world_moves?.lines?.length
+    if (brick === 'schedule') return !scheduleReady(plan?.schedule)
+    if (brick === 'relations') return !relationsReady(plan?.relations)
+    if (brick === 'routes') return !routesReady(plan?.routes)
+    if (brick === 'creation') return !creationReady(plan)
+    return false
+  })
+}
+
 /** What a brick that was picked is still missing, by brick. */
-export const brickGaps = plan => [
-  ...(plan.bricks?.includes('events') && !plan.random_events?.groups.length ? ['events'] : []),
-  ...(plan.bricks?.includes('judge') && !judgeReady(plan.judge) ? ['judge'] : []),
-  ...(plan.bricks?.includes('world') && !plan.world_moves?.lines.length ? ['world'] : []),
-  ...(plan.bricks?.includes('schedule') && !scheduleReady(plan.schedule) ? ['schedule'] : []),
-  ...(plan.bricks?.includes('relations') && !relationsReady(plan.relations) ? ['relations'] : []),
-  ...(plan.bricks?.includes('routes') && !routesReady(plan.routes) ? ['routes'] : []),
-  ...(plan.bricks?.includes('creation') && !creationReady(plan) ? ['creation'] : []),
-]
+export const brickGaps = plan => planBrickMissing(plan, plan?.bricks ?? [])

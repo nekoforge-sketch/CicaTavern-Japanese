@@ -24,7 +24,7 @@ import { t } from '/i18n.js'
 import { pngOf } from '/forge.js'
 import { CARD_FIELDS, EDIT_ACCESS, cleanAccess } from '/shared/card-edit.js'
 import { regexChangeParts } from '/regex.js'
-import { EFFECTS, cleanStatusSpec } from '/shared/status.js'
+import { EFFECTS, cleanStatusSpec, lookTokensUsed } from '/shared/status.js'
 import { coverWords } from '/shared/cover.js'
 import { coverPage } from '/cover.js'
 import { statusBar } from '/status.js'
@@ -59,11 +59,12 @@ const REGEX_KINDS = new Set(['regex', 'newRegex', 'removeRegex'])
 
 /**
  * @param deps - { api, el, toast, guard, saveFile, getChat, isGenerating, openProviders, openCheck(cardId) (检查这张卡),
- *   openBook(cardId) (the entries window on the card's own book), onChatChanged(chatView),
+ *   openBook(cardId) (the entries window on the card's own book),
+ *   getBooks(), openBookMounts(card, onSaved), onChatChanged(chatView),
  *   onCardChanged(cardId, { avatar }) (the list, the card's details and its picture follow),
  *   pickDraw(options) (web/draw-choice.js: the 画图方式 and model for one drawing) }
  */
-export function initCardEdit({ api, el, toast, guard, saveFile, saveDownload = null, getChat, isGenerating, openProviders, openCheck, openBook, onChatChanged, onCardChanged, pickDraw, openPlots = null }) {
+export function initCardEdit({ api, el, toast, guard, saveFile, saveDownload = null, getChat, isGenerating, openProviders, openCheck, openBook, getBooks, openBookMounts, onChatChanged, onCardChanged, pickDraw, openPlots = null }) {
   const $ = id => document.getElementById(id)
   const dialog = $('card-edit-dialog')
   const state = {
@@ -76,6 +77,7 @@ export function initCardEdit({ api, el, toast, guard, saveFile, saveDownload = n
     kept: [], // 抽图历史: the avatars kept (replaced, or drawn and not taken), newest first
     withRegex: false, // the exports take the 正则集 attached to the card along (?regex=sets)
     status: null, // 状态栏: GET /api/cards/:id/check/status; null while it is read, or from a server without it
+    statusPictures: null, // Pictures named by the current card's status skin, shared by its previews.
     tuning: null, // 调整样式 open: what statusEditor keeps, { spec, paged }
     access: readAccess(), // 向导能看、能改的
   }
@@ -140,7 +142,7 @@ export function initCardEdit({ api, el, toast, guard, saveFile, saveDownload = n
     dialog.replaceChildren(
       el('div', { class: 'forge ce' }, [
         el('header', { class: 'forge-head' }, [
-          el('div', { class: 'forge-titles' }, [el('h2', { text: t`修改角色卡` }), view.sub]),
+          el('div', { class: 'forge-titles' }, [el('h2', { text: t`编辑故事` }), view.sub]),
           view.tabs,
           el('div', { class: 'forge-tools' }, [view.status, talk.model, close]),
         ]),
@@ -274,13 +276,13 @@ export function initCardEdit({ api, el, toast, guard, saveFile, saveDownload = n
             saveDownload(new URL(event.currentTarget.href).pathname + new URL(event.currentTarget.href).search, `${card.name}.png`, 'image/png')
           }, title: t`图片里带着整张卡（包括这里的修改），SillyTavern 可以直接导入`, text: t`导出 PNG` }) : null,
           el('button', { type: 'button', class: 'btn small ghost', text: t`导出 JSON`, title: t`SillyTavern 的角色卡 JSON，包括这里的修改`, onclick: () => exportJson() }),
-          el('button', { type: 'button', class: 'btn small ghost', text: t`检查这张卡`, title: t`查写错和对不上的地方，也可以让模型提优化建议`, onclick: guard(async () => { await state.saving; await openCheck(state.card.id) }) }),
+          el('button', { type: 'button', class: 'btn small ghost', text: t`检查故事`, title: t`查写错和对不上的地方，也可以让模型提优化建议`, onclick: guard(async () => { await state.saving; await openCheck(state.card.id) }) }),
         ]),
         regexChoice(card),
         drawn?.image ? drawnBox(drawn) : null,
         (view.keptBox = el('div', { class: 'ce-kept' })),
         el('p', { class: 'hint', text: t`改动直接存进这张卡，对话、角色名册、立绘、场景和配图设置都不变。` }),
-        el('p', { class: 'hint', text: card.fromForge ? t`这张卡是「创作角色卡」做的：在那边再点「更新这张卡」，会换回草稿里的内容。` : t`从文件重新导入这张卡（选更新原来的卡）时，会换成文件里的版本，这里的修改不保留。` }),
+        el('p', { class: 'hint', text: card.fromForge ? t`这张卡是「创建故事」做的：在那边再点「更新这张卡」，会换回草稿里的内容。` : t`从文件重新导入这张卡（选更新原来的卡）时，会换成文件里的版本，这里的修改不保留。` }),
       ]),
     ])
   }
@@ -324,6 +326,7 @@ export function initCardEdit({ api, el, toast, guard, saveFile, saveDownload = n
 
   function greetingsSection(card) {
     const list = card.greetings.length ? card.greetings : ['']
+    const skipSet = new Set(card.creation?.skipGreetings ?? [])
     const areas = []
     const saveAll = () => save({ greetings: areas.map(area => area.value) }, { redraw: true })
     const blocks = list.map((text, i) => {
@@ -338,7 +341,11 @@ export function initCardEdit({ api, el, toast, guard, saveFile, saveDownload = n
           el('span', { class: 'grow' }),
           el('span', { class: 'ce-count', text: text ? t`${text.length.toLocaleString()} 字` : '' }),
           askButton(`greeting:${i}`, label),
-          i > 0 ? el('button', { type: 'button', class: 'btn ghost small danger', text: t`删除`, onclick: () => { if (confirm(t`删除开场白 ${i + 1}？`)) save({ greetings: areas.filter(a => a !== area).map(a => a.value) }, { redraw: true }) } }) : null,
+          i > 0 ? el('button', { type: 'button', class: 'btn ghost small danger', text: t`删除`, onclick: () => {
+            if (!confirm(t`删除开场白 ${i + 1}？`)) return
+            const nextSkip = [...skipSet].filter(idx => idx !== i).map(idx => (idx > i ? idx - 1 : idx))
+            save({ greetings: areas.filter(a => a !== area).map(a => a.value), ...(card.creation?.fields?.length ? { creationSkip: nextSkip } : {}) }, { redraw: true })
+          } }) : null,
         ]),
         area,
       ])
@@ -381,13 +388,21 @@ export function initCardEdit({ api, el, toast, guard, saveFile, saveDownload = n
     const own = card.bookEntries
       ? t`卡里自带 ${card.bookEntries} 条（启用 ${card.bookEnabled}，其中常驻 ${card.bookConstant}）`
       : t`这张卡还没有自带世界书。`
+    const mounted = new Set(card.worldbookIds)
+    const names = getBooks().filter(book => mounted.has(book.id)).map(book => book.name)
     return el('section', { class: 'plan-card' }, [
       el('header', {}, [el('h4', { text: t`世界书` })]),
       el('p', { class: 'ce-book-line' }, [
         el('span', { text: own }),
         el('button', { type: 'button', class: 'btn small', text: card.bookEntries ? t`查看和编辑条目` : t`新建第一个条目`, onclick: () => editBook() }),
       ]),
-      card.worldbookIds.length ? el('p', { class: 'hint', text: t`另外挂了 ${card.worldbookIds.length} 本独立世界书，在「设置 → 世界书与状态 → 挂载的世界书」里管理。` }) : null,
+      el('div', { class: 'ce-book-line' }, [
+        el('strong', { text: t`已挂载世界书` }),
+        el('button', { type: 'button', class: 'btn small', text: t`管理挂载`, onclick: manageBookMounts }),
+      ]),
+      names.length
+        ? el('ul', {}, names.map(name => el('li', { class: 'book-name', text: name })))
+        : el('p', { class: 'hint', text: t`未挂载独立世界书` }),
       el('p', { class: 'hint', text: t`人物、地点和设定的条目也可以在「对话修改」里让向导加，比如：加一个青梅竹马的 NPC 条目。` }),
     ])
   }
@@ -411,7 +426,22 @@ export function initCardEdit({ api, el, toast, guard, saveFile, saveDownload = n
   /** The bar as it shows at the start of a chat, or a line saying there is none. */
   function barPreview(spec, variables, note = t`预览 · 初始值`) {
     const shown = cleanStatusSpec(spec)
-    return el('div', { class: 'status-preview cc-status-preview' }, [(shown && statusBar(el, shown, variables, { collapsible: false, note })) || el('p', { class: 'hint', text: t`还没有要显示的项。` })])
+    const preview = el('div', { class: 'status-preview cc-status-preview' })
+    const draw = (art = null) => {
+      preview.replaceChildren((shown && statusBar(el, shown, variables, { collapsible: false, remembers: false, note, art })) || el('p', { class: 'hint', text: t`还没有要显示的项。` }))
+    }
+    draw()
+    const id = state.card?.id
+    if (id && shown?.skin && lookTokensUsed(shown.skin.css).length) {
+      if (!state.statusPictures) state.statusPictures = api(`/api/cards/${id}/look-pictures`).then(
+        data => ({ lookPictures: Object.fromEntries((data?.pictures ?? []).map(item => [item.token, item.url])) }),
+        () => null,
+      )
+      state.statusPictures.then(art => {
+        if (art && state.card?.id === id && preview.isConnected) draw(art)
+      })
+    }
+    return preview
   }
 
   function statusSection(data) {
@@ -436,7 +466,7 @@ export function initCardEdit({ api, el, toast, guard, saveFile, saveDownload = n
         el('div', { class: 'cc-actions' }, [
           el('button', { type: 'button', class: 'btn ghost small', text: t`取消`, onclick: () => { state.tuning = null; renderStatus() } }),
           el('span', { class: 'grow' }),
-          el('button', { type: 'button', class: 'btn primary small', disabled: busy, text: t`保存`, onclick: () => takeStatus([{ id: tune.id, edits: { [change.id]: { spec: state.tuning.spec } } }], t`状态栏已保存`) }),
+          el('button', { type: 'button', class: 'btn primary small', disabled: busy, text: t`确认并保存`, onclick: () => takeStatus([{ id: tune.id, edits: { [change.id]: { spec: state.tuning.spec } } }], t`状态栏已保存`) }),
         ]),
       ])
     }
@@ -821,6 +851,16 @@ export function initCardEdit({ api, el, toast, guard, saveFile, saveDownload = n
     await openBook(id)
   })
 
+  const manageBookMounts = guard(async () => {
+    await state.saving
+    const card = state.card
+    await openBookMounts(card, ids => {
+      if (state.card?.id !== card.id) return
+      state.card.worldbookIds = ids
+      renderMain()
+    })
+  })
+
   // ─── 对话修改 (talk.js) ───────────────────────────────────────────────
   const KIND_TEXT = { field: '', greeting: '', entry: t`世界书`, newEntry: t`新条目`, removeEntry: t`删除条目`, chatState: t`对话变量` }
 
@@ -960,6 +1000,7 @@ export function initCardEdit({ api, el, toast, guard, saveFile, saveDownload = n
       talk.reset()
       view.main.scrollTop = 0
     }
+    state.statusPictures = null
     absorb(card)
     showPane(say ? 'assist' : status ? 'card' : state.pane)
     renderMain()

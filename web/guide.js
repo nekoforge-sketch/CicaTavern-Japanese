@@ -57,6 +57,7 @@ export function initGuide({ api, el, guard, toast, getChat, setChat, getModels, 
   const panel = el('section', { class: 'guide-panel', role: 'dialog', 'aria-modal': 'false', 'aria-label': t`剧情向导`, hidden: true }, [head, sub, thread, mapBox, compose])
   document.body.append(panel)
   const isOpen = () => !panel.hidden
+  let openRequest = 0
 
   // Docked above the input box, bottom right; dragged by its title row to where the player wants it, and resized by its
   // edges and corners, both kept on this device; a double click there puts it back. A phone has it as a sheet from the
@@ -169,6 +170,7 @@ export function initGuide({ api, el, guard, toast, getChat, setChat, getModels, 
   const url = () => `/api/chats/${state.chatId}/guide`
 
   function close() {
+    ++openRequest
     panel.hidden = true
     clearTimeout(state.poll)
     document.getElementById('guide-open')?.setAttribute('aria-expanded', 'false')
@@ -262,7 +264,10 @@ export function initGuide({ api, el, guard, toast, getChat, setChat, getModels, 
     place()
     showTab(tab ?? (state.tab === 'plot' ? 'plot' : 'talk'))
     renderModels()
-    await load(await api(url()))
+    const request = ++openRequest
+    const view = await api(url())
+    if (request !== openRequest || getChat()?.id !== chat.id) return
+    load(view)
     if (state.tab === 'plot') return
     if (!touchKeyboard.matches) input.focus()
   }
@@ -527,5 +532,5 @@ export function initGuide({ api, el, guard, toast, getChat, setChat, getModels, 
     }
   }
 
-  return { open: guard(open), sync }
+  return { open: guard(open), toggle: guard(() => isOpen() ? close() : open()), sync }
 }

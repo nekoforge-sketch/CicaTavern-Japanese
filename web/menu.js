@@ -192,16 +192,19 @@ export function comboBox(el, { input, options, empty = '' }) {
  * @param form - the form inside it that holds every part.
  * @param el - the page's element helper.
  * @param title - the menu's own title.
+ * @param sidebar - keep the categories visible beside the main settings pane.
  * @param edits - target => whether a change to it waits for 保存.
  * @param onPage - (shown, left) after the page changes; a page's id, or null for the menu.
  */
-export function createMenu({ dialog, form, el, title: menuTitle, edits = countsAsEdit, onPage = () => {} }) {
+export function createMenu({ dialog, form, el, title: menuTitle, edits = countsAsEdit, onPage = () => {}, sidebar = false }) {
   dialog.classList.add('menu-dialog')
+  if (sidebar) dialog.classList.add('menu-with-sidebar')
   form.classList.add('menu-form')
   let sections = []
   let current = null
   let dirty = false
   let only = null // the one panel this opening shows as the menu (a window of its own), else every panel
+  let category = null
   let view = null // the mounted layout's parts
 
   const setDirty = value => {
@@ -295,11 +298,13 @@ export function createMenu({ dialog, form, el, title: menuTitle, edits = countsA
     // The page the window was opened on, back on the menu: its panel stands open.
     const startPanel = panels.find(panel => panel.rows.includes(current))?.id
     if (startPanel) openPanels.add(startPanel)
+    const categories = new Map()
     const panelNodes = panels.map(panel => {
       const rows = el('div', { class: 'menu-panel-inner' }, panel.rows.map(row => {
         if (typeof row !== 'string') return row
         const section = sections.find(s => s.id === row)
         if (!section) return null
+        categories.set(row, panel.id)
         // A page says where it sits: its panel, unless it says more itself.
         section.crumb = section.crumb ?? (section.tag ? `${panel.title} · ${section.tag}` : panel.title)
         const made = entry(section)
@@ -321,7 +326,7 @@ export function createMenu({ dialog, form, el, title: menuTitle, edits = countsA
         el('div', { class: 'menu-panel-rows', id: rowsId }, [rows]),
       ])
       node.parts = { toggle, rows, peek, alert }
-      setOpen(node, openPanels.has(panel.id), false)
+      setOpen(node, sidebar || openPanels.has(panel.id), false)
       return node
     })
     const home = el('div', { class: 'menu-home' }, [...panelNodes, note ? el('p', { class: 'menu-home-note', text: note }) : null])
@@ -354,21 +359,38 @@ export function createMenu({ dialog, form, el, title: menuTitle, edits = countsA
       }
     })
     const body = el('div', { class: 'menu-body' }, [home, ...panes, found])
+    const categoryButtons = new Map(sidebar ? panels.map(panel => [panel.id, el('button', {
+      type: 'button', class: 'menu-category', 'data-category': panel.id,
+      onclick: () => selectCategory(panel.id),
+    }, [el('span', { 'aria-hidden': 'true', html: panel.icon }), el('span', { text: panel.title })])]) : [])
+    const middle = sidebar ? el('div', { class: 'menu-main' }, [
+      el('nav', { class: 'menu-nav', 'aria-label': menuTitle }, [...categoryButtons.values()]),
+      body,
+    ]) : body
     const dirtyNote = el('span', { class: 'menu-dirty', hidden: true, text: t`有改动还没保存` })
     const saveButton = save ? el('button', { type: 'button', class: 'btn primary', text: save.text ?? t`保存`, onclick: save.onClick }) : null
     const closeButton = el('button', { type: 'button', class: 'btn', text: t`关闭`, onclick: () => up() })
     const head = el('div', { class: 'menu-head' }, [back, el('div', { class: 'menu-titles' }, [crumb, title]), finder])
     form.replaceChildren(
       head,
-      body,
+      middle,
       el('div', { class: 'menu-foot' }, [
         el('div', { class: 'row' }, footStart),
         el('div', { class: 'row' }, [dirtyNote, ...footEnd, closeButton, saveButton]),
       ]),
     )
-    view = { home, homeTitle, head, panels: panelNodes, panes, back, crumb, title, body, found, finder, entries, dirtyNote, saveButton, closeButton }
+    view = { home, homeTitle, head, panels: panelNodes, panes, back, crumb, title, body, found, finder, entries, categories, categoryButtons, dirtyNote, saveButton, closeButton }
     setDirty(dirty)
     show(sections.some(s => s.id === current && !s.action) ? current : null)
+  }
+
+  /** Display one of the existing groups. Keep all form fields mounted. */
+  function selectCategory(id) {
+    const button = view?.categoryButtons.get(id)
+    if (!button || button.hidden) return
+    if (category === id && !current && view.found.hidden) return
+    category = id
+    show()
   }
 
   /** What the box found, in place of the menu or the page; with nothing typed they come back. */
@@ -409,6 +431,7 @@ export function createMenu({ dialog, form, el, title: menuTitle, edits = countsA
     const section = sections.find(s => s.id === id && !s.action) ?? null
     const was = current
     current = section?.id ?? null
+    if (sidebar && section) category = view.categories.get(section.id) ?? category
     // Once on the menu, every page is one level below it.
     if (!section) entered = null
     view.closeButton.textContent = goesBack() ? t`返回` : t`关闭`
@@ -421,11 +444,16 @@ export function createMenu({ dialog, form, el, title: menuTitle, edits = countsA
     view.crumb.textContent = section?.crumb ?? ''
     view.title.textContent = section ? section.title : view.homeTitle
     if (!section) refresh()
+    else if (sidebar) showCategory()
     view.body.scrollTop = 0
     // The row clicked (or the page left) is hidden now: focus stays in the window, so its next Esc is the
     // menu's one level up rather than the browser closing the window from the page behind it.
     const focused = document.activeElement
-    if (!dialog.contains(focused) || focused.closest('[hidden]')) (section ? view.back : view.entries.get(was)?.button)?.focus({ preventScroll: true })
+    if (!dialog.contains(focused) || focused.closest('[hidden]')) {
+      const target = section ? view.back : view.entries.get(was)?.button
+      const visible = target && !target.closest('[hidden]') ? target : view.categoryButtons.get(category)
+      visible?.focus({ preventScroll: true })
+    }
     const shown = section ? view.panes.find(pane => pane.dataset.section === current) : view.home
     if (direction && shown && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
       shown.classList.remove('enter-forward', 'enter-back')
@@ -437,7 +465,8 @@ export function createMenu({ dialog, form, el, title: menuTitle, edits = countsA
 
   /** Each row's summary and status, as the form shows the settings now. */
   function refresh() {
-    for (const { section, button, summary, status } of view?.entries.values() ?? []) {
+    if (!view) return
+    for (const { section, button, summary, status } of view.entries.values()) {
       button.hidden = Boolean(typeof section.hidden === 'function' ? section.hidden() : section.hidden)
       summary.textContent = section.summary?.() ?? ''
       // 'need': nothing usable set up yet; the whole row stands out.
@@ -451,9 +480,12 @@ export function createMenu({ dialog, form, el, title: menuTitle, edits = countsA
     for (const panel of view?.panels ?? []) {
       const { rows, peek, alert } = panel.parts
       const shown = [...rows.children].filter(row => !row.hidden)
-      panel.hidden = (only && panel.dataset.panel !== only) || !shown.length
+      const unavailable = Boolean(only && panel.dataset.panel !== only) || !shown.length
+      const button = view.categoryButtons.get(panel.dataset.panel)
+      if (button) button.hidden = unavailable
+      else panel.hidden = unavailable
       // On its own under its own title: its head needn't say the name again, and nothing folds.
-      const alone = only === panel.dataset.panel
+      const alone = sidebar || only === panel.dataset.panel
       panel.classList.toggle('alone', alone)
       if (alone && !panel.classList.contains('open')) setOpen(panel, true, false)
       peek.textContent = shown.map(row => row.querySelector('.menu-entry-title')?.firstChild?.textContent ?? '').filter(Boolean).join(' · ')
@@ -463,6 +495,26 @@ export function createMenu({ dialog, form, el, title: menuTitle, edits = countsA
       alert.className = warned ? warned.className : 'menu-pill'
       alert.textContent = warned?.textContent ?? ''
     }
+    if (sidebar) {
+      const active = view.categoryButtons.get(category)
+      if (!active || active.hidden) category = [...view.categoryButtons].find(([, button]) => !button.hidden)?.[0] ?? null
+      showCategory()
+    }
+  }
+
+  function showCategory() {
+    let selected = null
+    for (const panel of view.panels) {
+      const id = panel.dataset.panel
+      const button = view.categoryButtons.get(id)
+      panel.hidden = button.hidden || id !== category
+      if (id !== category) button.removeAttribute('aria-current')
+      else if (!button.hasAttribute('aria-current')) {
+        button.setAttribute('aria-current', 'true')
+        selected = button
+      }
+    }
+    if (dialog.open) selected?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
   }
 
   /** Close; with unsaved changes, ask first. */
@@ -475,6 +527,7 @@ export function createMenu({ dialog, form, el, title: menuTitle, edits = countsA
 
   return {
     mount,
+    selectCategory,
     show,
     refresh,
     close,
@@ -486,6 +539,7 @@ export function createMenu({ dialog, form, el, title: menuTitle, edits = countsA
       current = id
       entered = id
       only = panel
+      category = null
       openPanels.clear()
       setDirty(false)
     },

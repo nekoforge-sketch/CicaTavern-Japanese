@@ -95,4 +95,3 @@ export function sortRows(list, { rows, handle, key, onMove }) {
     view.addEventListener('pointercancel', cancel, true)
   })
 }
-

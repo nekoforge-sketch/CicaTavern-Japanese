@@ -27,7 +27,12 @@ export async function readArtStyles(dirs, cardId) {
 export const pictureFiles = picture => [picture?.file, ...liveFiles(picture), ...Object.values(stylesOf(picture)).flatMap(styled => [styled.file, ...liveFiles(styled)])].filter(file => typeof file === 'string' && file)
 
 /** Every file sprites.json names, once for each record that names it. */
-export const spriteFiles = ({ sprites, expressions, outfits } = {}) => [...Object.values(sprites ?? {}), ...[...Object.values(expressions ?? {}), ...Object.values(outfits ?? {})].flatMap(own => Object.values(own ?? {}))].flatMap(pictureFiles)
+export function spriteFiles({ sprites, expressions, outfits } = {}) {
+  const records = own => Object.values(own ?? {})
+  // Named sets store a sprite and faces. Wardrobe entries store a picture directly.
+  const looks = records(outfits).flatMap(records).flatMap(set => [set, set?.sprite, ...records(set?.expressions)])
+  return [...records(sprites), ...records(expressions).flatMap(records), ...looks].flatMap(pictureFiles)
+}
 
 export function createArtStyles(store) {
   const file = cardId => path.join(store.dirs.cards, cardId, ART_STYLES_FILE)

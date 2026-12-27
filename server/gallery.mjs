@@ -14,9 +14,10 @@ import { baseStyle, hasStyles, stylesOf, styleName } from '../web/shared/art-sty
 // The card's CG may be a short video (动态 CG, card-cgs.mjs): listed, exported and deleted like a picture.
 const FILE = /^[\w-]{1,80}\.(png|jpg|jpeg|webp|mp4|webm)$/
 // At most this many in one export, and this many bytes (the pictures are held in memory until the zip is fetched).
+const AVATAR_FILE = /^(?=.{1,120}$)(?!.*\.\.)[\w.\u4e00-\u9fa5-]+\.(png|jpe?g|webp|gif)$/i
 const MAX_EXPORT = 2000
 const MAX_EXPORT_BYTES = 600 * 1024 * 1024
-const KINDS = ['reply', 'scene', 'sprite', 'cg', 'foe']
+const KINDS = ['reply', 'scene', 'sprite', 'cg', 'foe', 'avatar']
 
 /** A name for a folder or a file in the zip: no path separators or characters Windows refuses. */
 const safeName = (text, fallback) => String(text ?? '').replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').replace(/\s+/g, ' ').trim().slice(0, 60) || fallback
@@ -123,6 +124,7 @@ export function createGallery(store, { scenes, media, cgs = null, rulebooks = nu
       for (const [entryId, own] of Object.entries(cast.outfits ?? {})) {
         const wardrobe = card.media?.roster?.find(entry => entry.id === entryId)?.wardrobe ?? []
         for (const [outfitId, picture] of Object.entries(own)) {
+          if (!picture?.file) continue
           const outfit = wardrobe.find(one => one.id === outfitId)?.name ?? ''
           sprite({ kind: 'sprite', cardId: card.id, cardName: card.name, chatId: '', chatTitle: '', name: `${names.get(entryId) ?? ''}·${outfit}`, entryId, who: names.get(entryId) ?? '', face: `outfit:${outfitId}`, outfitId, outfit }, picture)
         }
@@ -133,6 +135,13 @@ export function createGallery(store, { scenes, media, cgs = null, rulebooks = nu
         }
       }
     }
+    for (const actor of await store.actors.list()) {
+      if (!AVATAR_FILE.test(actor.avatar ?? '')) continue
+      const file = encodeURIComponent(actor.avatar)
+      const at = actor.updatedAt ?? ''
+      items.push({ id: `avatar:${actor.id}:${actor.avatar}`, kind: 'avatar', actorId: actor.id,
+        name: actor.name, src: `/api/actors/${encodeURIComponent(actor.id)}/files/${file}?v=${encodeURIComponent(at)}`, at })
+    }
     items.sort((a, b) => b.at.localeCompare(a.at))
     return { items }
   }
@@ -140,10 +149,15 @@ export function createGallery(store, { scenes, media, cgs = null, rulebooks = nu
   /** The bytes of one picture by its id, or null when it is gone. */
   async function read(id) {
     const [kind, owner, file] = String(id).split(':')
-    if (!KINDS.includes(kind) || !/^[\w-]{1,64}$/.test(owner ?? '') || !FILE.test(file ?? '')) return null
+    if (!KINDS.includes(kind) || !/^[\w-]{1,64}$/.test(owner ?? '') ||
+      !(kind === 'avatar' ? AVATAR_FILE : FILE).test(file ?? '')) return null
     try {
       if (kind === 'reply') return await media.readImage(owner, file)
       if (kind === 'scene') return (await scenes.readPicture(owner, file))?.data ?? null
+      if (kind === 'avatar') {
+        const actor = await store.actors.get(owner)
+        return actor.avatar === file ? (await store.actors.readAsset(owner, file)).buffer : null
+      }
       if (kind === 'cg') return (await cgs?.readPicture(owner, file))?.data ?? null
       if (kind === 'foe') return (await rulebooks?.readFoePicture(owner, file))?.data ?? null
       return (await scenes.readSprite(owner, file))?.data ?? null
@@ -161,7 +175,7 @@ export function createGallery(store, { scenes, media, cgs = null, rulebooks = nu
     if (!wanted.length) throw httpError(400, msg`没有选图`)
     if (wanted.length > MAX_EXPORT) throw httpError(400, msg`一次最多导出 ${MAX_EXPORT} 张`)
     const known = new Map((await list()).items.map(item => [item.id, item]))
-    const folders = { reply: msg`配图和CG`, scene: msg`背景`, sprite: msg`立绘`, cg: msg`卡的CG`, foe: msg`敌人图鉴` }
+    const folders = { reply: msg`配图和CG`, scene: msg`背景`, sprite: msg`立绘`, cg: msg`卡的CG`, foe: msg`敌人图鉴`, avatar: msg`人物头像` }
     const entries = []
     const used = new Set()
     let missing = 0
@@ -175,7 +189,8 @@ export function createGallery(store, { scenes, media, cgs = null, rulebooks = nu
       }
       const ext = id.split('.').pop()
       const card = safeName(item.cardName, item.cardId)
-      const folder = item.kind === 'reply' ? `${card}/${folders.reply}/${safeName(item.chatTitle, item.chatId)}` : `${card}/${folders[item.kind]}`
+      const folder = item.kind === 'avatar' ? folders.avatar
+        : item.kind === 'reply' ? `${card}/${folders.reply}/${safeName(item.chatTitle, item.chatId)}` : `${card}/${folders[item.kind]}`
       const stamp = item.at ? item.at.slice(0, 19).replace(/[T:]/g, '-') : ''
       const base = safeName([item.name, stamp].filter(Boolean).join(' '), id.split(':')[2].replace(/\.\w+$/, ''))
       let name = `${folder}/${base}.${ext}`

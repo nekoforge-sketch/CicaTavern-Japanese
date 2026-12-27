@@ -58,7 +58,7 @@ export function coverPage(el, { name, by = '', cover, palette = null, skin = nul
       title,
       el('i', { class: 'cover-rule', 'aria-hidden': 'true' }),
       cover.tagline ? el('p', { class: 'cover-tagline', text: cover.tagline }) : null,
-      cover.lines.length ? el('ul', { class: 'cover-lines' }, cover.lines.map((line, i) => el('li', { style: `--i:${i}`, text: line }))) : null,
+      cover.lines?.length ? el('ul', { class: 'cover-lines' }, cover.lines.map((line, i) => el('li', { style: `--i:${i}`, text: line }))) : null,
     ]),
     art?.portrait ? el('figure', { class: `cover-figure${art.zoom ? ' zoom' : ''}` }, el('img', { src: art.portrait, alt: '', draggable: 'false' })) : null,
     doors.length ? el('div', { class: 'cover-doors', role: 'group', 'aria-label': t`选一个开场` }, doors) : null,

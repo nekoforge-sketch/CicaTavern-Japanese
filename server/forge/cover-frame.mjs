@@ -63,7 +63,7 @@ export function coverHtml(card, { english = false } = {}) {
   const skin = card.statusBar?.skin ?? null
   const scope = skin ? skinClass(skin.css) : ''
   const code = kit.safe([
-    `const SPEC=null,COLORS=${data(colors)},SCOPE=${data(scope)},DICT=${english ? kit.englishTexts(said) : 'null'};`,
+    `const SPEC=null,COLORS=${data(colors)},SCOPE=${data(scope)},BG_SCOPE="",DICT=${english ? kit.englishTexts(said) : 'null'};`,
     `const DATA=${data({ name: card.name, by, cover, count })};`,
     script,
     BOOT,

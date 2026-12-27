@@ -26,6 +26,8 @@ const HIDDEN_BLOCKS = [
   SELF_CHECK_BLOCK,
   // 裁判表's judgment: a card shows it as it likes, but it is no story.
   /<judge>[\s\S]*?(?:<\/judge>|$)/gi,
+  // Mid-chat deferred entry markers: engine bookkeeping, never visible to the player.
+  /<cast_defer\b[^>]*\/?>/gi,
 ]
 
 // What a reply cut off may end in. The update and choices blocks run to the end of the text when unclosed, so a half
@@ -46,6 +48,23 @@ export function displayText(text) {
   let out = String(text ?? '')
   for (const re of HIDDEN_BLOCKS) out = out.replace(re, '')
   return out.replace(/\n{3,}/g, '\n\n').trim()
+}
+
+/**
+ * Visible story prose only (without `<initvar>`, `<动态设定>`, `<开场>`, `<记忆条目>`, options, templates or comments).
+ * Used when grounding character appearances so variable/YAML/system blocks never count as prose evidence.
+ */
+export function visibleStoryText(text) {
+  let out = displayText(text)
+  out = out
+    .replace(/<initvar>[\s\S]*?(?:<\/initvar>|$)/gi, '')
+    .replace(/<(动态设定|开场|记忆条目|前情提要|人物变动衔接|已退场人物|玩家输入|预设指令|卡脚本提示|回复要求|角色备注|当前状态|世界书|往事|人物往事)>[\s\S]*?(?:<\/\1>|$)/gi, '')
+    .replace(/<(w2g|options|选项)>[\s\S]*?(?:<\/\1>|$)/gi, '')
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<%[\s\S]*?%>/g, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+  return out
 }
 
 /**

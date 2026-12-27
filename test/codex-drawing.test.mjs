@@ -51,6 +51,10 @@ async function setup(t, { signedIn = true } = {}) {
   const root = await mkdtemp(path.join(tmpdir(), 'tavern-codex-'))
   t.after(() => rm(root, { recursive: true, force: true }))
   const home = path.join(root, 'codex-home')
+  const previous = process.env.LOCALAPPDATA
+  const local = path.join(root, 'local')
+  process.env.LOCALAPPDATA = local
+  t.after(() => { if (previous === undefined) delete process.env.LOCALAPPDATA; else process.env.LOCALAPPDATA = previous })
   await mkdir(home, { recursive: true })
   if (signedIn) await writeFile(path.join(home, 'auth.json'), '{}')
   await writeFile(path.join(home, 'models_cache.json'), JSON.stringify({ models: [
@@ -113,7 +117,9 @@ test('a picture: the model always passed, references as -i, the size asked for, 
   assert.match(call.input, /Image size: 1024x1536\./)
   assert.match(call.input, /2 attached image\(s\) are reference pictures/)
   assert.match(call.input, /Request:\nMODE=ok a girl in a tea house$/)
-  assert.deepEqual(await readdir(path.join(root, 'data', 'media', 'codex-work')), [], 'the work folder is cleared')
+  const workspace = process.platform === 'win32' ? path.join(root, 'local', 'CicaTavern', 'codex-work') : path.join(root, 'data', 'media', 'codex-work')
+  assert.ok(refs.every(ref => path.dirname(path.dirname(ref)) === workspace), 'the references are inside the isolated job')
+  assert.deepEqual(await readdir(workspace), [], 'the work folder is cleared')
   // A model picked in the settings or for this one.
   await codex.draw({ prompt: 'MODE=ok', model: 'gpt-6.1-sol' })
   assert.equal(calls().at(-2).args[calls().at(-2).args.indexOf('-m') + 1], 'gpt-6.1-sol')

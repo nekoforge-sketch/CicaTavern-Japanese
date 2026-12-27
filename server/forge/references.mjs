@@ -9,7 +9,7 @@ import { CARD_FORMAT, importOwnCard, normalizeCard, parseCardFile, unwrapWorkspa
 import { activePath } from '../chats.mjs'
 import { httpError } from '../store.mjs'
 import { msg } from '../i18n.mjs'
-import { memoryOf } from '../memory.mjs'
+import { memoryOf, visibleMemoryEntries } from '../memory.mjs'
 import { storyPath, withoutHidden } from '../recap.mjs'
 import { displayText } from '../state.mjs'
 import { isInitvar, normalizeBook } from '../worldbook.mjs'
@@ -122,6 +122,14 @@ function cardOfJson(json) {
   return typeof data.name === 'string' && data.name && ('first_mes' in data || (told && !('entries' in data))) ? normalizeCard(json) : null
 }
 
+/** A standalone worldbook from `store.books` formatted as a forge material reference, or null when empty. */
+export function worldbookReference(book) {
+  if (!book?.id) return null
+  const { text, whole } = bookText(book, MAX_REFERENCE_CHARS)
+  if (!text) return null
+  return { ...textReference('book', book.name, text, whole), bookId: book.id }
+}
+
 /** A card or a book a text file holds, as a reference; null for any other text. */
 function jsonReference(name, whole) {
   if (!whole.startsWith('{')) return null
@@ -202,7 +210,7 @@ export function chatReference(chat, { turns = 0, names = '' } = {}) {
   const tip = path.findLast(node => node.role === 'assistant')
   const state = tip?.state ?? {}
   const summary = path.findLast(node => node.compaction)?.compaction.summary ?? ''
-  const memory = (memoryOf(path)?.entries ?? []).map(entry => `【${entry.title}】${entry.text}`).join('\n')
+  const memory = visibleMemoryEntries(memoryOf(path)?.entries ?? [], path).map(entry => `【${entry.title}】${entry.text}`).join('\n')
   const parts = [
     `对话「${chat.title ?? ''}」，一共 ${all.filter(round => round.turn).length} 轮。`,
     summary ? `<剧情摘要>\n${clip(summary, MAX_SUMMARY)}\n</剧情摘要>` : '',
@@ -249,7 +257,7 @@ export function cleanReferences(list) {
 
 /** A reference as the page lists it, without its text. */
 // `brief`: what the model reads of a card it only studies (structureText), for the page to show in place of its text.
-export const referenceView = ({ id, kind, chatId, name, chars, total, rounds, at, structure, mode }) => ({ id, kind, ...(chatId ? { chatId } : {}), ...(structure ? { structure, mode: mode ?? 'structure', brief: structureText(structure) } : {}), name, chars, total, ...(rounds === undefined ? {} : { rounds }), at })
+export const referenceView = ({ id, kind, chatId, bookId, name, chars, total, rounds, at, structure, mode }) => ({ id, kind, ...(chatId ? { chatId } : {}), ...(bookId ? { bookId } : {}), ...(structure ? { structure, mode: mode ?? 'structure', brief: structureText(structure) } : {}), name, chars, total, ...(rounds === undefined ? {} : { rounds }), at })
 
 // The material's own text cannot close the block it is in.
 const inBlock = text => text.replace(/<(\/?)(references?)\b/gi, '＜$1$2')

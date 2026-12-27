@@ -5,12 +5,30 @@
 // Other model references go to an optional backend passed in as `subscription`
 // (this machine's own install: server/subscription/); without one they are refused.
 import { readFile } from 'node:fs/promises'
-import { activePath, booksForCard, chatPicks, childrenOf, compactBlock, editMessage as editChatMessage, forgetDeleted, mountedInitWrites, pathTo, playerOf, presetFor, scriptsOf, selectNode } from './chats.mjs'
+import { isDeepStrictEqual } from 'node:util'
+import { originalMaterials } from './original-materials.mjs'
+import { currentStoryBricks } from './scene-response.mjs'
+import { replyPaceRule } from './reply-pace.mjs'
+import { branchExperiences, readTurnMemory, resolveActorFocus, storyOutput, stripTurnInstruction, turnInstruction, viewpointPath } from './turn-memory.mjs'
+import { extractedVoiceCue, voiceCueInstruction, withoutVoiceCue } from '../web/shared/voice-narration.js'
+import { activePath, booksForCard, chatPicks, childrenOf, compactBlock, departedCharactersOnPath, editMessage as editChatMessage, forgetDeleted, mountedInitWrites, participatingActorIds, pathTo, pendingTransitionsOnPath, playerOf, playerPersonaFor, presetFor, scriptsOf, selectNode } from './chats.mjs'
 import { hasPrefixRules, renderPresetTailParts } from './presets.mjs'
-import { asksChoices, asksNoNotes, asksSelfCheck, choicesInstruction, continueLead, choicesRequest, extractChoices, lengthRule, replyScripts, withChoices } from './basic.mjs'
+import { asksChoices, asksNoNotes, asksSelfCheck, choicesInstruction, continueLead, choicesRequest, conditionalChoices, extractChoices, lengthRule, replyScripts, withChoices } from './basic.mjs'
 import { DIRECT_CARD, VN_ID, BASIC_ID, FOLD_TAG, builtinOptions, choicesOf, isBuiltinPreset, otherChoices } from '../web/shared/basic.js'
 import { cleanReferences, referenceBlock } from './forge/references.mjs'
-import { appHelp, helpSystem, lookupLabel, lookupLine, lookupMark, lookupOf, MAX_LOOKUPS, retrieve, runLookup } from './help.mjs'
+import { appHelp, helpSystem, lookupGate, lookupLabel, lookupLine, lookupOf, MAX_LOOKUPS, retrieve, runLookup, lookupMark } from './help.mjs'
+import { buildTurnPrompt, castTransitionBlocks, chatTemplates, drawnEntries, everyTurnReminder, openingBlock, renderEntry, replaceMacros, templateText, webSearchNote, withCastTransitionPrompt, placeDeep, takeDeep } from './prompt.mjs'
+import { actorPromptBlock, recallActorMemories } from './actors.mjs'
+import { applyStateUpdates, applyWrites, displayText, keepReadOnly, stateWrites, visibleStoryText, withoutOpenEnd, writeLabels } from './state.mjs'
+import { choiceFights, cutAtGate, withoutGameMarks, gateOf, sparMark } from '../web/shared/game/marks.js'
+import { formsTold, growsOn, perkOf, perksOn } from '../web/shared/game/growth.js'
+import { applyOps, checkExperience, checkLine, checkPractice, cleanCheck, cleanOps, fieldedOf, gateKinds, keptSheet, opWrites, pausesOn, rankNow, rollCheck, rulesOn, sheetOf, sheetOnPath, doomReached, formWrites, marksWrites, startSheet } from '../web/shared/game/sheet.js'
+import { cleanFight, encounterSetup, fightLine, fightResult, sparDayOf, sparRefused } from '../web/shared/game/encounter.js'
+import { asksForFight, foesRequest, gamePrompt, mayAskForFight, parseFoes, parseSuggestion, parseThings, settledSheet, suggestRequest, thingsRequest, heroMarkWrites, startRequest, parseStart } from './game.mjs'
+import { coCLine, coCOutcome, coCPrompt, cutAtCoC, isCoC, resourcesAt, settleCoC } from './coc7.mjs'
+import { variablePaths } from '../web/shared/game/bindings.js'
+import { httpError, newId } from './store.mjs'
+import { dynamicEntries, entryText, entryTitle, initialState, inPrefix, isConstant, isDynamic, isInitvar, isPreprocessing, keywordEntries, triggeredEntries, deepConstantEntries, depthOf } from './worldbook.mjs'
 import { ASK_TOKENS, callGate, callId, callKey, callMarks, keptStep, MAX_STEPS, nativeCall, nativeResult, resultBlock, SAME_CALL, toolCall, withSteps } from './tools/calls.mjs'
 import { GUIDE_BLOCK, guideBlock } from './guide-text.mjs'
 import { WEAR_BLOCK, wearBlock } from './wear.mjs'
@@ -18,28 +36,21 @@ import { applyMark, applySet, PLOT_BLOCK, plotBlock, progressOn, sceneOf, takePl
 import { noteEnding } from './plot-endings.mjs'
 import { judgeRequest, readJudge } from './plot.mjs'
 import { chatMaterial } from './roster.mjs'
-import { buildTurnPrompt, chatTemplates, drawnEntries, everyTurnReminder, openingBlock, placeDeep, renderEntry, replaceMacros, takeDeep, templateText, webSearchNote } from './prompt.mjs'
-import { applyStateUpdates, applyWrites, displayText, keepReadOnly, stateWrites, withoutOpenEnd, writeLabels } from './state.mjs'
-import { choiceFights, cutAtGate, gateOf, sparMark, withoutGameMarks } from '../web/shared/game/marks.js'
 import { cgList, readCgs, usedCgs } from './card-cgs.mjs'
 import { sendableStickers } from './stickers.mjs'
-import { formsTold, growsOn, perkOf, perksOn } from '../web/shared/game/growth.js'
-import { applyOps, checkExperience, checkLine, checkPractice, cleanCheck, cleanOps, doomReached, fieldedOf, formWrites, gateKinds, keptSheet, marksWrites, opWrites, pausesOn, rankNow, rollCheck, rulesOn, sheetOf, sheetOnPath, startSheet } from '../web/shared/game/sheet.js'
 import { startPickSheet, rebased } from '../web/shared/game/start.js'
-import { cleanFight, encounterSetup, fightLine, fightResult, sparDayOf, sparRefused } from '../web/shared/game/encounter.js'
-import { asksForFight, foesRequest, gamePrompt, heroMarkWrites, mayAskForFight, startRequest, parseFoes, parseStart, parseSuggestion, parseThings, settledSheet, suggestRequest, thingsRequest } from './game.mjs'
 import { heroesTold, withWrites } from '../web/shared/game/heroes.js'
-import { variablePaths } from '../web/shared/game/bindings.js'
-import { httpError, newId } from './store.mjs'
-import { deepConstantEntries, depthOf, dynamicEntries, initialState, inPrefix, isConstant, isInitvar, isPreprocessing, triggeredEntries } from './worldbook.mjs'
 import { depthWindow, PLACEMENT } from '../web/shared/regex.js'
 import { applyScripts } from './regex-guard.mjs'
 import { hasWriteMacros, replaceVariableMacros } from '../web/shared/vars.js'
 import { decoratorsOf, diffWrites, hasEjs, hasTemplate, stripTemplates } from './template.mjs'
 import { accumulatedDynamic, compactThreshold, dynamicMemory, planDynamic, stripDynamicText } from './dynamic.mjs'
 import { backNote, castNames, leftNote, presentState, returnedState } from './present.mjs'
-import { chatReasoning, complete, CONTEXT_FULL, isProviderRef, nativeTools, providerError, refLabel, resolveRef, streams, unreadReply, webSearchKind } from './providers.mjs'
+import { chatReasoning, complete, CONTEXT_FULL, isProviderRef, nativeTools, providerError, refLabel, resolveRef, streams, textProviders, unreadReply, webSearchKind } from './providers.mjs'
 import { canonicalModel } from './models.mjs'
+import { originalAt, originalRelationshipAt, originalReferenceAllowed, originalSystemPrompt, originalTurnPrompt, settleOriginalReport } from './original-play.mjs'
+import { originalEntryVisibility, originalHistoryPolicy, originalHistoryVisibility } from './original-visibility.mjs'
+import { authoredOriginalEntryAllowed, originalForgeActor } from './original-forge.mjs'
 import { completeWhole, goesRound, joinContinued, joinedStream } from './whole.mjs'
 import { directSummaryInstruction, extractSummary, keptArchive, looksLikeArchive, MIN_TURNS, recapBlock, recentExchanges, storyPath, storyTurns, summaryInstruction, turnsSinceCompaction, withoutHidden } from './recap.mjs'
 import { contextUsed, limitFromError, thresholdFor, toolNote, windowOf, withToolNote } from './context.mjs'
@@ -47,6 +58,48 @@ import { promptParts } from './prompt-parts.mjs'
 
 /** An instruction asked inside the story with the player's 附加提示词 after it ({{user}} / {{char}} named). */
 const withNote = (text, note, names) => (note ? `${text}\n\n${replaceMacros(note, names)}` : text)
+
+const ORIGINAL_REPORT_TAG = '<original_progress'
+const ORIGINAL_REPORT_KEY = '"eventId"'
+const ORIGINAL_REPORT_LINE = /^[ \t]*\{([^\r\n]*)/gm
+const ORIGINAL_REPORT_FENCE = /(?:^|\r?\n)[ \t]*\x60{3}(?:json)?[ \t]*\r?\n[ \t]*$/i
+
+function isBareOriginalReport(line) {
+  try {
+    const report = JSON.parse(line)
+    return typeof report?.eventId === 'string' && report.eventId.length > 0 &&
+      ['completed', 'changed'].includes(report.outcome) && typeof report.evidence === 'string' &&
+      Array.isArray(report.facts) && Array.isArray(report.knowledge)
+  } catch {
+    return false
+  }
+}
+
+function withoutOriginalReport(text, { streaming = false } = {}) {
+  const lower = text.toLowerCase()
+  const tag = lower.indexOf(ORIGINAL_REPORT_TAG)
+  const story = tag >= 0 ? text.slice(0, tag) : text
+  for (const line of story.matchAll(ORIGINAL_REPORT_LINE)) {
+    const start = line[1].trimStart()
+    const matchesKey = start.startsWith(ORIGINAL_REPORT_KEY)
+    const brace = line.index + line[0].indexOf('{')
+    // Hold a possible report line while the provider can still extend it.
+    // This also covers a chunk boundary in the middle of the first key.
+    if (streaming && line.index + line[0].length === story.length &&
+        (matchesKey || ORIGINAL_REPORT_KEY.startsWith(start))) return story.slice(0, brace)
+    if (matchesKey && isBareOriginalReport(line[0])) {
+      const prefix = story.slice(0, brace)
+      const fence = prefix.search(ORIGINAL_REPORT_FENCE)
+      return fence >= 0 ? prefix.slice(0, fence) : prefix
+    }
+  }
+  if (tag >= 0) return story
+  // While streaming, even a tag split between two chunks stays out of the transcript.
+  for (let length = Math.min(ORIGINAL_REPORT_TAG.length - 1, text.length); length > 0; length--) {
+    if (lower.endsWith(ORIGINAL_REPORT_TAG.slice(0, length))) return text.slice(0, -length)
+  }
+  return text
+}
 import { msg } from './i18n.mjs'
 import { FILTERED, PROHIBITED, RECITATION, surelyAtGate, upstreamCut } from './reply-end.mjs'
 import { extractUpdate, fillInstruction, fillRequest, fixInstruction, fixRequest, hasUpdateBlock, updateBlocks, usesMvu, withoutUpdateBlocks } from './mvu.mjs'
@@ -56,10 +109,11 @@ import { keepToSchema, schemaScript } from './schema.mjs'
 import { rawRequest } from './frames.mjs'
 import { blockRequest, blockSent } from './blockwords.mjs'
 import { blockText } from '../web/shared/blockwords.js'
-import { memoryOf, memoryOnlyInstruction, memoryRequest, memoryText, mergeEntries, parseEntries, placeEntries, recallEntries, recalledSince, snapshotOf, TIDY_FIRST_MAX, tidyInContext, tidyRequest, turnTexts } from './memory.mjs'
+import { cleanStaleMemoryBlock, isEntryVisible, memoryOf, memoryOnlyInstruction, memoryRequest, memoryText, mergeEntries, parseEntries, pathVisibility, placeEntries, recallEntries, recalledMemoryState, recalledSince, snapshotOf, TIDY_FIRST_MAX, tidyInContext, tidyRequest, turnTexts, visibleMemoryEntries } from './memory.mjs'
 import { span } from './perf.mjs'
 import { cardScriptsFor } from './card-scripts.mjs'
 import { afterTurn, turnInjections } from './injections.mjs'
+import { learningLanguageInstruction } from './learning-preferences.mjs'
 
 // The preset's per-turn block in a turn's message (buildTurnPrompt).
 const PRESET_BLOCK = /\n*<预设指令>\n[\s\S]*?\n<\/预设指令>/
@@ -276,6 +330,15 @@ export function turnMessages(target, prepared, system = true) {
   ]
 }
 
+// Old assistant content can embed complete variable updates. Only the acted prose is
+// carried across turns of a multi-protagonist story; the active sheet is sent freshly.
+function narratorPath(path, viewpoint, player) {
+  if (!viewpoint) return path
+  return viewpointPath(path, viewpoint, player).map(node => node.role === 'assistant'
+    ? { ...node, text: visibleStoryText(node.display ?? node.text) }
+    : node)
+}
+
 function compactionRecap(node, story, names, scripts, chat) {
   const macros = text => replaceMacros(text, names)
   return recapBlock(
@@ -302,7 +365,7 @@ const helpOn = chat => chat.cardId === DIRECT_CARD && chat.appHelp !== false
  * @param app - { version, platform } of this install, for 应用帮助 (help.mjs helpSystem).
  * @param tools - createTools() (tools/index.mjs): what a 直连对话 may use of files; null in tests without.
  */
-export function createEngine(store, isolation, ledger = null, { subscription = null, rulebooks = null, app = { version: '', platform: '' }, tools = null } = {}) {
+export function createEngine(store, isolation, ledger = null, { subscription = null, rulebooks = null, learningPreferences = null, app = { version: '', platform: '' }, tools = null } = {}) {
   const running = new Map()
   // The card's own scripts that follow its variables (card-scripts.mjs): around each reply's update. Those the player
   // has let call the model (Tavern Helper generate) get it here.
@@ -339,17 +402,24 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
    * latest compaction on `path` folded away, and once until the next one: the message carrying an
    * entry stays in the context.
    */
-  function recallFor(path, input, settings, newSession) {
+  function listenerFor(path, input, roster, viewpoint, originalPlayer) {
+    const { focus, singleActor, records } = resolveActorFocus(path, { input, roster, viewpoint, originalPlayer })
+    return { roster, focusActors: focus, singleActor, experiences: records }
+  }
+
+  function recallFor(path, input, settings, newSession, names = null, { roster = [], viewpoint = '', originalPlayer = '' } = {}) {
     const compacted = path.findLast(node => node.compaction)
     const snapshot = compacted ? memoryOf(path) : null
     if (!snapshot) return []
     const seen = withoutHidden(storyPath(path))
     return recallEntries(snapshot, {
+      path,
       compactedTurns: Number(compacted.compaction.turns) || 0,
-      recalled: newSession ? new Set() : recalledSince(path),
+      recalled: newSession ? new Set() : recalledSince(path, snapshot, names),
       scanText: scanWindow(seen, settings.scanDepth, input),
       focusText: `${input}\n${seen.at(-1)?.text ?? ''}`,
       budget: settings.memory.budget,
+      ...listenerFor(path, input, roster, viewpoint, originalPlayer),
     })
   }
 
@@ -393,7 +463,7 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
     let maxTokens = 0
     if (isProviderRef(ref)) {
       try {
-        maxTokens = Number(resolveRef(ref, await store.getProviders()).provider.maxTokens) || 0
+        maxTokens = Number(resolveRef(ref, await textProviders(store)).provider.maxTokens) || 0
       } catch {
         // A provider gone: the turn fails on it later, with its own message.
       }
@@ -401,24 +471,92 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
     return lengthRule(options, maxTokens)
   }
 
+  async function authoredOriginalPrompt(chat, parent, card, current, { input, rules, coc, scan }) {
+    const relationship = originalRelationshipAt(chat, current)
+    const allowed = text => text && originalReferenceAllowed(current, text, { relationship })
+    const pc = chat.playerActorId ? await store.actors.get(chat.playerActorId).catch(() => null) : null
+    const cast = await store.actors.getMany(participatingActorIds(chat))
+    const profile = (actor, isPlayer) => actorPromptBlock(originalForgeActor(actor, current, relationship), { isPlayer })
+    const localBook = card.book ? { ...card.book, id: `card-${card.id}` } : null
+    const fixed = localBook?.entries.filter(entry => entry.enabled !== false && isConstant(entry) && !isInitvar(entry) && !isDynamic(entry)) ?? []
+    const hits = localBook ? keywordEntries([localBook], scan).map(hit => hit.entry).filter(entry => !isDynamic(entry)) : []
+    const state = applyWrites(parent.state ?? {}, rules?.writes ?? [])
+    const game = coc ? coCPrompt(chat, coc.resources, coc.check, coc.combat) : rules ? gamePrompt(rules, pathTo(chat, parent.id)) : ''
+    const authored = [
+      card.description, card.personality, card.scenario, card.postHistoryInstructions, visibleStoryText(chat.nodes.root.text),
+      profile(pc, true), ...cast.map(actor => profile(actor, false)),
+      ...[...new Set([...fixed, ...hits])].filter(entry => authoredOriginalEntryAllowed(current, relationship, localBook.id, entry)).map(entry => `${entryTitle(entry)}\n${entryText(entry)}`),
+    ].filter(Boolean).map(text => replaceMacros(text, chat.names)).filter(allowed)
+    const values = JSON.stringify(Object.fromEntries(Object.entries(state).filter(([key, value]) => allowed(JSON.stringify([key, value])))))
+    return [
+      '以下是玩家通过创建向导为本局设置的资料；以当前可见的原作与本局已确认变化为准。人物卡不决定原作人物何时知情。',
+      '<本局创作设定>', ...authored, '</本局创作设定>',
+      ...(values !== '{}' ? [`<当前变量>${values}</当前变量>`] : []),
+      ...(allowed(game) ? [game] : []),
+    ].join('\n')
+  }
+
   async function preparePrompt(chat, parent, input, options = {}) {
-    if (chat.cardId === DIRECT_CARD) return directPrompt(chat, parent, input, options.files)
+    if (chat.original) {
+      const path = pathTo(chat, parent.id)
+      const current = options.originalState ?? originalAt(chat, path)
+      const relationship = originalRelationshipAt(chat, current)
+      const { contextKey, books, evidence, card } = options.originalMaterials ?? await originalMaterials(store, chat, current)
+      const scanPath = contextKey ? path.slice(-6).filter(node => originalHistoryVisibility(current, node, { relationship, contextKey }).allowed) : path.slice(-6)
+      const scan = [...scanPath.map(node => node.role === 'user' ? node.text : node.display), input].join('\n').slice(-5000)
+      const references = []
+      let budget = 4500
+      const fixed = card ? books.flatMap(book => book.entries
+        .filter(entry => entry.enabled !== false && isConstant(entry) && !isInitvar(entry))
+        .map(entry => ({ book, entry }))) : []
+      const attached = [...fixed, ...keywordEntries(books, scan)]
+      for (const { book, entry } of attached) {
+        if (budget <= 0) break
+        if (isDynamic(entry) || !originalEntryVisibility(current, book.id, entry, { relationship }).allowed) continue
+        const title = entryTitle(entry).slice(0, 100)
+        const content = entryText(entry).slice(0, Math.max(0, Math.min(1400, budget - title.length)))
+        if (!content) continue
+        references.push({ title, content })
+        budget -= title.length + content.length
+      }
+      const settings = await store.getSettings()
+      const scoped = contextKey ? path.filter(n => originalHistoryVisibility(current, n, { relationship, contextKey }).allowed) : path
+      const roster = [current.character].filter(Boolean)
+      const interaction = turnInstruction({ path: scoped, input, roster, memory: settings.memory?.enabled, pace: replyPaceRule(chat.replyPace) || replyPaceRule(settings.defaultReplyPace) })
+      const originalPrompt = originalTurnPrompt(current, input, { relationship }) + interaction
+      const basePrompt = card ? `${originalPrompt}\n${await authoredOriginalPrompt(chat, parent, card, current, { ...options, scan })}` : originalPrompt
+      const prompt = evidence.length ? basePrompt + '\n<已审核的原文证据>\n' + JSON.stringify(evidence.map(({ sourceId, text }) => ({ sourceId, text }))) + '\n</已审核的原文证据>' : basePrompt
+      return {
+        settings,
+        roster,
+        input,
+        prompt: references.length ? `${prompt}\n<本局普通世界书资料>\n${JSON.stringify(references)}\n</本局普通世界书资料>` : prompt,
+        injected: [],
+        injectedTitles: references.map(row => row.title),
+        templateErrors: [],
+      }
+    }
+    const instruction = options.languageInstruction ?? learningLanguageInstruction((await learningPreferences?.load(chat.id))?.language)
+    const appendLanguage = prepared => instruction ? { ...prepared, prompt: prepared.prompt + instruction } : prepared
+    if (chat.cardId === DIRECT_CARD) return appendLanguage(await directPrompt(chat, parent, input, options.files))
     const templates = { session: null }
     try {
-      return await buildPrompt(chat, parent, input, options, templates)
+      return appendLanguage(await buildPrompt(chat, parent, input, options, templates))
     } finally {
       templates.session?.dispose()
     }
   }
 
-  async function buildPrompt(chat, parent, input, { forceFull = false, marks = false, rules = null, startWrites = [] }, templates) {
+  async function buildPrompt(chat, parent, input, { forceFull = false, marks = false, outfits = false, rules = null, coc = null, startWrites = [], viewpoint = rules?.heroes?.now ?? '' }, templates) {
     const [settings, card, preset, globalScripts, regexSets] = await Promise.all([store.getSettings(), store.getCard(chat.cardId), presetFor(store, chat.presetId), store.getRegex(), store.getRegexSets()])
     const { persona } = await chatPicks(store, chat, card)
+    const activePersona = await playerPersonaFor(store, chat, card, persona)
     const books = await booksForCard(store, card, settings, chat)
     const scripts = scriptsOf(card, preset, globalScripts, regexSets, chat.regexChanges)
     const names = chat.names
     const macros = text => replaceMacros(text, names)
-    const path = pathTo(chat, parent.id)
+    const branch = pathTo(chat, parent.id)
+    const path = narratorPath(branch, viewpoint, chat.names.user)
     // What the model reads: the path without its hidden rounds (隐藏这一轮).
     const seen = withoutHidden(path)
     // Where that context starts: the opening, or the latest compaction point. This turn opens
@@ -427,7 +565,10 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
     const opens = !withoutHidden(path.slice(start + 1)).some(node => node.role === 'user')
     // 缠斗 (plans/29): the built-in preset set to 克制 tells them without adult content, as a card that says so does.
     const restrained = rules && isBuiltinPreset(chat.presetId) && builtinOptions(settings, chat.presetId === VN_ID ? VN_ID : BASIC_ID).intimacy === 'restrained'
-    const game = rules ? gamePrompt(restrained ? { ...rules, plain: true } : rules, withoutHidden(path.slice(start + 1))) : null
+    // Custom heroFields can be private notes as well as locations. The narrator may list
+    // the other playable names and party membership, without reading their off-screen notes.
+    const narratorRules = rules?.heroes ? { ...rules, heroes: { ...rules.heroes, others: rules.heroes.others.map(hero => ({ ...hero, where: [] })) } } : rules
+    const game = coc ? coCPrompt(chat, coc.resources, coc.check, coc.combat) : rules ? gamePrompt(restrained ? { ...narratorRules, plain: true } : narratorRules, withoutHidden(path.slice(start + 1))) : null
     // Continuing from a compaction point opens a new session that has seen only
     // the frozen prefix: everything the history used to carry is sent again.
     const newSession = Boolean(path[start].compaction) && opens
@@ -437,7 +578,12 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
     const mounted = mountedInitWrites(books, applyWrites(parent.state ?? {}, startWrites), names)
     if (mounted.length) startWrites = [...startWrites, ...mounted]
     // What the rules settle this turn is already so: the card's own lists show it. So is what the card's scripts set as it began.
-    const state = applyWrites(parent.state ?? {}, [...startWrites, ...(rules?.writes ?? [])])
+    const actualState = applyWrites(parent.state ?? {}, [...startWrites, ...(rules?.writes ?? [])])
+    // The rules have already swapped in the active protagonist's sheet. Other protagonists'
+    // stored sheets may contain private notes; templates and lore see the same projection as the narrator.
+    const state = viewpoint && rules?.otherProfilesPath
+      ? applyWrites(actualState, [{ op: 'remove', path: rules.otherProfilesPath }])
+      : actualState
     const templateErrors = []
     const story = storyPath(path)
     // The turn's sandbox, opened by the first template: getwi reads these books;
@@ -498,7 +644,7 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
     const refreshState =
       !cardShowsState &&
       Object.keys(state).length > 0 &&
-      (userTurns === 0 || newSession || chat.stateDirty || mounted.length > 0 || (settings.stateRefreshEvery > 0 && userTurns % settings.stateRefreshEvery === 0))
+      (viewpoint || userTurns === 0 || newSession || chat.stateDirty || mounted.length > 0 || (settings.stateRefreshEvery > 0 && userTurns % settings.stateRefreshEvery === 0))
     // Prompt-side regex (e.g. hiding the status-bar placeholder or MVU blocks from the model).
     const opening = opens && !newSession ? applyScripts(path[0].text, scripts, { placement: PLACEMENT.AI_OUTPUT, target: 'prompt', depth: 0, macros }) : ''
     const promptInput = applyScripts(said, scripts, { placement: PLACEMENT.USER_INPUT, target: 'prompt', depth: 0, macros })
@@ -523,7 +669,7 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
     // {{setglobalvar}} and the like write is saved with the turn (globalWrites).
     const globalsBefore = templates.session ? templates.session.currentVariables().global : settings.globalVars ?? {}
     const presetParts = preset
-      ? renderPresetTailParts(preset, { card, persona: playerOf(card, persona, names.user), names, vars: chat.presetVars, globals: globalsBefore, input: promptInput, lastChar: seen.at(-1).display ?? seen.at(-1).text, render: presetRender })
+      ? renderPresetTailParts(preset, { card, persona: activePersona, names, vars: chat.presetVars, globals: globalsBefore, input: promptInput, lastChar: seen.at(-1).display ?? seen.at(-1).text, render: presetRender })
       : { text: '', system: '', user: '' }
     const presetGlobalWrites = presetParts.globals ? diffWrites(globalsBefore, presetParts.globals) : []
     // 预填 (the AI 助手 entries at the end, see renderPresetTailParts): sent as the reply's start where the model takes it
@@ -554,10 +700,13 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
 
     const plan = planDynamic({ rendered: resolve(renderedDynamic), ...dynamicMemory(seen), forceFull })
     const recap = newSession ? compactionRecap(path[start], storyPath(path.slice(0, start + 1)), names, scripts, chat) : ''
-    const recalled = settings.memory?.enabled ? recallFor(path, said, settings, newSession) : []
     // 只发在场角色的变量: a long state goes without the groups of characters not around; the turn one of them shows up,
     // their group goes on its own. What was left out and not sent since rides on the turn's node (stateLeft).
-    const cast = settings.statePresent === false || cardShowsState ? null : castNames({ roster: card.media?.roster, books, player: [names.user, persona?.name] })
+    const npcActorIds = participatingActorIds(chat)
+    const chatActors = npcActorIds.length && store.actors ? await store.actors.getMany(npcActorIds) : []
+    const mergedRoster = [...(card.media?.roster ?? []), ...chatActors.map(a => ({ name: a.name, aliases: a.aliases ?? [] }))]
+    const recalled = settings.memory?.enabled ? recallFor(path, said, settings, newSession, names, { roster: mergedRoster, viewpoint, originalPlayer: chat.names.user }) : []
+    const cast = settings.statePresent === false || cardShowsState ? null : castNames({ roster: mergedRoster, books, player: [names.user, persona?.name] })
     const around = cast ? scanWindow(withoutHidden(story), settings.scanDepth, said) : ''
     const leftBefore = seen.findLast(node => Array.isArray(node.stateLeft))?.stateLeft ?? []
     let stateText = ''
@@ -573,15 +722,21 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
         stateLeft = leftBefore.filter(name => !returned.back.includes(name))
       }
     }
+    const actorMemory = chatActors.length ? recallActorMemories(chatActors, `${around}\n${said}`, { chatId: chat.forkedFrom?.storyId || chat.forkedFrom?.chatId || chat.id, branchIds: new Set(seen.map(n => n.id)) }) : ''
+    const castBlocks = castTransitionBlocks({
+      pending: pendingTransitionsOnPath(chat, branch),
+      departed: departedCharactersOnPath(chat, branch),
+      inactive: (chat.npcParticipants ?? []).filter(npc => !npc.active),
+    })
     // 聊天中 @深度 (worldbook.mjs depthOf): the constant entries there and the keyword ones found, by 顺序.
     // 剧本: where the story is on the plot (the player's own change since the last reply in), and the scene it plays now.
     // An ended plot sends nothing: the story goes on free. The 剧情向导's plan rests while a plot runs.
-    const playing = chat.plot?.copy && !chat.plot.paused ? chat.plot : null
+    const playing = !chat.original && chat.plot?.copy && !chat.plot.paused ? chat.plot : null
     let plotSet = null
     let plotSent = null
     let plotText = ''
     if (playing) {
-      let base = progressOn(playing.copy, seen, playing.start)
+      let base = progressOn(playing.copy, withoutHidden(branch), playing.start)
       if (playing.pending?.after === parent.id && playing.pending.set) {
         plotSet = { of: playing.copy.id, ...playing.pending.set }
         base = applySet(playing.copy, base, plotSet)
@@ -606,12 +761,15 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
         ...(presetSent.deep ?? presetParts.deep ?? []).map(item => ({ depth: item.depth, kind: '预设指令', text: resolve(item.text) })),
       ],
       memory: memoryText(recalled),
+      actorMemory,
       dynamic: plan.text ? [{ title: '', text: plan.text }] : [],
       characterNote: resolve(characterNote),
+      castDeparted: castBlocks.departedBlock,
+      castTransition: castBlocks.transitionBlock,
       stateText,
       input: resolve(promptInput),
       replyLength: Number(settings.replyLength) || 0,
-      replyRange: await replyRange(chat, settings),
+      replyRange: replyPaceRule(chat.replyPace) || replyPaceRule(settings.defaultReplyPace) || await replyRange(chat, settings),
       replyTokens: softLength(preset),
       presetText: resolve(presetText),
       plot: plotText,
@@ -626,6 +784,7 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
       // 关键词 (shared/vn.js cgList) only while the story is there: the variables now, the plot's scenes walked (paused or
       // ended, it was walked all the same), the last two rounds and the player's words.
       cgs: marks ? cgList(await readCgs(store.dirs, chat.cardId), usedCgs(path.filter(node => node.role === 'assistant').map(node => node.raw ?? node.text)), { state, plot: chat.plot?.copy?.id ?? '', walked: plotWalked(chat, seen), text: scanWindow(withoutHidden(story), CG_KEY_DEPTH, said) }) : [],
+      outfits,
       game: game?.text,
       injected: { before: injections.before.map(item => ({ ...item, text: resolve(item.text) })), after: injections.after.map(item => ({ ...item, text: resolve(item.text) })) },
     })
@@ -637,7 +796,8 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
     const presetTail = preset?.postMode === 'latest' && presetText.trim() ? { system: await tailOf(presetSent.system), user: await tailOf(presetSent.user) } : null
     return {
       settings,
-      prompt: withMacros,
+      roster: mergedRoster,
+      prompt: withMacros + turnInstruction({ path, input: said, roster: mergedRoster, viewpoint, originalPlayer: chat.names.user, memory: settings.memory?.enabled }),
       ...(presetTail ? { presetTail } : {}),
       ...(prefill ? { prefill: await cardScripts.applyMacros(card, resolve(prefill), { role: 'assistant', messageId: path.length, chat }) } : {}),
       // The input as the turn keeps it (its own templates run).
@@ -764,7 +924,7 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
   /** Where a model reference goes: an API provider, or the subscription backend. */
   async function targetFor(ref, settings) {
     if (isProviderRef(ref)) {
-      const { provider, modelId } = resolveRef(ref, await store.getProviders())
+      const { provider, modelId } = resolveRef(ref, await textProviders(store))
       return { api: true, provider, modelId, model: ref }
     }
     if (!subscription) throw httpError(400, msg`还没有选模型：在顶栏或设置里选一个供应商的模型`)
@@ -792,11 +952,34 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
    * @param steps - 'keep': what each reply did with tools stays beside it (stepsOf), for withSteps to write out.
    * @param lead - false: without the preset's messages ahead of the history (withLead), for 分项大小 to count apart.
    */
-  async function historyFor(chat, parent, { stripAll = false, newest = null, steps: how = 'text', lead = true } = {}) {
+  async function historyFor(chat, parent, { stripAll = false, newest = null, replay = null, originalState = null, materials = null, steps: how = 'text', lead = true, viewpoint = parent?.memoryViewpoint } = {}) {
+    if (chat.original) {
+      const branch = pathTo(chat, parent.id)
+      const visible = withoutHidden(branch).slice(1).slice(-24)
+      const current = originalState ?? originalAt(chat, branch)
+      const relationship = originalRelationshipAt(chat, current)
+      const scope = (materials ?? await originalMaterials(store, chat, current)).contextKey
+      const messages = []
+      let chars = 0
+      for (const node of visible.reverse()) {
+        // A prior NPC's replies can carry secrets even when today's structured
+        // prompt is scoped correctly. Reuse only the continuous history whose
+        // speaker and confirmed knowledge still match today's checkpoint.
+        if (scope && !originalHistoryVisibility(current, node, { relationship, contextKey: scope }).allowed) break
+        const content = String(node.role === 'user' ? node.text : node.display ?? node.text ?? '').trim()
+        if (!content) continue
+        if (messages.length && chars + content.length > 32000) break
+        messages.unshift({ role: node.role, content: content.slice(-32000) })
+        chars += content.length
+      }
+      while (messages[0]?.role === 'assistant') messages.shift()
+      closeGaps(messages)
+      return { messages, newest, moved: Infinity }
+    }
     const [card, preset, globalScripts, regexSets] = await Promise.all([store.getCard(chat.cardId).catch(() => null), presetFor(store, chat.presetId), store.getRegex(), store.getRegexSets()])
     const scripts = scriptsOf(card, preset, globalScripts, regexSets, chat.regexChanges)
     const macros = text => replaceMacros(text, chat.names)
-    const path = pathTo(chat, parent.id)
+    const path = narratorPath(pathTo(chat, parent.id), viewpoint, chat.names.user)
     let start = 0
     path.forEach((node, index) => {
       if (node.compaction) start = index
@@ -813,9 +996,22 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
     // old ones does so here too. Replies deeper than the window never change again, so the
     // newest of them carries a cache breakpoint: the next turn reads up to there.
     const window = depthWindow(scripts, { placement: PLACEMENT.AI_OUTPUT, target: 'prompt' })
+    const choiceRules = { conditionalChoices: conditionalChoices(chat) }
+    const memorySnapshot = path[start]?.compaction ? memoryOf(path) : null
+    const memoryState = memorySnapshot && turns.some(node => node.role === 'user' && (node.recalled?.length || String(node.prompt ?? '').includes('<往事>')))
+      ? recalledMemoryState(path, memorySnapshot, chat.names,
+        replay && listenerFor(path, replay.input, replay.roster, viewpoint, chat.names.user))
+      : null
     const messages = turns.map((node, index) => {
       if (node.role === 'user') {
-        let prompt = node.prompt ?? node.text
+        // Old prompt snapshots can contain the complete collective state, including the
+        // other heroes' private notes. Scoped replay uses what that player actually said.
+        if (viewpoint) return { role: 'user', content: node.text }
+        // Stable guidance is part of the original cached prefix. Recalled facts and viewpoint
+        // instructions apply only to the single turn for which they were selected.
+        const stored = node.prompt ?? node.text
+        let prompt = currentStoryBricks(stored.includes('<turn_memory>') ? stripTurnInstruction(stored) : stored, choiceRules)
+        if (memoryState) prompt = cleanStaleMemoryBlock(prompt, node, memoryState)
         // A searched turn keeps its 联网 note while 联网 is on (the history stays as sent, the cache hits); with it
         // off, the note goes, so no turn reads that it may search (the first turn after switching writes the cache again).
         if (!chat.webSearch && prompt.endsWith(SEARCH_NOTE())) prompt = prompt.slice(0, -SEARCH_NOTE().length)
@@ -944,7 +1140,10 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
       onText(delta)
     })
     try {
-      result = await (whole ? completeWhole : complete)(provider, target.modelId, { ...blockRequest(asked, words), reasoning: asks, signal, onDelta, onReasoning }, { proxy: isolation.proxy })
+      result = await (whole ? completeWhole : complete)(provider, target.modelId, {
+        ...blockRequest(asked, words), reasoning: asks, signal, onDelta, onReasoning,
+        effortRole: request.effortRole ?? (Object.hasOwn(request, 'chatThinking') ? 'chat' : 'helper'), effortOverride: chatThinking,
+      }, { proxy: isolation.proxy })
     } catch (error) {
       if (signal.aborted || error.status || error.toolsRefused) throw error
       // Too long for the model (413 is a request too big for the provider at all): marked for the page
@@ -955,8 +1154,14 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
       const text = String(error.message ?? '')
       const blocked = PROHIBITED.test(text) ? filteredReply(target.provider.name, text.match(PROHIBITED)[0]) : null
       // detail: the provider's answer whole, for the error log (the message quotes only its start).
-      // The provider's own status kept beside ours: a 400 is what a refused 预填 or system message comes back as.
-      throw Object.assign(httpError(502, blocked ?? providerError(target.provider, error, { begun })), { detail: error.body || text, ...(error.providerStatus ? { providerStatus: error.providerStatus } : {}) }, contextFull ? { contextFull: true } : {}, error.gaveUp ? { gaveUp: true } : {})
+      // Keep the provider's status for rejected prefill and mid-conversation system messages.
+      throw Object.assign(httpError(502, blocked ?? providerError(target.provider, error, { begun })), {
+        detail: error.body || text,
+        ...(error.providerStatus ? { providerStatus: error.providerStatus } : {}),
+        ...(contextFull ? { contextFull: true } : {}),
+        ...(error.gaveUp ? { gaveUp: true } : {}),
+        ...(error.searchUnsupported ? { searchUnsupported: true } : {}),
+      })
     }
     if (!result.text.trim() && !result.calls?.length) {
       const reason = String(result.stopReason ?? '')
@@ -1005,7 +1210,7 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
    *   went, marked (api.truncated 'stopped' or 'broken'), and the result's `cut` says why. Without it such a turn fails whole.
    */
   /** @param files - 直连对话: what came with the message, as read for the page (forge/references.mjs). */
-  async function runTurn(chatId, { parentId, input, userNodeId, continueId = null, marks = false, game = null, files: attached = [], by = null }, emit, { keepCut = false } = {}) {
+  async function runTurn(chatId, { parentId, input, userNodeId, continueId = null, marks = false, outfits = false, game = null, voiceTurn = false, files: attached = [], by = null }, emit, { keepCut = false } = {}) {
     if (running.has(chatId)) throw httpError(409, msg`这个对话正在生成`)
     const abortController = new AbortController()
     running.set(chatId, abortController)
@@ -1013,6 +1218,7 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
     let resumedInPlace = null
     try {
       let chat = await store.getChat(chatId)
+      const usingCoC = isCoC(chat)
       const files = chat.cardId === DIRECT_CARD ? cleanReferences(attached) : []
       const continued = continueId ? chat.nodes[continueId] : null
       if (continueId) {
@@ -1025,11 +1231,38 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
       if (userNode?.deleted) throw httpError(400, msg`这条消息已经删除，不能从它重新生成`)
       let parent = chat.nodes[userNode ? userNode.parent : parentId]
       if (!parent || parent.role !== 'assistant') throw httpError(400, msg`只能在一条叙述之后继续`)
-      const rules = userNode ? null : await gameTurn(chat, parent, input, game)
-      const text = userNode ? userNode.text : rules?.input ?? String(input ?? '').trim()
+      const versionedOriginal = Boolean(chat.original?.relationship?.versionId)
+      const turnOriginalState = versionedOriginal ? originalAt(chat, pathTo(chat, userNode?.id ?? parent.id)) : null
+      const turnMaterials = versionedOriginal ? await originalMaterials(store, chat, turnOriginalState) : null
+      const turnContextKey = turnMaterials?.contextKey ?? null
+      if (versionedOriginal && continued) {
+        const current = originalAt(chat, pathTo(chat, continued.id))
+        const scope = await originalMaterials(store, chat, current)
+        if (scope.contextKey !== turnContextKey || !originalHistoryVisibility(current, continued, { relationship: originalRelationshipAt(chat, current), contextKey: scope.contextKey }).allowed) {
+          throw httpError(409, msg`这条回复的可见范围或内容已经变化，请重新生成，不能直接续写。`)
+        }
+      }
+      const cocCheck = usingCoC ? userNode ? userNode.cocResult : parent.cocCheck : null
+      if (usingCoC && !userNode && parent.deleted && cocCheck) throw httpError(409, msg`这项 CoC7 检定已不在当前进度`)
+      if (usingCoC && !userNode && (cocCheck || game?.settle)) {
+        if (activePath(chat).at(-1)?.id !== parent.id || !cocCheck?.accepted || game?.settle !== true) {
+          throw httpError(409, msg`请先完成当前的 CoC7 检定`)
+        }
+      }
+      if (usingCoC && userNode && (continued?.cocCheck || childrenOf(chat, userNode.id).some(reply => reply.cocCheck?.result))) {
+        throw httpError(409, msg`这条回复已有骰点，请从检定处继续`)
+      }
+      const coc = usingCoC ? {
+        check: cocCheck,
+        resources: settleCoC(cocCheck, resourcesAt(chat, parent)),
+        combat: (await rulebooks?.read(chat.cardId))?.coc7Combat,
+      } : null
+      const rules = userNode || usingCoC || versionedOriginal ? null : await gameTurn(chat, parent, input, game)
+      const turnViewpoint = userNode ? userNode.memoryViewpoint ?? '' : rules?.heroes?.now ?? ''
+      const text = userNode ? userNode.text : cocCheck ? coCLine(cocCheck) : rules?.input ?? String(input ?? '').trim()
       if (!text) throw httpError(400, msg`输入不能为空`)
       // 自动压缩: a new turn on a story past the threshold starts from its archive.
-      if (!userNode) {
+      if (!userNode && !chat.original) {
         const compacted = await compactBeforeTurn(chat, parent, abortController, emit)
         if (compacted) {
           chat = compacted
@@ -1044,7 +1277,7 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
       let startWrites = []
       let startNotes = []
       let startSide = null
-      if (!userNode && chat.cardId !== DIRECT_CARD) {
+      if (!userNode && chat.cardId !== DIRECT_CARD && !versionedOriginal) {
         const sides = () => new Map(Object.keys(chat).filter(key => key !== 'nodes').map(key => [key, JSON.stringify(chat[key])]))
         const before = sides()
         const started = await cardScripts.turnStarting(await store.getCard(chat.cardId).catch(() => null), chat, [...pathTo(chat, parent.id), { role: 'user', text, state: parent.state ?? {} }])
@@ -1057,22 +1290,102 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
       // Regenerating reuses the recorded prompt verbatim, so the fork's prefix
       // (and its worldbook injections) matches the original attempt exactly.
       const preparing = span('prompt')
-      let prepared = userNode
-        ? { settings: await store.getSettings(), prompt: userNode.prompt, injected: userNode.injected, injectedTitles: userNode.injectedTitles, templateWrites: userNode.templateWrites ?? [], ...(userNode.presetTail ? { presetTail: userNode.presetTail } : {}), ...(userNode.prefill ? { prefill: userNode.prefill } : {}) }
-        : await preparePrompt(chat, parent, text, { marks, rules, files, startWrites })
+      const languageInstruction = userNode ? '' : learningLanguageInstruction((await learningPreferences?.load(chat.id))?.language)
+      const parentPath = pathTo(chat, parent.id)
+      const transitionScopePath = continued
+        ? pathTo(chat, continued.id)
+        : (userNode && chat.nodes[userNode.id]?.sel && chat.nodes[chat.nodes[userNode.id].sel]
+            ? [...parentPath, chat.nodes[chat.nodes[userNode.id].sel]]
+            : parentPath)
+      const branchPendingTransitions = pendingTransitionsOnPath(chat, transitionScopePath)
+      const branchDeparted = departedCharactersOnPath(chat, parentPath)
+      let prepared = userNode && userNode.source !== 'native-realtime' && !versionedOriginal
+        ? {
+            settings: await store.getSettings(),
+            prompt: withCastTransitionPrompt(userNode.prompt, {
+              pending: branchPendingTransitions,
+              departed: branchDeparted,
+              inactive: (chat.npcParticipants ?? []).filter(npc => !npc.active),
+            }),
+            injected: userNode.injected,
+            injectedTitles: userNode.injectedTitles,
+            templateWrites: userNode.templateWrites ?? [],
+            ...(userNode.presetTail ? { presetTail: userNode.presetTail } : {}),
+            ...(userNode.prefill ? { prefill: userNode.prefill } : {}),
+          }
+        : await preparePrompt(chat, parent, text, { marks, outfits, rules, coc, files, startWrites, languageInstruction, originalState: turnOriginalState, originalMaterials: turnMaterials })
+      if (userNode && !versionedOriginal && chat.cardId !== DIRECT_CARD) {
+        const card = await store.getCard(chat.cardId)
+        prepared.roster = [...(card.media?.roster ?? []), ...await store.actors.getMany(participatingActorIds(chat))]
+        if (prepared.settings.memory?.enabled && (userNode.recalled?.length || String(prepared.prompt ?? '').includes('<往事>'))) {
+          const regenPath = narratorPath(parentPath, turnViewpoint, chat.names.user)
+          const regenSnap = memoryOf(regenPath)
+          if (regenSnap) {
+            const listener = listenerFor(regenPath, userNode.text, prepared.roster, turnViewpoint, chat.names.user)
+            const cleaned = cleanStaleMemoryBlock(prepared.prompt, userNode, recalledMemoryState([...regenPath, userNode], regenSnap, chat.names, listener))
+            if (cleaned !== prepared.prompt) {
+              const startIdx = Math.max(0, regenPath.findLastIndex(node => node.compaction))
+              const regenNewSession = Boolean(regenPath[startIdx]?.compaction) && !withoutHidden(regenPath.slice(startIdx + 1)).some(node => node.role === 'user')
+              const freshRecalled = recallFor(regenPath, userNode.text, prepared.settings, regenNewSession, chat.names, { roster: prepared.roster, viewpoint: turnViewpoint, originalPlayer: chat.names.user })
+              const block = freshRecalled.length ? `<往事>\n${replaceMacros(memoryText(freshRecalled), chat.names)}\n</往事>` : ''
+              const stripped = cleaned.replace(/\n*<往事>\n[\s\S]*?\n<\/往事>/, '')
+              const marker = '<玩家输入>'
+              const at = stripped.indexOf(marker)
+              prepared.prompt = block && at >= 0
+                ? `${stripped.slice(0, at).trimEnd()}\n\n${block}\n\n${stripped.slice(at)}`
+                : block
+                  ? `${block}\n\n${stripped}`
+                  : stripped
+            }
+          }
+        }
+        const regenPreset = await presetFor(store, chat.presetId)
+        const desiredRange = replyPaceRule(chat.replyPace) || replyPaceRule(prepared.settings.defaultReplyPace) || await replyRange(chat, prepared.settings)
+        const desiredLength = Number(prepared.settings.replyLength) || 0
+        const desiredTokens = softLength(regenPreset)
+        const desiredAsked = [
+          desiredRange || (desiredLength > 0 ? `本轮正文约 ${desiredLength} 字（上下浮动两成以内），只计叙事正文，不含状态栏、变量更新等标签块。` : ''),
+          desiredTokens > 0 ? `整条回复（连同标签块）最好不超过 ${desiredTokens} token，不必写满。快到了就把正文收住，但一定写完整：不要停在半句，最后该有的块照常写完，多一点没关系。` : '',
+        ].filter(Boolean)
+        const paceRe = /(\n*)<回复要求>\n([\s\S]*?)\n<\/回复要求>(\n*)/
+        const existingPace = paceRe.exec(String(prepared.prompt ?? ''))
+        const desiredBody = desiredAsked.join('\n')
+        if (desiredBody) {
+          if (existingPace) {
+            if (existingPace[2] !== desiredBody) {
+              prepared.prompt = prepared.prompt.replace(paceRe, `${existingPace[1]}<回复要求>\n${desiredBody}\n</回复要求>${existingPace[3]}`)
+            }
+          } else {
+            const marker = '<玩家输入>'
+            const at = prepared.prompt.indexOf(marker)
+            const block = `<回复要求>\n${desiredBody}\n</回复要求>`
+            prepared.prompt = at >= 0 ? `${prepared.prompt.slice(0, at).trimEnd()}\n\n${block}\n\n${prepared.prompt.slice(at)}` : `${block}\n\n${prepared.prompt}`
+          }
+        } else if (existingPace) {
+          const before = prepared.prompt.slice(0, existingPace.index)
+          const after = prepared.prompt.slice(existingPace.index + existingPace[0].length)
+          prepared.prompt = !before
+            ? after.replace(/^\n+/, '')
+            : !after
+              ? before.replace(/\n+$/, '')
+              : `${before.replace(/\n+$/, '')}\n\n${after.replace(/^\n+/, '')}`
+        }
+        prepared.prompt = currentStoryBricks(stripTurnInstruction(prepared.prompt), { conditionalChoices: conditionalChoices(chat) }) + turnInstruction({ path: parentPath, input: userNode.text, roster: prepared.roster, viewpoint: turnViewpoint, originalPlayer: chat.names.user, memory: prepared.settings.memory?.enabled })
+      }
       preparing()
       const target = await targetFor(modelFor(chat, prepared.settings), prepared.settings)
+      if (versionedOriginal && !target.api) throw httpError(400, msg`关系世界书的可见范围校验需要使用供应商 API 模型。`)
       if (continued && !target.api) throw httpError(400, msg`订阅模型不能继续生成：换一个供应商的模型再试`)
       // 联网: the provider's own search, when this chat has it on and the model has one. A new turn's
       // message says when to search (kept with the turn, so a regenerate sends the same).
-      const webSearch = Boolean(chat.webSearch && target.api && webSearchKind(target.provider, target.modelId))
+      const webSearch = Boolean(!chat.original && chat.webSearch && target.api && webSearchKind(target.provider, target.modelId))
       // Its words are for a story; 直连对话 has the search tool and needs no more said.
       const withSearchNote = p => (webSearch && !userNode && chat.cardId !== DIRECT_CARD ? { ...p, prompt: `${p.prompt}${SEARCH_NOTE()}` } : p)
       prepared = withSearchNote(prepared)
       const newSession = Boolean(parent.compaction)
       // The turn's prompt again with the full variable list, the piled-up copies gone.
       const reprepare = async () => {
-        const full = await preparePrompt(chat, parent, text, { forceFull: true, marks, rules, files })
+        const full = await preparePrompt(chat, parent, text, { forceFull: true, marks, outfits, rules, coc, files, startWrites, languageInstruction, originalState: turnOriginalState })
         full.dynamicState = { ...full.dynamicState, compacted: true }
         return full
       }
@@ -1113,7 +1426,10 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
       const writing = span('model')
       let firstToken = 0
       // What has been shown of the reply and of its thinking, for a reply that stops partway.
+      const smartVoice = voiceTurn === true && chat.voiceNarrationMode === 'smart' && chat.cardId !== DIRECT_CARD
       let shown = ''
+      let visibleLength = 0
+      const relationship = Boolean(chat.original?.relationship)
       let thought = ''
       const onText = delta => {
         if (!firstToken) {
@@ -1121,11 +1437,16 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
           waiting()
         }
         shown += delta
-        emit({ type: 'delta', text: delta })
+        const story = smartVoice ? withoutVoiceCue(shown, true) : shown
+        const spoken = chat.cardId === DIRECT_CARD ? story : storyOutput(story, true)
+        const visible = relationship ? withoutOriginalReport(spoken, { streaming: true }) : spoken
+        if (visible.length > visibleLength) emit({ type: 'delta', text: visible.slice(visibleLength) })
+        visibleLength = visible.length
       }
       // The relay lost the system prompt, seen only at the end: the page drops what it showed, and the answer comes again.
       const onRestart = () => {
         shown = ''
+        visibleLength = 0
         thought = ''
         lookedTo = 0
         reached = null
@@ -1168,7 +1489,12 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
       if (target.api) {
         const building = span('prompt.history')
         // 聊天中 @深度: this turn's blocks at their depth (historyFor), the message itself as it goes now (`sending`).
-        const { messages: history, newest: turnText } = await historyFor(chat, parent, { stripAll: Boolean(compacted || userNode?.dynamic?.compacted), newest: prepared.prompt, steps: 'keep' })
+        const { messages: history, newest: turnText } = await historyFor(chat, parent, {
+          stripAll: Boolean(compacted || userNode?.dynamic?.compacted),
+          newest: prepared.prompt + (smartVoice ? voiceCueInstruction : ''),
+          replay: prepared.roster ? { input: prepared.input ?? text, roster: prepared.roster } : null,
+          originalState: turnOriginalState, materials: turnMaterials, steps: 'keep', viewpoint: turnViewpoint,
+        })
         const sending = { ...prepared, prompt: turnText }
         building()
         const cap = await replyCap(chat, target.provider)
@@ -1181,9 +1507,10 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
           // 应用帮助 (直连对话): what the assistant knows of the app after the chat's own system prompt, and it may look
           // things up before it answers (help.mjs). Its lookups and what they found go after the turn's message for this
           // turn only (`tail`); the newest result gets a cache mark, so each lookup reads the one before from the cache.
-          const helping = helpOn(chat) && !continued
+          const helping = !chat.original && helpOn(chat) && !continued
           // 游戏规则: a reply that has come to its mark stops there; what comes after it is not wanted.
           const stopsAtMark = async text => {
+            if (usingCoC || versionedOriginal) return false
             const book = await rulebooks?.read(chat.cardId).catch(() => null)
             return rulesOn(book) && pausesOn(book, ownPreset(chat)) && !userNode?.battle && Boolean(cutAtGate(text, turnStops(book, { spar: (userNode ?? rules)?.spar })).gate)
           }
@@ -1193,7 +1520,8 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
           const pair = `${target.provider.id}/${target.modelId}`
           let native = Boolean(toolset) && nativeTools(target.provider, target.modelId)
           const helpText = helping ? helpSystem(await appHelp(), app) : ''
-          const system = () => [chat.systemPrompt, helpText, toolset?.system(native) ?? ''].filter(Boolean).join('\n\n')
+          const baseSystem = versionedOriginal ? originalSystemPrompt : chat.cardId === DIRECT_CARD ? chat.systemPrompt : currentStoryBricks(chat.systemPrompt)
+          const system = () => [baseSystem, helpText, toolset?.system(native) ?? ''].filter(Boolean).join('\n\n')
           // What a reply asks for before it can be an answer: { calls } of tools, { lookup } the help; null for an answer.
           const requestOf = result => {
             if (result.calls?.length) return { calls: result.calls.map(item => ({ ...nativeCall(item, toolset.names), native: item })) }
@@ -1206,7 +1534,7 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
           const lookups = []
           // 预填 (prepared.prefill): the reply's own start, where the model takes one; else as text after the turn's message,
           // as it went before. Not with 继续生成 (the reply so far is its start) or 应用帮助.
-          const prefill = continued || helping || toolset ? '' : prepared.prefill ?? ''
+          const prefill = chat.original || continued || helping || toolset ? '' : prepared.prefill ?? ''
           // By the provider's address too: two providers of one name (or a test's) are not one another.
           const prefillKey = `${target.provider.baseURL}|${target.modelId}`
           let asPrefill = Boolean(prefill) && !refusesPrefill.has(prefillKey)
@@ -1420,11 +1748,23 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
           if (usage) outcome = { ...outcome, tokens: { ...(outcome.stopped ? usage : addUsage(usage, outcome.tokens)), ...(toolSteps.length && outcome.tokens ? { prompt: outcome.tokens.prompt ?? (outcome.tokens.input ?? 0) + (outcome.tokens.cacheRead ?? 0) + (outcome.tokens.cacheWrite ?? 0) } : {}) } }
           if (lookups.length) outcome = { ...outcome, lookups }
         } catch (error) {
+          if (error.searchUnsupported) {
+            const disabled = await store.withChat(chatId, async () => {
+              const current = await store.getChat(chatId)
+              if (!current.webSearch || modelFor(current, await store.getSettings()) !== target.model) return false
+              await store.saveChat({ ...current, webSearch: false })
+              return true
+            }).catch(() => false)
+            if (disabled) {
+              error.searchDisabled = true
+              error.message += msg` 已关闭本对话的联网搜索。`
+            }
+          }
           // The provider tells the tokens at the end of an answer, so this one has none. An update block it finished still counts.
           // 继续生成: what came on after the reply, kept with it; nothing new, and the turn fails (the reply stays as it was).
           // What was done with tools is kept too, though no word of the answer came: the files are changed.
           const partial = displayText(withoutOpenEnd(shown)) ? shown : toolSteps.length ? msg`（这一轮没有写完，上面是已经做了的事。）` : ''
-          if (!keepCut || !partial) throw error
+          if (usingCoC || !keepCut || !partial) throw error
           const kept = withoutOpenEnd(continued ? joinContinued(continued.text, partial) : partial)
           const stopped = abortController.signal.aborted
           cut = stopped ? { stopped } : { stopped, status: error.status ?? 500, message: error.message, detail: error.detail }
@@ -1433,7 +1773,8 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
       } else {
         // The turn's message as the session will hold it: the 屏蔽词 applied (the system prompt in beforeTurn).
         // A 预填 has no place of its own there: after the turn's message, as text.
-        const sent = blockSent(prepared.prefill ? `${prepared.prompt}\n\n${prepared.prefill}` : prepared.prompt, await store.getBlockWords())
+        const prompt = prepared.prompt + (smartVoice ? voiceCueInstruction : '')
+        const sent = blockSent(prepared.prefill ? `${prompt}\n\n${prepared.prefill}` : prompt, await store.getBlockWords())
         outcome = await subscription.generate(sent, run, { onText, onRate: info => emit({ type: 'rate_limit', info }) })
         if (!outcome.sdk) throw httpError(502, msg`模型没有返回正文`)
       }
@@ -1443,7 +1784,12 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
       // What is left is this app's own work: the reply kept, its variables worked out.
       emit({ type: 'written' })
       if (!outcome.reply.trim()) throw httpError(502, msg`模型没有返回正文`)
-      const written = continued && !outcome.joined ? joinContinued(continued.text, outcome.reply) : outcome.reply
+      const cue = smartVoice ? extractedVoiceCue(outcome.reply) : undefined
+      const reply = smartVoice ? withoutVoiceCue(outcome.reply, true).trimEnd() : outcome.reply
+      const written = continued && !outcome.joined ? joinContinued(continued.text, reply) : reply
+      const spoken = chat.cardId === DIRECT_CARD ? written : storyOutput(written, Boolean(cut || outcome.api?.truncated))
+      const playable = relationship ? withoutOriginalReport(spoken).trimEnd() : spoken
+      if (relationship && !displayText(playable)) throw httpError(502, msg`模型没有返回正文`)
 
       // Re-read and saved with no other change to the chat in between (a picture drawn, the card's variables):
       // what came meanwhile stays.
@@ -1462,6 +1808,7 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
             id: newId(),
             parent: parent.id,
             role: 'user',
+            ...(turnViewpoint ? { memoryViewpoint: turnViewpoint } : {}),
             text: prepared.input ?? text,
             prompt: prepared.prompt,
             // 同酒馆's entries by role, so a regenerate sends them as this turn did.
@@ -1479,6 +1826,7 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
             ...(prepared.dynamicState ? { dynamic: prepared.dynamicState } : {}),
             ...(prepared.stateLeft ? { stateLeft: prepared.stateLeft } : {}),
             ...(rules?.check ? { check: rules.check } : {}),
+            ...(cocCheck ? { cocResult: cocCheck, auto: true } : {}),
             ...(rules?.battle ? { battle: rules.battle } : {}),
             ...(rules?.auto ? { auto: true } : {}),
             // 切磋 asked for from the card's page: its reply ends on the 切磋 (sparGated), regenerated too.
@@ -1500,11 +1848,16 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
           // 剧本: the player's change it carried has been sent.
           if (prepared.plotSet && fresh.plot?.pending?.after === parent.id) fresh.plot.pending = null
         }
+        if (versionedOriginal) {
+          const storedUser = fresh.nodes[userNode.id]
+          storedUser.originalVisibility = originalHistoryPolicy(turnOriginalState, storedUser, { relationship: originalRelationshipAt(fresh, turnOriginalState), contextKey: turnContextKey })
+        }
         // 游戏规则: a reply stops at its mark, what was written past it goes. A turn that has rolled does not roll again.
-        const book = await rulebooks?.read(fresh.cardId).catch(() => null)
+        const book = usingCoC || versionedOriginal ? null : await rulebooks?.read(fresh.cardId).catch(() => null)
         const ruled = rulesOn(book)
         const stops = ruled && pausesOn(book, ownPreset(fresh)) && !userNode.battle ? turnStops(book, userNode) : []
-        const { text: gated, gate } = sparGated(cutAtGate(written, stops), userNode, stops)
+        const coCReply = coc ? cutAtCoC(fresh, playable, coc.resources, coc.combat) : null
+        const { text: gated, gate } = coCReply ? { text: coCReply.text, gate: null } : sparGated(cutAtGate(playable, stops), userNode, stops)
         // 剧本: the 剧本进度 mark comes out of the reply as it is kept (so out of everything that reads it later), and the
         // progress it made goes on the reply, read against what the turn told the model.
         const { text: reply, mark: plotMark, raw: plotRaw } = takePlotMark(gated)
@@ -1514,7 +1867,7 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
           const kind = upstreamCut(reply, outcome.end, { more })
           outcome.api = { ...outcome.api, ...(kind ? { truncated: kind } : {}), ...(outcome.end.stop ? { stop: String(outcome.end.stop).slice(0, 60) } : {}) }
         }
-        const plotCopy = fresh.plot?.copy
+        const plotCopy = fresh.original ? null : fresh.plot?.copy
         const plotBase = plotCopy && userNode.plotSent?.of === plotCopy.id
           ? applySet(plotCopy, progressOn(plotCopy, withoutHidden(pathTo(fresh, userNode.parent)), fresh.plot.start), userNode.plotSet?.of === plotCopy.id ? userNode.plotSet : null)
           : null
@@ -1523,13 +1876,13 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
         const replyFrom = applyWrites(parent.state, turnWrites)
         // A card whose scripts follow its variables has them run around the reply's update, as MVU runs them; any
         // other card's update is applied as it always was.
-        const turnCard = await store.getCard(fresh.cardId).catch(() => null)
-        const scripted = await cardScripts.update(turnCard, fresh, { before: replyFrom, text: reply, path: pathTo(fresh, parent.id), received: true })
+        const turnCard = versionedOriginal ? turnMaterials?.card ?? null : await store.getCard(fresh.cardId).catch(() => null)
+        const scripted = versionedOriginal ? null : await cardScripts.update(turnCard, fresh, { before: replyFrom, text: reply, path: pathTo(fresh, parent.id), received: true })
         // 只读变量: what the card marks read-only stays as it was, whatever the reply wrote.
         const updated = keepReadOnly(replyFrom, scripted ?? applyStateUpdates(replyFrom, reply), turnCard?.readOnly)
         // The reply's own templates run once and the rendered text is what is kept, shown and
         // sent back later; what they write lands after the reply's own update blocks.
-        const evaluated = hasEjs(reply) ? await evaluateReply(fresh, userNode, reply, updated.state) : null
+        const evaluated = !versionedOriginal && hasEjs(reply) ? await evaluateReply(fresh, userNode, reply, updated.state) : null
         const replyText = evaluated?.text ?? reply
         if (evaluated?.writes.local.length) fresh.frameVars = applyWrites(fresh.frameVars ?? {}, evaluated.writes.local)
         if (evaluated) globalWrites = [...globalWrites, ...evaluated.writes.global]
@@ -1556,6 +1909,48 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
           kept = await keptToSchema(fresh, applyWrites(kept.state, formed), turnCard, { before: parent.state })
         }
         const finalState = kept.state
+        const deferredNames = new Set(
+          [...String(written ?? '').matchAll(/<cast_defer\s+[^>]*name=["']([^"']+)["'][^>]*\/?>/gi)]
+            .map(m => m[1].trim().toLowerCase())
+            .filter(Boolean),
+        )
+        const freshScopePath = continued
+          ? pathTo(fresh, continued.id)
+          : (userNode && fresh.nodes[userNode.id]?.sel && fresh.nodes[fresh.nodes[userNode.id].sel]
+              ? [...pathTo(fresh, parent.id), fresh.nodes[fresh.nodes[userNode.id].sel]]
+              : pathTo(fresh, parent.id))
+        let settledTransitionIds = []
+        if (!cut) {
+          const pendingForSettle = pendingTransitionsOnPath(fresh, freshScopePath)
+          if (pendingForSettle.length) {
+            const visibleProse = visibleStoryText(replyText)
+            const aliasCache = new Map()
+            for (const tr of pendingForSettle) {
+              // Only acknowledge delivery of these instructions. Participation
+              // was already set by the player's explicit action.
+              if (tr.npcId) {
+                settledTransitionIds.push(tr.id)
+                continue
+              }
+              const names = [String(tr.name ?? '').trim()].filter(Boolean)
+              if (tr.actorId && store.actors) {
+                let actor = aliasCache.get(tr.actorId)
+                if (actor === undefined) {
+                  actor = await store.actors.get(tr.actorId).catch(() => null)
+                  aliasCache.set(tr.actorId, actor)
+                }
+                for (const al of actor?.aliases ?? []) names.push(String(al ?? '').trim())
+              }
+              const normNames = [...new Set(names.map(s => s.toLowerCase()).filter(Boolean))]
+              if (normNames.some(n => deferredNames.has(n))) continue
+              const isSilentLeave = tr.kind === 'npc_leave' && !tr.inSceneAtChange && !tr.reason
+              if (!isSilentLeave && (tr.kind === 'npc_join' || tr.kind === 'scene_depart' || tr.kind === 'npc_leave')) {
+                if (!isTransitionRealizedInProse(visibleProse, tr.kind, normNames)) continue
+              }
+              settledTransitionIds.push(tr.id)
+            }
+          }
+        }
         // 剧本: the progress the reply made, with what the program knows after it (the variables, this turn's roll and
         // fight, for the exits that need them); an ending reached the first time goes in the card's 结局收集.
         const plotProgress = plotBase
@@ -1580,10 +1975,14 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
           id: newId(),
           parent: userNode.id,
           role: 'assistant',
+          ...(turnViewpoint ? { memoryViewpoint: turnViewpoint } : {}),
           text: replyText,
+          ...(cue !== undefined ? { voiceCue: cue } : {}),
           display: displayText(ruled ? withoutGameMarks(replyText) : replyText),
           state: finalState,
           ...(sheet ? { game: sheet } : {}),
+          ...(coc ? { cocState: coCReply?.resources ?? coc.resources } : {}),
+          ...(coCReply?.check ? { cocCheck: coCReply.check } : {}),
           ...(gate ? { gate } : {}),
           ...(plotProgress ? { plot: plotProgress } : {}),
           // The 剧本进度 mark as the model wrote it (at most 200 characters), to look into; the page never gets it.
@@ -1595,6 +1994,7 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
           ...(startNotes.length || scripted?.notes.length ? { scriptNotes: [...startNotes, ...(scripted?.notes ?? [])] } : {}),
           ...(replyWrites.length ? { templateWrites: replyWrites } : {}),
           ...(evaluated?.errors.length ? { templateErrors: evaluated.errors } : {}),
+          ...(settledTransitionIds.length ? { settledTransitions: settledTransitionIds } : {}),
           sdk: outcome.sdk ?? null,
           ...(outcome.api ? { api: outcome.api } : {}),
           ...(outcome.search ? { search: outcome.search } : {}),
@@ -1612,13 +2012,28 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
           sel: null,
           createdAt: now,
         }
-        // A new version of the reply the story was compacted into carries the archive on (the last
-        // turns after it are sent verbatim, this reply among them), or the compaction would be gone.
+        // A checkpoint belongs to the exact reply it summarized. A new sibling
+        // inherits the common ancestors and can acquire its own checkpoint later.
+        if (prepared.settings.memory?.enabled && fresh.cardId !== DIRECT_CARD && !cut && !gate && !coCReply?.check && !outcome.api?.truncated) {
+          const scope = versionedOriginal ? parentPath.filter(n => originalHistoryVisibility(turnOriginalState, n, { relationship: originalRelationshipAt(fresh, turnOriginalState), contextKey: turnContextKey }).allowed) : narratorPath(parentPath, turnViewpoint, fresh.names.user)
+          const experiences = readTurnMemory(written, { viewpoint: turnViewpoint, input: userNode.text, prose: visibleStoryText(node.display), roster: prepared.roster, previous: branchExperiences(scope), priorScene: visibleStoryText(scope.at(-1)?.display).slice(-600) })
+          if (experiences.length) node.experiences = experiences
+        }
+        // Reuse only an identical leaf's plain archive. Changed passages and snapshots
+        // with citations belong to the original reply on its own branch.
         const replaced = userNodeId ? fresh.nodes[fresh.nodes[userNode.id]?.sel] : null
-        if (replaced?.compaction && !childrenOf(fresh, replaced.id).length) node.compaction = { ...replaced.compaction, at: now }
+        if (replaced?.compaction && !replaced.hidden && !replaced.deleted && !versionedOriginal &&
+            !replaced.compaction.memory && !replaced.memory && !childrenOf(fresh, replaced.id).length &&
+            ['text', 'display', 'state', 'game', 'cocState', 'plot', 'gate', 'memoryViewpoint', 'experiences', 'voiceDelivery'].every(key => isDeepStrictEqual(replaced[key], node[key]))) {
+          node.compaction = { ...replaced.compaction, at: now }
+        }
         // A chat from before replies kept their choices: this one and those after it do, the older ones stay as sent.
         fresh.choicesKept ??= now
+        if (versionedOriginal) node.originalVisibility = originalHistoryPolicy(turnOriginalState, node, { relationship: originalRelationshipAt(fresh, turnOriginalState), contextKey: turnContextKey })
         fresh.nodes[node.id] = node
+        if (relationship && !cut && !outcome.api?.truncated) {
+          settleOriginalReport(fresh, pathTo(fresh, userNode.id), node, written)
+        }
         // 撤销修复 is for the latest reply: the one this turn follows keeps that it was put right, not what it was before.
         if (fresh.nodes[parent.id]?.varFix?.before) delete fresh.nodes[parent.id].varFix.before
         // A card script's injection for the next turn only has been sent.
@@ -1664,7 +2079,7 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
    */
   async function compactionTarget(chat, tip, settings) {
     if (tip.api && isProviderRef(tip.model)) {
-      const providers = await store.getProviders()
+      const providers = await textProviders(store)
       if (providers.some(p => p.id === tip.model.slice(0, tip.model.indexOf('/')))) return targetFor(tip.model, settings)
     }
     if (tip.sdk && subscription && settings.subscription !== 'off') return subscription.target(tip.model || modelFor(chat, settings))
@@ -1720,7 +2135,9 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
    *   enough, before a switch to a model with a shorter context, say.
    */
   async function compactAt(chat, tip, abortController, { model = '', keepRecent = false, again = false } = {}) {
-    const path = pathTo(chat, tip.id)
+    if (chat.original?.relationship?.versionId) throw httpError(409, msg`关系世界书使用按人物审核的历史，暂不支持混合人物的剧情压缩。`)
+    const viewpoint = tip.memoryViewpoint ?? ''
+    const path = narratorPath(pathTo(chat, tip.id), viewpoint, chat.names.user)
     const blocked = compactBlock(chat, path)
     if (blocked === 'none') throw httpError(400, msg`还没有可以压缩的剧情`)
     if (tip.hidden) throw httpError(400, msg`最后一轮已隐藏：先取消隐藏，或接着写一轮再压缩`)
@@ -1737,7 +2154,7 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
       } else {
         target = model ? await targetFor(model, settings) : await compactionTarget(chat, tip, settings)
         if (target.api) {
-          const extra = settings.memory?.enabled ? memoryRequest(chat.names, memoryOf(path)?.entries ?? []) : ''
+          const extra = settings.memory?.enabled ? memoryRequest(chat.names, visibleMemoryEntries(memoryOf(path)?.entries ?? [], path)) : ''
           used = await archiveByApi(target, chat, tip, abortController.signal, settings, extra, toolNote(settings, 'memory'))
         } else {
           // A subscription session holds the turns after it, which its summary would not reach.
@@ -1756,7 +2173,7 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
     const now = new Date().toISOString()
     const fresh = await store.withChat(chat.id, async () => {
       const latest = await store.getChat(chat.id)
-      latest.nodes[tip.id].compaction = { summary, turns: storyTurns(path), model: used.model, usage: used.tokens, at: now, ...(keepRecent ? { kept: since } : {}), ...(memory ? { memory } : {}) }
+      latest.nodes[tip.id].compaction = { ...(viewpoint && (keepRecent || target?.api) ? { memoryViewpoint: viewpoint } : {}), summary, turns: storyTurns(path), model: used.model, usage: used.tokens, at: now, ...(keepRecent ? { kept: since } : {}), ...(memory ? { memory } : {}) }
       return store.saveChat(latest)
     })
     if (used.tokens) {
@@ -1801,11 +2218,13 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
   async function compactionMemory(chat, path, used, target, signal) {
     const before = memoryOf(path)
     const entries = before?.entries ?? []
+    const vis = pathVisibility(path)
+    const visible = entries.filter(entry => isEntryVisible(entry, vis))
     let notes = (used.replies ?? [used.reply]).map(parseEntries).filter(Boolean)
     if (!notes.length && target?.api) {
       const started = Date.now()
       const history = await apiMessages(chat, path.at(-1))
-      const ask = withNote(memoryOnlyInstruction(chat.names, entries), toolNote(await store.getSettings(), 'memory'), chat.names)
+      const ask = withNote(memoryOnlyInstruction(chat.names, visible), toolNote(await store.getSettings(), 'memory'), chat.names)
       const again = await generateApi(target, { system: chat.systemPrompt, messages: [...history, { role: 'user', content: ask }] }, signal, () => {})
       await ledger?.recordTurn(chat, sideRecord(again, started)).catch(() => {})
       const note = parseEntries(again.reply)
@@ -1813,8 +2232,12 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
     }
     if (!notes.length) return null
     const total = storyTurns(path)
-    const place = placeEntries(turnTexts(path), { from: Math.min((before?.turns ?? 0) + 1, total), to: total })
-    const book = notes.reduce((book, note) => mergeEntries(book, note, { locate: place }), entries)
+    const prevCompacted = path.slice(0, -1).findLast(node => node.compaction)
+    const windowFrom = Math.min((prevCompacted ? Number(prevCompacted.compaction.turns) || 0 : 0) + 1, total)
+    const range = { from: Math.min((before?.turns ?? 0) + 1, total), to: total }
+    const fallbackRange = windowFrom < range.from ? { from: windowFrom, to: total } : null
+    const place = placeEntries(turnTexts(path), range, fallbackRange)
+    const book = notes.reduce((book, note) => mergeEntries(book, note, { locate: place, isActive: entry => isEntryVisible(entry, vis) }), entries)
     return snapshotOf(book, { turns: total, model: used.model, by: 'compaction' })
   }
 
@@ -1827,7 +2250,7 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
    * one picked by name (as the helper does, the recent turns only); a picked one no longer there: the helper's.
    */
   async function tidyTarget(chat, node, settings) {
-    const providers = await store.getProviders()
+    const providers = await textProviders(store)
     const usable = ref => isProviderRef(ref) && providers.some(p => p.id === ref.slice(0, ref.indexOf('/')))
     const picked = settings.memory.tidy.model
     if (picked !== 'chat' && picked !== 'helper' && usable(picked)) return { target: await targetFor(picked, settings), inContext: false }
@@ -1855,32 +2278,38 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
       const settings = await store.getSettings()
       if (!settings.memory.enabled || (!force && !settings.memory.tidy.enabled)) return false
       const chat = await store.getChat(chatId)
+      if (chat.original?.relationship?.versionId) {
+        if (force) tidyErrors.set(chatId, msg`关系世界书使用按人物审核的历史，暂不支持混合人物的记忆整理。`)
+        return false
+      }
       const node = chat.nodes[nodeId]
       if (node?.role !== 'assistant') return false
-      const path = pathTo(chat, nodeId)
+      const path = narratorPath(pathTo(chat, nodeId), node.memoryViewpoint, chat.names.user)
       const snapshot = memoryOf(path)
       const total = storyTurns(path)
       const since = Math.min(snapshot?.turns ?? 0, total)
       if (total - since < (force ? 1 : settings.memory.tidy.every)) return false
       // Behind by more than one tidy reads (tidies that failed, 边玩边整理 off for a while): the oldest not yet read,
       // and the snapshot says how far it got, so the next replies go on from there. Taking the latest instead left the
-      // turns between out of the book for good. The first tidy of a long story takes its latest turns.
-      const unread = turnTexts(path).filter(item => item.turn > since)
-      const behind = Boolean(snapshot) && unread.length > TIDY_FIRST_MAX
-      const turns = behind ? unread.slice(0, TIDY_FIRST_MAX) : unread.slice(-TIDY_FIRST_MAX)
+      // turns between out of the book for good, including on the first tidy of a long story.
+      const allStartTurns = turnTexts(path)
+      const unread = allStartTurns.filter(item => item.turn > since)
+      const behind = unread.length > TIDY_FIRST_MAX
+      const turns = unread.slice(0, TIDY_FIRST_MAX)
       if (!turns.length) return false
       const readTo = behind ? turns.at(-1).turn : total
       started = true
       tidyErrors.delete(chatId)
       onStart()
-      const entries = snapshot?.entries ?? []
+      const startVis = pathVisibility(path)
+      const entries = (snapshot?.entries ?? []).filter(entry => isEntryVisible(entry, startVis))
       const { target, inContext } = await tidyTarget(chat, node, settings)
       const note = toolNote(settings, 'memory')
       const request = inContext
         ? { system: chat.systemPrompt, messages: [...(await apiMessages(chat, node)), { role: 'user', content: withNote(tidyInContext(chat.names, entries, turns.length, turns[0].user, behind ? turns.at(-1).user : null), note, chat.names) }] }
         : (({ system, user }) => withToolNote({ system, messages: [{ role: 'user', content: user }] }, replaceMacros(note, chat.names)))(tidyRequest(chat.names, entries, turns, !behind))
       const begun = Date.now()
-      const result = await generateApi(target, request, controller.signal, () => {})
+      const result = await generateApi(target, { ...request, effortRole: inContext ? 'chat' : 'helper' }, controller.signal, () => {})
       await ledger?.recordTurn(chat, sideRecord(result, begun)).catch(() => {})
       const notes = parseEntries(result.reply)
       if (!notes) throw httpError(502, msg`${target.provider.name} · ${target.modelId} 没有写出记忆条目，下次到了间隔再试`)
@@ -1888,11 +2317,17 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
         const fresh = await store.getChat(chatId).catch(() => null)
         const reply = fresh?.nodes[nodeId]
         if (!reply) return false
-        const freshPath = pathTo(fresh, nodeId)
+        const freshPath = narratorPath(pathTo(fresh, nodeId), reply.memoryViewpoint, fresh.names.user)
         // On what is there now: the player may have edited the book meanwhile.
         const base = memoryOf(freshPath)?.entries ?? []
-        const place = placeEntries(turnTexts(freshPath), { from: turns[0].turn, to: turns.at(-1).turn })
-        reply.memory = snapshotOf(mergeEntries(base, notes, { locate: place }), { turns: readTo, model: result.model, by: 'tidy' })
+        // Locate against the exact turns the model read so a round hidden mid-flight stays attributed to `sources`.
+        const range = { from: turns[0].turn, to: turns.at(-1).turn }
+        const fallbackRange = inContext ? { from: 1, to: turns.at(-1).turn } : null
+        const place = placeEntries(turns, range, fallbackRange, allStartTurns)
+        reply.memory = {
+          ...snapshotOf(mergeEntries(base, notes, { locate: place, isActive: entry => isEntryVisible(entry, startVis) }), { turns: readTo, model: result.model, by: 'tidy' }),
+          ...(reply.memoryViewpoint ? { memoryViewpoint: reply.memoryViewpoint } : {}),
+        }
         await store.saveChat(fresh)
         return true
       })
@@ -1945,19 +2380,23 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
     const node = chat.nodes[nodeId]
     if (!node || node.role !== 'assistant') throw httpError(404, msg`这条叙述不存在`)
     const settings = await store.getSettings()
-    const providers = await store.getProviders()
+    const providers = await textProviders(store)
     const usable = ref => isProviderRef(ref) && providers.some(p => p.id === ref.slice(0, ref.indexOf('/')))
     const ref = node.api && usable(node.model) ? node.model : usable(modelFor(chat, settings)) ? modelFor(chat, settings) : null
     if (!ref) return null
     const target = await targetFor(ref, settings)
     const history = await apiMessages(chat, node)
     // A reply that carries a compaction has no history after it: its summary and last turns stand in, as for the next turn.
-    if (node.compaction) {
+    const versionedOriginal = Boolean(chat.original?.relationship?.versionId)
+    const visible = narratorPath(pathTo(chat, node.id), node.memoryViewpoint, chat.names.user)
+    if (visible.at(-1)?.compaction && !versionedOriginal) {
       const [card, preset, globalScripts, regexSets] = await Promise.all([store.getCard(chat.cardId).catch(() => null), presetFor(store, chat.presetId), store.getRegex(), store.getRegexSets()])
-      instruction = `${compactionRecap(node, storyPath(pathTo(chat, node.id)), chat.names, scriptsOf(card, preset, globalScripts, regexSets, chat.regexChanges), chat)}\n\n${instruction}`
+      instruction = `${compactionRecap(node, storyPath(visible), chat.names, scriptsOf(card, preset, globalScripts, regexSets, chat.regexChanges), chat)}\n\n${instruction}`
     }
+    if (versionedOriginal) instruction = (await preparePrompt(chat, node, instruction)).prompt
     const started = Date.now()
-    const result = await generateApi(target, { system: chat.systemPrompt, messages: [...history, { role: 'user', content: instruction }], maxTokens }, signal ?? new AbortController().signal, onText)
+    const system = versionedOriginal ? originalSystemPrompt : chat.cardId === DIRECT_CARD ? chat.systemPrompt : currentStoryBricks(chat.systemPrompt)
+    const result = await generateApi(target, { system, messages: [...history, { role: 'user', content: instruction }], maxTokens }, signal ?? new AbortController().signal, onText)
     const record = { createdAt: new Date().toISOString(), model: result.model, usage: result.tokens, timing: { totalMs: Date.now() - started, firstTokenMs: null, forked: false, api: true } }
     await ledger?.recordTurn(chat, record).catch(() => {})
     return { text: result.reply, model: result.model, usage: result.tokens, history: history.length }
@@ -1982,6 +2421,7 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
    * keeps its conversation to itself.
    */
   async function generateFor(chat, { raw = false, config = {}, borrow = false }, signal, onText = () => {}) {
+    if (chat.original?.relationship?.versionId && raw) throw httpError(409, msg`关系世界书不接受绕过人物可见范围的自定义原始提示。`)
     const chatId = chat.id
     const path = activePath(chat)
     const tip = path.at(-1)
@@ -1989,12 +2429,13 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
     const maxTokens = 4000
     // The card shows what it gets back: the 屏蔽词 that change what is shown apply to it.
     const shown = async text => blockText(text, await store.getBlockWords(), { target: 'display' })
-    if (borrow && !raw && tip.role === 'assistant') {
+    if ((borrow || chat.original?.relationship?.versionId) && !raw && tip.role === 'assistant') {
       const asked = await askInContext(chatId, tip.id, input || '继续。', { maxTokens, signal, onText })
       if (asked) return shown(asked.text)
     }
+    if (chat.original?.relationship?.versionId) throw httpError(409, msg`关系世界书的辅助调用需要已审核的本局上下文和供应商 API 模型。`)
     const settings = await store.getSettings()
-    const providers = await store.getProviders()
+    const providers = await textProviders(store)
     const usable = ref => isProviderRef(ref) && providers.some(p => p.id === ref.slice(0, ref.indexOf('/')))
     const ref = [modelFor(chat, settings), settings.media?.helperModel, settings.model].find(usable)
     if (!ref) throw httpError(400, msg`卡片界面调用模型要用供应商的模型：在顶栏选一个，或在「配图与朗读」里选一个辅助模型`)
@@ -2012,7 +2453,7 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
     let request
     if (raw) {
       const card = await store.getCard(chat.cardId)
-      const persona = playerOf(card, (await chatPicks(store, chat, card)).persona, chat.names.user)
+      const persona = await playerPersonaFor(store, chat, card, (await chatPicks(store, chat, card)).persona)
       request = { ...rawRequest({ card, persona, history: story, config }), maxTokens }
     } else {
       const messages = story.slice(-20)
@@ -2097,7 +2538,7 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
    * One stopped at a roll or a fight was told to leave it for the reply after.
    */
   async function missesUpdate(chat, node) {
-    if (!node || node.role !== 'assistant' || node.gate || (hasUpdateBlock(node.text) && !node.updateUnread)) return false
+    if (!node || node.role !== 'assistant' || node.gate || node.cocCheck || (hasUpdateBlock(node.text) && !node.updateUnread)) return false
     return asksUpdate(chat, await store.getSettings())
   }
 
@@ -2106,7 +2547,10 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
    * 补写选项 tells it: none of its own and none in a card's own format (🩶探索选项🩶…), not stopped at a roll, not
    * compacted. Once one reply goes without, models leave them out of the turns after it too.
    */
-  function missesChoices(chat, node) {
+  function missesChoices(chat, node, policy = 'preset') {
+    if (policy === false || chat.original || isCoC(chat) || node?.cocCheck || node?.hidden || node?.deleted) return false
+    // Automatic suggestions for ordinary conversation require an explicit opt-in.
+    if (policy !== true && conditionalChoices(chat)) return false
     if (!node || node.role !== 'assistant' || node.gate || node.compaction || node.id !== activePath(chat).at(-1)?.id || !asksChoices(chat)) return false
     return !choicesOf(node.text).length && !otherChoices(String(node.display ?? node.text ?? '')).choices.length
   }
@@ -2287,6 +2731,9 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
       if (!node || node.id !== nodeId || node.role !== 'assistant' || node.id === 'root') throw httpError(400, msg`只能给最新一条回复重写选项`)
       if (node.compaction) throw httpError(400, msg`这条回复已经压缩进剧情存档，不能再重写选项`)
       if (!asksChoices(chat)) throw httpError(400, msg`这个对话的预设不写行动选项`)
+      const stale = () => httpError(409, msg`对话分支或可见内容已变化，请回到最新回复后再试。`)
+      if (node.hidden || node.deleted) throw stale()
+      const visible = withoutHidden(activePath(chat))
       const previous = choicesOf(node.text)
       const started = Date.now()
       let answer = await askInContext(chatId, nodeId, choicesInstruction(chat.names.user, previous), { maxTokens: CHOICES_MAX_TOKENS, signal: abortController.signal })
@@ -2306,6 +2753,10 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
       if (!block) throw httpError(502, msg`模型没有写出选项，可以再试一次`)
       return await store.withChat(chatId, async () => {
         const fresh = await store.getChat(chatId)
+        const current = activePath(fresh)
+        const kept = withoutHidden(current)
+        if (current.at(-1)?.id !== nodeId || fresh.systemPrompt !== chat.systemPrompt || kept.length !== visible.length ||
+            kept.some((row, i) => row.id !== visible[i].id || row.text !== visible[i].text || row.display !== visible[i].display)) throw stale()
         // A chat from before replies kept their choices: from this reply on they do.
         fresh.choicesKept ??= fresh.nodes[nodeId].createdAt
         const edit = editChatMessage(fresh, nodeId, withChoices(fresh.nodes[nodeId].text, block))
@@ -2390,6 +2841,7 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
       tame: book.tame === true,
       // 群像: who is played, and where the others are once this turn's switch is made.
       heroes: heroesTold(sheet, book, withWrites(parent.state, writes)),
+      otherProfilesPath: book.bindings.heroes,
     }
   }
 
@@ -2423,7 +2875,8 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
 
   /** Which model sideCall would use: its ref (undefined: none of them is a provider's). */
   async function sideRef(chat, preferred) {
-    const [settings, providers] = await Promise.all([store.getSettings(), store.getProviders()])
+    if (chat?.original?.relationship?.versionId) throw httpError(409, msg`关系世界书的辅助调用需要已审核的本局上下文和供应商 API 模型。`)
+    const [settings, providers] = await Promise.all([store.getSettings(), textProviders(store)])
     const usable = ref => isProviderRef(ref) && providers.some(p => p.id === ref.slice(0, ref.indexOf('/')))
     const ref = [preferred, settings.media?.helperModel, chat && modelFor(chat, settings), settings.model].find(usable)
     return { ref, settings, providers }
@@ -2572,21 +3025,22 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
     const messages = tip ? await apiMessages(chat, tip, { lead: false }) : []
     const sent = text => blockSent(String(text ?? ''), words)
     return promptParts({
-      system: sent(chat.systemPrompt),
-      lead: (chat.presetLead ?? []).map(message => sent(message.content)),
+      system: sent(chat.original?.relationship?.versionId ? originalSystemPrompt : chat.systemPrompt),
+      lead: (chat.original?.relationship?.versionId ? [] : chat.presetLead ?? []).map(message => sent(message.content)),
       messages: messages.map(message => ({ role: message.role, content: typeof message.content === 'string' ? sent(message.content) : message.content })),
     })
   }
 
-  async function previewTurn(chatId, { parentId, input, marks = false }) {
+  async function previewTurn(chatId, { parentId, input, marks = false, outfits = false }) {
     const chat = await store.getChat(chatId)
     const parent = chat.nodes[parentId]
     if (!parent || parent.role !== 'assistant') throw httpError(400, msg`只能在一条叙述之后继续`)
-    const rules = await gameTurn(chat, parent, input, null)
-    let prepared = await preparePrompt(chat, parent, String(input ?? ''), { marks, rules })
+    const coc = isCoC(chat) ? { resources: resourcesAt(chat, parent), combat: (await rulebooks?.read(chat.cardId))?.coc7Combat } : null
+    const rules = coc || chat.original?.relationship?.versionId ? null : await gameTurn(chat, parent, input, null)
+    let prepared = await preparePrompt(chat, parent, String(input ?? ''), { marks, outfits, rules, coc })
     const api = isProviderRef(modelFor(chat, prepared.settings))
     const inPlace = subscription?.inPlace(chat, parent) ?? false
-    if (prepared.shouldCompact && (api || inPlace)) prepared = await preparePrompt(chat, parent, String(input ?? ''), { forceFull: true, marks, rules })
+    if (prepared.shouldCompact && (api || inPlace)) prepared = await preparePrompt(chat, parent, String(input ?? ''), { forceFull: true, marks, outfits, rules, coc })
     // The 预填 goes on its own, as the reply's start: shown after the message, said so.
     const shown = prepared.prefill ? `${prepared.prompt}\n\n${msg`【预填：作为模型回复的开头发送；模型不接受时附在这条消息后面】`}\n${prepared.prefill}` : prepared.prompt
     return { prompt: blockSent(shown, await store.getBlockWords()), injected: prepared.injectedTitles, templateErrors: prepared.templateErrors }
@@ -2615,14 +3069,32 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
     return { system: changed(chat.systemPrompt), turnsAgo, subscription }
   }
 
+  async function resolveCoC(chatId, { nodeId, action, value } = {}) {
+    return store.withChat(chatId, async () => {
+      const chat = await store.getChat(chatId)
+      if (running.has(chatId)) throw httpError(409, msg`正在生成，先停止`)
+      const parent = activePath(chat).at(-1)
+      if (!isCoC(chat) || parent.id !== nodeId || parent.deleted || !parent.cocCheck) {
+        throw httpError(409, msg`这项 CoC7 检定已不在当前进度`)
+      }
+      const next = coCOutcome(parent.cocCheck, action, value, resourcesAt(chat, parent), chat.coc7.spendLuck)
+      if (next === parent.cocCheck) return chat
+      parent.cocCheck = next
+      if (next.kind === 'melee' && next.accepted) parent.cocState = settleCoC(next, resourcesAt(chat, parent))
+      return store.saveChat(chat)
+    })
+  }
+
   return {
     runTurn,
+    resolveCoC,
     // 辅助模型判断 under way for a chat, if any (a promise of the progress it wrote).
     plotJudging: chatId => plotJudges.get(chatId) ?? null,
     compactChat,
     askInContext,
     sideCall,
     sideModel,
+    askHelper: async (chat, request, { tool, ...options } = {}) => (await sideCall(chat, null, request, { ...options, group: tool ?? 'helper' })).text,
     frameGenerate,
     fillUpdate,
     fixUpdate,
@@ -2664,4 +3136,87 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
     rateLimit: () => subscription?.rateLimit() ?? null,
     lastInit: () => subscription?.lastInit() ?? null,
   }
+}
+
+const RECALL_OR_HEARSAY_RE = /(?:听说|我听说|听闻|听人说|据说|相传|传闻|曾听说|说起|提起|提到|想到|想起|回忆|昔日|曾经|从前|还以为|原以为|梦见|梦到|梦里|离店前|离开前|出门前|走之前|临走前|动身前|出发前|来之前|以前说过|交代过|叮嘱过)/
+const JOIN_VERB_CORE = '(?:来|到|出现|现身|露面|进来|进门|进屋|走进|步入|踏入|回来|归来|赶来|赶到|在这里?|在场)'
+const DEPART_VERB_CORE = '(?:去|走|离开|离去|离店|离场|出门|出去|走出|动身|启程|告辞|告别|退下|退场|赶去|赶往|前往)'
+const PRODUCTIVE_NEG_PREFIX = '(?:没有|还没|尚未|并未|并没有|未曾|从未|不会|并不会|绝不会|不可能|不会再|不打算|没打算|不想|不想再|不准备|没准备|不用|不必|无意|拒绝|未能|没能|不能|无法|没法|哪儿也没|哪儿都没|哪里也没|哪里都没|[没未不别休莫])'
+const JOIN_NEG_RE = new RegExp(`(?:还没来|没有来|没来|未来|未到|还没到|没有到|未至|尚未到|尚未出现|尚未到来|并未到来|并未出现|没有出现|没出现|没现身|未现身|没进来|未进来|没进门|未进屋|来不了|赶不来|过不来|不会来|不来了|并不在此|并不在场|不在场|不在这|不在这里|不在屋|不在店|不见人影|没见到|还没回来|没回来|未归|${PRODUCTIVE_NEG_PREFIX}[^，,。！？]{0,4}${JOIN_VERB_CORE})`)
+const JOIN_POS_RE = /(?:敲门|推门|开门|进门|进屋|走进|走来|走近|走上前|走了进来|步入|踏入|现身|出现|赶来|赶到|来到|到来|回来|归来|归队|亮相|坐在|坐下|站在|站定|起身|抬头|低头|开口|说道?|问道?|答道?|喊道?|笑着|低声|轻声|沉声|递过|递来|递给|拿出|掏出|拎着|带着|捧着|在场|入座)/
+const DEPART_NEG_RE = new RegExp(`(?:哪儿也没去|哪也不去|哪里也没去|哪里都没去|哪都没去|哪儿都没去|没走|还没走|没有走|并未走|并没有走|并未离开|没有离开|没离开|未离开|并未离去|没有离去|没离去|没出门|未出门|不出门|留了下来|留下来|留在店|留在屋|留在此处|留在这里|留下过夜|仍坐在|依旧坐在|仍站在|仍留在|依旧留在|还在屋里|还在店内|坐在原位|没动身|未动身|没有动身|不走了|不离开|暂且不走|不打算走|${PRODUCTIVE_NEG_PREFIX}[^，,。！？]{0,4}${DEPART_VERB_CORE})`)
+const DEPART_POS_RE = /(?:离开|离去|离店|离场|退下|退场|告别|告辞|道别|作别|出了门|出门|走出去|走了出去|走出|迈出|推门而出|推门出去|推门进了|消失在|先走了|先一步走|先告辞|回头见|起身.{0,8}(?:走|出|离)|转身.{0,8}(?:走|出|离|入|进)|动身(?:前往|赶去|赶往|去|离开)?|启程|送走|送别|目送|(?:送去|赶去|赶往|前往|去往|奔赴|奔向|去了)[\u4e00-\u9fa5]{1,12}|走入(?:夜色|夜雨|雨幕|街巷|人群))/
+const CONDITIONAL_OR_PLAN_RE = /(?:^(?:如果|要是|假如|假设|倘若|万一|除非|若|若是|等到?|一旦|只有当?|只要)(?=[^，,。！？]*(?:来|到|出现|现身|离开|离去|离店|出门|走|去|进|回))|(?:等|等到|如果|要是|若)[^，,。！？]{0,12}(?:来|到|出现|现身|离开|离去|离店|出门|走)|(?:打算|准备|计划|预计|约好|说好|约定|希望|盼望|期盼|等待|等着|托人|捎话|传话|捎信|传信|通知|邀请|约了|明日|明天|改天|改日|待会儿|过会儿|稍后|晚些时候|下回|以后|将来|可能会|也许会|多半会)[^，,。！？]{0,10}(?:来|到|出现|现身|离开|离去|离店|出门|走))/
+const CONTINUATION_CLAUSE_RE = /^(?:[他她]|却|仍|依旧|依然|还是|并未|并没有|没有|没|哪儿也没|哪里也没|哪也不|只是|不过|便|就|随即|随后|转而|起身|转身|推门|站起|坐回|留下|说完|说罢|言毕|话音刚落|[朝向对跟给将把拎提拿带戴背收穿])/
+const SENTENCE_CONTINUATION_LEAD_RE = /^(?:说完|说罢|言毕|话音刚落|[他她](?:随后|随即|起身|转身|推门|也|却|仍|没|并))/
+
+export function isTransitionRealizedInProse(visibleProse, kind, normNames = []) {
+  const cleanProse = String(visibleProse ?? '').replace(/\r\n/g, '\n').trim()
+  const targets = [...new Set((Array.isArray(normNames) ? normNames : []).map(s => String(s ?? '').trim().toLowerCase()).filter(Boolean))]
+  if (!cleanProse || !targets.length) return false
+  const lowerProse = cleanProse.toLowerCase()
+  if (!targets.some(n => lowerProse.includes(n))) return false
+
+  let positive = false
+  let lastPolarity = null
+
+  // Direct spoken dialogue header counts as in-scene arrival/presence for npc_join unless negated inside the line.
+  if (kind === 'npc_join') {
+    for (const line of cleanProse.split('\n')) {
+      const m = line.match(/^\s*(?:\*\*|__)?(?:【([^】]{1,18})】|([A-Za-z0-9\u4e00-\u9fa5·_-]{1,16}))(?:\*\*|__)?\s*[:：]\s*(.+)$/)
+      if (!m) continue
+      const speaker = (m[1] || m[2] || '').trim().toLowerCase()
+      const spoken = m[3].trim()
+      if (targets.includes(speaker) && !JOIN_NEG_RE.test(spoken) && !RECALL_OR_HEARSAY_RE.test(spoken)) {
+        positive = true
+        lastPolarity = 'pos'
+      }
+    }
+  }
+
+  const sentences = cleanProse.split(/[\n。！？；…]+/).map(s => s.trim()).filter(Boolean)
+  let prevSentenceTarget = false
+  for (const sentence of sentences) {
+    const clauses = sentence.split(/[，,]+/).map(c => c.trim()).filter(Boolean)
+    let activeSubject = prevSentenceTarget && SENTENCE_CONTINUATION_LEAD_RE.test(sentence.replace(/^[」』”"']+/, '').trim())
+    let sentenceMentionedTarget = false
+    for (const clause of clauses) {
+      const strippedClause = clause.replace(/^[」』”"']+/, '').trim()
+      const lowerClause = strippedClause.toLowerCase()
+      const hasTarget = targets.some(n => lowerClause.includes(n))
+      if (hasTarget) {
+        activeSubject = true
+        sentenceMentionedTarget = true
+      } else if (activeSubject && !CONTINUATION_CLAUSE_RE.test(strippedClause)) {
+        activeSubject = false
+      }
+      if (!activeSubject) continue
+
+      const body = clause.replace(/[「」『』“”"']/g, '')
+      if (RECALL_OR_HEARSAY_RE.test(body) || CONDITIONAL_OR_PLAN_RE.test(body)) continue
+
+      if (kind === 'npc_join') {
+        if (JOIN_NEG_RE.test(body)) {
+          lastPolarity = 'neg'
+          continue
+        }
+        if (JOIN_POS_RE.test(body)) {
+          positive = true
+          lastPolarity = 'pos'
+        }
+      } else if (kind === 'scene_depart' || kind === 'npc_leave') {
+        if (DEPART_NEG_RE.test(body)) {
+          lastPolarity = 'neg'
+          continue
+        }
+        if (DEPART_POS_RE.test(body)) {
+          positive = true
+          lastPolarity = 'pos'
+        }
+      }
+    }
+    prevSentenceTarget = sentenceMentionedTarget
+  }
+
+  return positive && lastPolarity === 'pos'
 }

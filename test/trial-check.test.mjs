@@ -167,6 +167,8 @@ test('over HTTP: a trial\'s problems in the check, fixed by the model when asked
   const { call, until, model } = await tavern(t)
   const provider = (await call('/api/providers', { method: 'POST', body: { name: '本机', api: 'openai-completions', baseURL: `${model.base}/v1`, apiKey: 'sk-test', models: ['writer'] } })).body
   await call('/api/settings', { method: 'PUT', body: { model: `${provider.id}/writer` } })
+  const edited = await call('/api/presets/basic', { method: 'PUT', body: { prompts: [{ id: 'format:off-on-four', content: '每轮都在正文末尾写 <choices> 行动选项。</choices>' }] } })
+  assert.equal(edited.status, 200)
   const imported = (await call('/api/cards/import', { method: 'POST', body: { filename: 'card.json', data: Buffer.from(JSON.stringify(rawCard())).toString('base64') } })).body
   const id = imported.card?.id ?? imported.id
 

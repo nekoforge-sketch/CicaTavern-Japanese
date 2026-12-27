@@ -9,7 +9,7 @@ import { readFile, rm, writeFile } from 'node:fs/promises'
 import { estimateTokens } from '../context.mjs'
 import { msg } from '../i18n.mjs'
 import { estimateCost } from '../models.mjs'
-import { isProviderRef, refLabel } from '../providers.mjs'
+import { isProviderRef, refLabel, textProviders } from '../providers.mjs'
 import { httpError } from '../store.mjs'
 import { normalizeBook } from '../worldbook.mjs'
 import { looseJson, section } from './prompts.mjs'
@@ -595,7 +595,7 @@ export function createNovel({ store, load, save, serial, run, jobs, cutNote, fil
         // Stretches (1 on) to read again before going on; ones read again that the model still would not answer.
         redo: session.redo ?? [],
         redoMissed: session.redoMissed ?? [],
-        estimate: { ready, model: ready ? (refLabel(ref, await store.getProviders()) ?? ref) : '', ...estimate, ...costOf(estimate) },
+        estimate: { ready, model: ready ? (refLabel(ref, await textProviders(store)) ?? ref) : '', ...estimate, ...costOf(estimate) },
         rest: { ...rest, ...costOf(rest) },
         job: job ? { kind: job.kind, step: job.step, startedAt: job.startedAt } : null,
         error: session.error?.message ?? '',

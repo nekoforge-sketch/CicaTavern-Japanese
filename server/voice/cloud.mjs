@@ -5,26 +5,38 @@
 // service or voice. All are asked for MP3, which a phone on the LAN fetches faster than
 // WAV. The audio helpers below are shared by every server-side source: what
 // kind of audio came back, and a WAV header for raw PCM.
-import { errorCode, fetchBytes, postJson, withCode } from '../providers.mjs'
+import { errorCode, fetchBytes, postJson, postRaw, withCode } from '../providers.mjs'
 import { httpError } from '../store.mjs'
 import { msg } from '../i18n.mjs'
+import { hanScript } from '../../web/shared/speech.js'
+import { qianwenModels, qianwenVoices, qianwenVoiceCategory, qianwenRequestSpec, qianwenSupportsModel, resolveQianwenModel, canonicalQianwenVoice } from './qianwen-catalog.mjs'
+import { ELEVENLABS_MODELS, DEEPGRAM_MODELS, ELEVENLABS_VOICES, DEEPGRAM_VOICES, listElevenVoices, listElevenModels, listDeepgramVoices, elevenSpeechBody, deepgramSpeechSpec, elevenCategoryForModel, deepgramVoiceModel, elevenModelLanguages, elevenUsesDialogueSocket, synthElevenDialogue } from './eleven-deep-catalog.mjs'
+import minimaxSystemVoices from './minimax-system-voices.json' with { type: 'json' }
 
 export const FISH_URL = 'https://api.fish.audio'
 // 国内站 / 国际站: a key works on the site it was made on only.
 export const MINIMAX_URLS = Object.freeze({ cn: 'https://api.minimaxi.com', intl: 'https://api.minimax.io' })
 // The MOSI platform (platform.moss.cn), in mainland China: reached directly.
 export const MOSS_URL = 'https://api.mosi.cn'
+export const QWEN_URL = 'https://dashscope.aliyuncs.com'
+export const QIANWEN_URLS = Object.freeze({ tokenplan: 'https://token-plan.maas.qianwenaiapi.com', payg: 'https://maas.qianwenaiapi.com' })
+export const ELEVENLABS_URL = 'https://api.elevenlabs.io'
+export const DEEPGRAM_URL = 'https://api.deepgram.com'
 
 // Fish answers an unknown model with its default one instead of an error: only these are sent.
 export const FISH_MODELS = ['drama-3', 's2.1-pro', 's2.1-pro-free', 's2-pro']
 // The one Fish model that is free (fair use); the others bill the account, which answers 402 when it is empty.
 export const FISH_FREE_MODEL = 's2.1-pro-free'
-export const MINIMAX_MODELS = ['speech-2.8-hd', 'speech-2.8-turbo', 'speech-2.6-hd']
+export const MINIMAX_MODELS = ['speech-2.8-hd', 'speech-2.8-turbo', 'speech-2.6-hd', 'speech-2.6-turbo', 'speech-02-hd', 'speech-02-turbo']
 // moss-tts-1.5-flash takes [pause 0.8s] in the text; 1.0-pro does not.
 export const MOSS_MODELS = ['moss-tts-1.5-flash', 'moss-tts-1.0-pro']
-// MiniMax's system voices, offered while no voice of the account is listed.
-// Names are getters: in the language of the page that asks (server/i18n.mjs).
-export const MINIMAX_VOICES = Object.freeze([
+export const QWEN_MODELS = ['qwen3-tts-flash', 'qwen-tts', 'cosyvoice-v2', 'cosyvoice-v3-plus']
+export const QIANWEN_MODELS = qianwenModels('payg')
+export { ELEVENLABS_MODELS, DEEPGRAM_MODELS, ELEVENLABS_VOICES, DEEPGRAM_VOICES }
+// System catalog from MiniMax's /v1/get_voice (2026-11-25). Keep the familiar
+// localized names for the original voices.
+
+const minimaxShortList = [
   ['female-shaonv', () => msg`少女`],
   ['female-yujie', () => msg`御姐`],
   ['female-chengshu', () => msg`成熟女性`],
@@ -33,7 +45,22 @@ export const MINIMAX_VOICES = Object.freeze([
   ['male-qn-jingying', () => msg`精英青年`],
   ['male-qn-badao', () => msg`霸道青年`],
   ['male-qn-daxuesheng', () => msg`青年大学生`],
-].map(([id, name]) => Object.freeze({ id, get name() { return name() } })))
+].map(([id, name]) => Object.freeze({ id, get name() { return name() } }))
+// System IDs and languages: platform.minimax.cn/docs/faq/system-voice-id.
+// Age groups and editorial tags follow MiniMax-AI/skills, frontend-dev/references/minimax-voice-catalog.md.
+const minimaxCategories = new Map(minimaxSystemVoices.map(({ id, name, category }) =>
+  [id, category.alias ? { ...category, originalName: name } : category]))
+// These recommendations appear only if the account actually supplies the corresponding voice.
+for (const [id, category] of [
+  ['audiobook_female_1', { gender: 'female', uses: ['narration'], recommended: 'narration' }],
+  ['audiobook_male_1', { gender: 'male', uses: ['narration'], recommended: 'narration' }],
+  ['doc_commentary', { uses: ['documentary'], recommended: 'documentary' }],
+]) minimaxCategories.set(id, category)
+const familiarMiniMaxIds = new Set(minimaxShortList.map(voice => voice.id))
+export const MINIMAX_VOICES = Object.freeze([
+  ...minimaxShortList,
+  ...minimaxSystemVoices.filter(voice => !familiarMiniMaxIds.has(voice.id)).map(Object.freeze),
+])
 // Voices from the MOSS Create voice library (create.moss.cn/voice/library), offered while none are listed;
 // 周周 is the one MOSI's own examples use.
 export const MOSS_VOICES = Object.freeze([
@@ -49,20 +76,43 @@ export const MOSS_VOICES = Object.freeze([
   ['5e2e4b81-3f26-4c58-afe4-eb8ed342393f', () => msg`旁白（男声）`],
 ].map(([id, name]) => Object.freeze({ id, get name() { return name() } })))
 
+export const QWEN_VOICES = Object.freeze([
+  ['Cherry', () => msg`Cherry（甜美女声）`],
+  ['Serena', () => msg`Serena（温柔女声）`],
+  ['Ethan', () => msg`Ethan（阳光男声）`],
+  ['Chelsie', () => msg`Chelsie（知性女声）`],
+].map(([id, name]) => Object.freeze({ id, get name() { return name() } })))
+
+export const QIANWEN_VOICES = qianwenVoices('payg')
+
+export const qianwenRegions = Object.freeze({ qianwenPayg: 'payg', qianwenPlan: 'tokenplan' })
+export const legacyQianwenSource = media => media.qianwenRegion === 'payg' ? 'qianwenPayg' : 'qianwenPlan'
+
 export const CLOUD = Object.freeze({
   fish: { label: 'Fish Audio', emotion: 'tags', chunkMax: 250 },
   minimax: { label: 'MiniMax', emotion: 'none', chunkMax: 300 },
   moss: { label: 'MOSS', emotion: 'none', chunkMax: 300 },
+  qwen: { label: '阿里千问 (Qwen)', emotion: 'none', chunkMax: 300 },
+  qianwen: { label: '千问 AI 平台 (QianwenAI)', emotion: 'none', chunkMax: 300 },
+  elevenlabs: { label: 'ElevenLabs', emotion: 'none', chunkMax: 300 },
+  deepgram: { label: 'Deepgram', emotion: 'none', chunkMax: 300 },
 })
 
 const minimaxBase = (region, urls) => urls.minimax?.[region] ?? MINIMAX_URLS[region] ?? MINIMAX_URLS.cn
+const qianwenBase = (region, urls) => urls.qianwen?.[region] ?? QIANWEN_URLS[region] ?? QIANWEN_URLS.tokenplan
+const minimaxLanguages = new Map([['ja', 'Japanese'], ['zh', 'Chinese'], ['en', 'English']])
+const qwenLanguages = new Map([['ja', 'Japanese'], ['zh', 'Chinese'], ['en', 'English']])
 
 /**
  * The request for one piece of speech.
  * @param config - { service, key, model, voice, region, urls }; urls overrides the
  *   services' addresses (tests point them at a fake server).
  */
-export function requestSpec({ service, key, model, voice, region = 'cn', urls = {} }, text) {
+export function minimaxJapaneseNormalization(model, language, text) {
+  return language === 'ja' && /^speech-2\.[68]-(?:turbo|hd)$/.test(model) && hanScript.test(text)
+}
+
+export function requestSpec({ service, key, model, voice, region = 'cn', urls = {}, language }, text) {
   if (!key) throw httpError(400, msg`${CLOUD[service]?.label ?? service} 还没填密钥：在「配图与朗读 → 朗读」里填`)
   if (!voice || !model) throw httpError(400, msg`还没选模型或音色`)
   if (service === 'fish') {
@@ -83,7 +133,8 @@ export function requestSpec({ service, key, model, voice, region = 'cn', urls = 
         text,
         stream: false,
         output_format: 'hex',
-        language_boost: 'auto',
+        language_boost: minimaxLanguages.get(language) ?? 'auto',
+        ...(minimaxJapaneseNormalization(model, language, text) ? { text_normalization_mode: 'quality' } : {}),
         voice_setting: { voice_id: voice, speed: 1, vol: 1, pitch: 0 },
         audio_setting: { sample_rate: 32000, bitrate: 128000, format: 'mp3', channel: 1 },
       },
@@ -96,6 +147,27 @@ export function requestSpec({ service, key, model, voice, region = 'cn', urls = 
       headers: { authorization: `Bearer ${key}` },
       body: { model, input: text, voice_id: voice, response_format: 'mp3' },
     }
+  }
+  if (service === 'qwen') {
+    const lang = qwenLanguages.get(language) ?? 'Auto'
+    return {
+      url: `${urls.qwen ?? QWEN_URL}/api/v1/services/aigc/multimodal-generation/generation`,
+      headers: { authorization: `Bearer ${key}` },
+      body: { model, input: { text, voice, language_type: lang } },
+    }
+  }
+  if (service === 'qianwen') {
+    return qianwenRequestSpec({ key, model, voice, region, urls, language }, text)
+  }
+  if (service === 'elevenlabs') {
+    return {
+      url: `${urls.elevenlabs ?? ELEVENLABS_URL}/v1/text-to-speech/${encodeURIComponent(voice)}`,
+      headers: { 'xi-api-key': key, accept: 'audio/mpeg' },
+      body: elevenSpeechBody(model, text, language),
+    }
+  }
+  if (service === 'deepgram') {
+    return deepgramSpeechSpec(urls.deepgram ?? DEEPGRAM_URL, key, voice, text)
   }
   throw httpError(400, msg`不认识的语音服务：${service}`)
 }
@@ -140,8 +212,8 @@ const FISH_PAGE = 100
 // 300 characters, then the MP3) in well under half a minute.
 export const TIMEOUTS = Object.freeze({ list: 20_000, speech: 60_000 })
 
-/** A service in mainland China, reached without the proxy: MiniMax's mainland site, MOSS. */
-const atHome = (service, region) => service === 'moss' || (service === 'minimax' && region === 'cn')
+/** A service in mainland China, reached without the proxy: MiniMax's mainland site, MOSS, Qwen. */
+const atHome = (service, region) => service === 'moss' || service === 'qwen' || service === 'qianwen' || (service === 'minimax' && region === 'cn')
 
 /** How a request travels: 'proxy', 'direct' (no proxy set) or 'home' (a service at home, direct on purpose). */
 const routeOf = (service, region, proxy) => (proxy ? 'proxy' : atHome(service, region) ? 'home' : 'direct')
@@ -182,7 +254,7 @@ async function bounded(ms, signal, run) {
  * @param config - { service, key, region, urls } as for requestSpec().
  * @param options - proxy, signal; timeoutMs for the whole list; proxyMenu as for reachHint.
  */
-export async function listAccountVoices({ service, key, region = 'cn', urls = {} }, { proxy = null, signal, timeoutMs = TIMEOUTS.list, proxyMenu = true } = {}) {
+export async function listAccountVoices({ service, key, region = 'cn', urls = {} }, { proxy = null, signal, timeoutMs = TIMEOUTS.list, proxyMenu = true, includeSystem = false } = {}) {
   const label = CLOUD[service]?.label
   if (!label) throw httpError(400, msg`不认识的语音服务：${service}`)
   if (!key) throw httpError(400, msg`${label} 还没填密钥：在「配图与朗读 → 朗读」里填`)
@@ -216,12 +288,64 @@ export async function listAccountVoices({ service, key, region = 'cn', urls = {}
       }
       return
     }
+    const readCatalog = async (base, pathname, headers) => {
+      const { buffer } = await fetchBytes(base + pathname, { headers, proxy, signal: bound })
+      return parseReply(buffer, label)
+    }
+    if (service === 'elevenlabs') {
+      found.push(...await listElevenVoices(path => readCatalog(urls.elevenlabs ?? ELEVENLABS_URL, path, { 'xi-api-key': key })))
+      return
+    }
+    if (service === 'qwen') {
+      const { buffer } = await postJson(`${urls.qwen ?? QWEN_URL}/api/v1/services/audio/tts/customization`, {
+        model: 'voice-enrollment',
+        input: { action: 'list_voices' },
+      }, options)
+      const json = parseReply(buffer, label)
+      if (json?.code) throw new Error(`${json.code}: ${json.message ?? ''}`.slice(0, 120))
+      for (const voice of Array.isArray(json?.output?.voice_list) ? json.output.voice_list : []) {
+        const id = voice?.voice_id ?? voice?.voice
+        if (id) found.push({ id: String(id), name: String(voice.prefix || voice.name || id).trim().slice(0, 30) })
+      }
+      return
+    }
+    if (service === 'qianwen') {
+      if (region === 'tokenplan') return
+      const endpoint = qianwenBase(region, urls) + '/api/v1/services/audio/tts/customization'
+      const seen = new Set()
+      for (let page = 0; ; page++) {
+        const { buffer } = await postJson(endpoint, { model: 'voice-enrollment',
+          input: { action: 'list_voice', page_index: page, page_size: 50 } }, options)
+        const json = parseReply(buffer,label)
+        if (json?.code) throw new Error(String(json.code) + ' ' + String(json.message ?? '').slice(0,120))
+        const rows = json?.output?.voice_list
+        if (!Array.isArray(rows)) throw new Error(msg`千问没有返回音色列表`)
+        const before = seen.size
+        for (const row of rows) {
+          const id = String(row.voice_id || row.voice || '')
+          if (!id || seen.has(id)) continue
+          seen.add(id)
+          const model = row.target_model || resolveQianwenModel(id, '', region)
+          if (qianwenSupportsModel(model,region)) found.push({ id, name: String(row.prefix || row.name || id), model })
+        }
+        if (rows.length < 50) break
+        if (seen.size === before) throw new Error(msg`千问返回了重复的音色页，请重试`)
+      }
+      return
+    }
+    if (service === 'deepgram') {
+      found.push(...await listDeepgramVoices(path => readCatalog(urls.deepgram ?? DEEPGRAM_URL, path, { authorization: `Token ${key}` })))
+      return
+    }
     const { buffer } = await postJson(`${minimaxBase(region, urls)}/v1/get_voice`, { voice_type: 'all' }, options)
     const json = parseReply(buffer, label)
     checkMinimax(json)
-    for (const [group, kind] of [['voice_cloning', msg`复刻`], ['voice_generation', msg`设计`]]) {
+    const minimaxGroups = [['voice_cloning', msg`复刻`], ['voice_generation', msg`设计`], ...(includeSystem ? [['system_voice', msg`系统`]] : [])]
+    for (const [group, kind] of minimaxGroups) {
       for (const voice of Array.isArray(json[group]) ? json[group] : []) {
-        if (voice?.voice_id) found.push({ id: String(voice.voice_id), name: voice.voice_name ? msg`${String(voice.voice_name).trim().slice(0, 30)}（${kind}）` : kind })
+        if (voice?.voice_id && !found.some(v => v.id === String(voice.voice_id))) {
+          found.push({ id: String(voice.voice_id), name: voice.voice_name ? msg`${String(voice.voice_name).trim().slice(0, 30)}（${kind}）` : kind })
+        }
       }
     }
   }
@@ -335,43 +459,110 @@ export function audioOf(buffer, { contentType = '', pcmRate = 0, fallback = '' }
 
 /**
  * A cloud service as a voice source (voice/index.mjs). Voices are the IDs
- * listed in 配图与朗读 (fishVoices / minimaxVoices); MiniMax offers its system
- * voices while none are listed.
+ * listed in 配图与朗读. MiniMax merges saved voices with its system catalog.
  * @param urls - test addresses: { fish, minimax: { cn, intl } }.
  * @param proxyMenu - this app has 设置 → 网络代理 to point to when a service cannot be reached.
  * @param timeouts - { list, speech } in ms (TIMEOUTS; tests shorten them).
  */
-export function createCloudSource(service, { urls = {}, proxyMenu = true, timeouts = TIMEOUTS } = {}) {
-  const { label, emotion, chunkMax } = CLOUD[service]
+export function createCloudSource(id, { urls = {}, proxyMenu = true, timeouts = TIMEOUTS } = {}) {
+  const service = Object.hasOwn(qianwenRegions, id) ? 'qianwen' : id
+  const { emotion, chunkMax } = CLOUD[service]
+  const label = id === 'qianwenPlan' ? msg`千问套餐（Token Plan）` : id === 'qianwenPayg' ? msg`千问 AI 平台（按量付费）` : CLOUD[service].label
+  const accountRows = media => media[id + 'Voices'] ?? (id === legacyQianwenSource(media) ? media.qianwenVoices : null) ?? []
+  const regionOf = media => qianwenRegions[id] ?? media.qianwenRegion ?? 'tokenplan'
+  function modelCatalog(media) {
+    if (service === 'qianwen') {
+      const region = regionOf(media)
+      return [...new Set([...qianwenModels(region), ...(region === 'payg' ? media.qianwenPaygCatalogModels ?? [] : [])].filter(model => qianwenSupportsModel(model, region)))]
+    }
+    if (service === 'elevenlabs') return [...new Set([...ELEVENLABS_MODELS, ...(media.elevenlabsCatalogModels ?? [])])]
+    if (service === 'deepgram') return [...new Set([...DEEPGRAM_MODELS, ...accountRows(media).map(v => v.model).filter(Boolean)])]
+  }
   const settingsOf = media => {
     if (service === 'fish') return { model: media.fishModel, voices: media.fishVoices ?? [], region: '' }
     if (service === 'moss') return { model: media.mossModel, voices: media.mossVoices?.length ? media.mossVoices : MOSS_VOICES, region: '' }
-    return { model: media.minimaxModel, voices: media.minimaxVoices?.length ? media.minimaxVoices : MINIMAX_VOICES, region: media.minimaxRegion }
+    if (service === 'qwen') return { model: media.qwenModel || 'qwen3-tts-flash', voices: media.qwenVoices?.length ? media.qwenVoices : QWEN_VOICES, region: '' }
+    if (service === 'qianwen') {
+      const region = regionOf(media)
+      const models = qianwenModels(region)
+      const saved = media[id + 'Model'] || (id === legacyQianwenSource(media) ? media.qianwenModel : '')
+      return { region, model: qianwenSupportsModel(saved, region) ? saved : models[0] }
+    }
+    if (service === 'elevenlabs' || service === 'deepgram') {
+      const defaults = service === 'deepgram' ? DEEPGRAM_VOICES : ELEVENLABS_VOICES
+      const voices = new Map(defaults.map(v => [v.id, v]))
+      for (const row of accountRows(media)) {
+        const original = voices.get(row.id)
+        voices.set(row.id, { ...original, ...row, name: row.name || original?.name || row.id,
+          model: service === 'deepgram' ? deepgramVoiceModel(row.id) || row.model : row.model,
+          category: { ...original?.category, ...row.category } })
+      }
+      return { voices: [...voices.values()], model: media[service + 'Model'] || modelCatalog(media)[0], region: '' }
+    }
+    const saved = media.minimaxVoices ?? []
+    const savedIds = new Set(saved.map(voice => voice.id))
+    const voices = [...saved, ...MINIMAX_VOICES.filter(voice => !savedIds.has(voice.id))]
+    return { model: media.minimaxModel, voices, region: media.minimaxRegion }
   }
   // Fish and MiniMax's international site are abroad; MiniMax's mainland site and MOSS are reached directly.
   const via = (region, proxy) => (atHome(service, region) ? null : proxy())
   return {
-    id: service,
+    id,
     label,
+    catalogModels: modelCatalog,
+    ...(service === 'elevenlabs' ? { modelLanguages: Object.fromEntries(ELEVENLABS_MODELS.map(model => [model, elevenModelLanguages(model)])) } : {}),
     chunkMax,
     emotion: () => emotion,
     model: media => settingsOf(media).model,
-    configured: ({ keys }) => Boolean(keys[service]),
+    configured: ({ keys }) => Boolean(keys[id]),
     /** The voices offered now: [{ id, name }]. */
-    listed: media => settingsOf(media).voices,
+    listed: media => ['qianwen', 'elevenlabs', 'deepgram'].includes(service) ? accountRows(media) : settingsOf(media).voices,
     list({ media }) {
-      return settingsOf(media).voices.map(v => ({ ref: `${service}:${v.id}`, label: v.name ? `${v.name} · ${v.id.slice(0, 8)}` : v.id }))
+      const { model, voices, region } = settingsOf(media)
+      if (service === 'qianwen') {
+        const official = qianwenVoices(region)
+        const inferModel = v => v.model || resolveQianwenModel(v.id,model,region)
+        const merged = new Map()
+        for (const v of [...official, ...accountRows(media)]) {
+          const voiceModel = inferModel(v)
+          if (!qianwenSupportsModel(voiceModel,region)) continue
+          const ref = `${id}:${canonicalQianwenVoice(voiceModel,v.id)}@${voiceModel}`
+          const previous = merged.get(ref)
+          merged.set(ref, { ref, label: v.name ? `${v.name} · ${v.id}` : previous?.label || v.id,
+            model: voiceModel, category: v.category || previous?.category || qianwenVoiceCategory(voiceModel, v.id) })
+        }
+        return [...merged.values()]
+      }
+      return voices.map(v => {
+        const voiceModel = v.model || model
+        const ref = `${service}:${v.id}`
+        const category = service === 'minimax' ? minimaxCategories.get(v.id)
+          : service === 'elevenlabs' ? elevenCategoryForModel(v, voiceModel) : v.category
+        return { ref, label: v.name ? `${v.name} · ${['minimax','deepgram','elevenlabs'].includes(service) ? v.id : v.id.slice(0, 8)}` : v.id, ...(v.model ? { model: voiceModel } : {}), ...(category ? { category } : {}), ...(v.models?.length ? { models: v.models } : {}) }
+      })
     },
-    /** The voice id from the part of a reference after `fish:`. */
-    target: rest => (rest ? { voice: rest } : null),
-    async synth({ voice, text }, { media, keys, proxy, signal }) {
+    /** The voice id (and optional @model) from the part of a reference after `<service>:`. */
+    target: rest => {
+      if (!rest) return null
+      const at = rest.lastIndexOf('@')
+      if (at > 0 && /^[a-zA-Z0-9._-]{2,60}$/.test(rest.slice(at + 1))) {
+        return { voice: rest.slice(0, at), model: rest.slice(at + 1) }
+      }
+      return { voice: rest }
+    },
+    async synth({ voice, model: targetModel, text, language }, { media, keys, proxy, signal }) {
       const { model, region } = settingsOf(media)
-      const key = keys[service]
-      const spec = requestSpec({ service, key, model, voice, region, urls }, text)
+      const activeModel = targetModel || (service === 'qianwen' ? resolveQianwenModel(voice,model,region) : model)
+      const key = keys[id]
       const through = via(region, proxy)
       let result
       try {
-        result = await bounded(timeouts.speech, signal, bound => postJson(spec.url, spec.body, { headers: spec.headers, signal: bound, proxy: through }))
+        if (service === 'elevenlabs' && elevenUsesDialogueSocket(activeModel)) {
+          result = await bounded(timeouts.speech, signal, bound => synthElevenDialogue({ baseURL: urls.elevenlabs ?? ELEVENLABS_URL, key, voice, model: activeModel, text, language, signal: bound, proxy: through }))
+        } else {
+          const spec = requestSpec({ service, key, model: activeModel, voice, region, urls, language }, text)
+          result = await bounded(timeouts.speech, signal, bound => postJson(spec.url, spec.body, { headers: spec.headers, signal: bound, proxy: through }))
+        }
       } catch (error) {
         if (signal?.aborted) throw error
         if (service === 'fish' && error?.providerStatus === 402 && model !== FISH_FREE_MODEL) {
@@ -380,15 +571,212 @@ export function createCloudSource(service, { urls = {}, proxyMenu = true, timeou
         throw cloudFailure(label, error, key, { route: routeOf(service, region, through), proxyMenu })
       }
       try {
+        if (service === 'qwen' || service === 'qianwen') {
+          const json = parseReply(result.buffer, label)
+          if (json?.code) throw new Error(`${json.code}: ${json.message ?? ''}`.slice(0, 120))
+          const audio = json?.output?.audio ?? {}
+          const fallback = service === 'qianwen' ? 'audio/mpeg' : 'audio/wav'
+          if (typeof audio.data === 'string' && audio.data) {
+            return audioOf(Buffer.from(audio.data, 'base64'), { contentType: fallback })
+          }
+          if (typeof audio.url === 'string' && audio.url) {
+            const downloaded = await bounded(timeouts.speech, signal, bound => fetchBytes(audio.url, { proxy: through, signal: bound }))
+            return audioOf(downloaded.buffer, { contentType: downloaded.contentType, fallback })
+          }
+          throw new Error(msg`${label} 没有返回音频`)
+        }
         return audioOf(unpack(service, result.buffer), { contentType: result.contentType })
       } catch (error) {
         throw httpError(502, cloudError(label, error, key))
       }
     },
     /** The account's own voices (listAccountVoices), with the key in `keys`. */
-    account({ media, keys, proxy, signal }) {
+    account({ media, keys, proxy, signal, includeSystem = false }) {
       const { region } = settingsOf(media)
-      return listAccountVoices({ service, key: keys[service], region, urls }, { proxy: via(region, proxy), signal, proxyMenu, timeoutMs: timeouts.list })
+      return listAccountVoices({ service, key: keys[id], region, urls }, { proxy: via(region, proxy), signal, proxyMenu, timeoutMs: timeouts.list, includeSystem })
     },
+    /** Available TTS models from the provider API (currently QianwenAI). */
+    async models({ media, keys, proxy, signal }) {
+      if (service === 'deepgram') return { models: modelCatalog(media) }
+      if (service !== 'qianwen' && service !== 'elevenlabs') return { models: [] }
+      const { region } = settingsOf(media)
+      if (region === 'tokenplan') return { models: qianwenModels(region) }
+      const key = keys[id]
+      const through = via(region, proxy)
+      try {
+        if (service === 'elevenlabs') {
+          const discovered = await bounded(timeouts.list, signal, bound => listElevenModels(async path => {
+            const { buffer } = await fetchBytes((urls.elevenlabs ?? ELEVENLABS_URL) + path, { headers: { 'xi-api-key': key }, proxy: through, signal: bound })
+            return parseReply(buffer, label)
+          }))
+          return { models: [...new Set([...discovered, ...ELEVENLABS_MODELS])] }
+        }
+        const { buffer } = await bounded(timeouts.list, signal, bound =>
+          fetchBytes(`${qianwenBase(region, urls)}/compatible-mode/v1/models`, {
+            headers: { authorization: `Bearer ${key}` },
+            proxy: through,
+            signal: bound,
+          }))
+        const json = parseReply(buffer, label)
+        if (!Array.isArray(json?.data)) throw new Error(msg`千问没有返回完整的模型目录`)
+        const models = json.data.map(m => String(m?.id ?? ''))
+          .filter(id => qianwenSupportsModel(id, region))
+        const supported = qianwenModels(region)
+        return { models: [...new Set([...models.filter(id => qianwenSupportsModel(id, region)), ...supported])] }
+      } catch (error) {
+        if (signal?.aborted) throw error
+        throw cloudFailure(label, error, key, { route: routeOf(service, region, through), proxyMenu })
+      }
+    },
+  }
+}
+
+// ─── Voice Cloning ──────────────────────────────────────────────────────
+
+function multipartBody(fields, file) {
+  const boundary = `----CicaTavern${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`
+  const chunks = []
+  for (const { name, value } of fields) {
+    chunks.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${value}\r\n`, 'utf8'))
+  }
+  if (file) {
+    chunks.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="${file.name}"; filename="${file.filename}"\r\nContent-Type: ${file.contentType}\r\n\r\n`, 'utf8'))
+    chunks.push(file.data)
+    chunks.push(Buffer.from('\r\n', 'utf8'))
+  }
+  chunks.push(Buffer.from(`--${boundary}--\r\n`, 'utf8'))
+  return { boundary, body: Buffer.concat(chunks) }
+}
+
+const extForMime = mime => AUDIO_EXT[String(mime).split(';')[0].trim().toLowerCase()] ?? 'wav'
+
+/**
+ * Clone a voice on a cloud service (`minimax`, `fish`, `qwen`, `elevenlabs`).
+ * Returns `{ id, name }`.
+ */
+export async function cloneCloudVoice({ service, key, model, region = 'cn', urls = {} }, { name, voiceId = '', refText = '', audioB64, audioType = 'audio/wav' }, { proxy = null, signal, timeoutMs = 60_000, proxyMenu = true } = {}) {
+  const label = CLOUD[service]?.label
+  if (!label) throw httpError(400, msg`不认识的语音服务：${service}`)
+  if (!key) throw httpError(400, msg`${label} 还没填密钥：在「配图与朗读 → 朗读来源」里填`)
+  if (!audioB64) throw httpError(400, msg`缺少参考音频`)
+  const audioBuf = Buffer.from(audioB64, 'base64')
+  if (!audioBuf.length) throw httpError(400, msg`音频数据为空`)
+  const through = atHome(service, region) ? null : proxy
+  const ext = extForMime(audioType)
+  const displayName = String(name || '').trim().slice(0, 40) || `clone_${Date.now().toString(36)}`
+
+  const run = async bound => {
+    if (service === 'minimax') {
+      const base = minimaxBase(region, urls)
+      const { boundary, body } = multipartBody(
+        [{ name: 'purpose', value: 'voice_clone' }],
+        { name: 'file', filename: `sample.${ext}`, contentType: audioType, data: audioBuf },
+      )
+      const up = await postRaw(`${base}/v1/files/upload`, body, {
+        headers: { authorization: `Bearer ${key}`, 'content-type': `multipart/form-data; boundary=${boundary}` },
+        proxy: through,
+        signal: bound,
+      })
+      const upJson = parseReply(up.buffer, label)
+      checkMinimax(upJson)
+      const fileId = upJson?.file?.file_id
+      if (!fileId) throw new Error(msg`MiniMax 文件上传未返回 file_id`)
+      const targetId = String(voiceId || '').trim().replace(/[^a-zA-Z0-9_-]/g, '') || `cica_${Date.now().toString(36)}`
+      const clonePayload = {
+        file_id: fileId,
+        voice_id: targetId,
+        model: model || 'speech-2.8-hd',
+        ...(refText ? { clone_prompt: { prompt_audio: fileId, prompt_text: refText } } : {}),
+      }
+      const res = await postJson(`${base}/v1/voice_clone`, clonePayload, {
+        headers: { authorization: `Bearer ${key}` },
+        proxy: through,
+        signal: bound,
+      })
+      const json = parseReply(res.buffer, label)
+      checkMinimax(json)
+      return { id: targetId, name: displayName }
+    }
+
+    if (service === 'fish') {
+      const fields = [
+        { name: 'visibility', value: 'private' },
+        { name: 'type', value: 'tts' },
+        { name: 'title', value: displayName },
+        { name: 'train_mode', value: 'fast' },
+        ...(refText ? [{ name: 'texts', value: refText }] : []),
+      ]
+      const { boundary, body } = multipartBody(fields, { name: 'voices', filename: `sample.${ext}`, contentType: audioType, data: audioBuf })
+      const res = await postRaw(`${urls.fish ?? FISH_URL}/model`, body, {
+        headers: { authorization: `Bearer ${key}`, 'content-type': `multipart/form-data; boundary=${boundary}` },
+        proxy: through,
+        signal: bound,
+      })
+      const json = parseReply(res.buffer, label)
+      const id = json?._id ?? json?.id
+      if (!id) throw new Error(msg`Fish Audio 未返回模型 ID`)
+      return { id: String(id), name: displayName }
+    }
+
+    if (service === 'elevenlabs') {
+      const fields = [
+        { name: 'name', value: displayName },
+        ...(refText ? [{ name: 'description', value: refText }] : []),
+      ]
+      const { boundary, body } = multipartBody(fields, { name: 'files', filename: `sample.${ext}`, contentType: audioType, data: audioBuf })
+      const res = await postRaw(`${urls.elevenlabs ?? ELEVENLABS_URL}/v1/voices/add`, body, {
+        headers: { 'xi-api-key': key, 'content-type': `multipart/form-data; boundary=${boundary}` },
+        proxy: through,
+        signal: bound,
+      })
+      const json = parseReply(res.buffer, label)
+      const id = json?.voice_id
+      if (!id) throw new Error(msg`ElevenLabs 未返回 voice_id`)
+      return { id: String(id), name: displayName }
+    }
+
+    if (service === 'qwen' || service === 'qianwen') {
+      const targetModel = model || (service === 'qianwen' ? 'qwen-audio-3.0-tts-plus' : 'qwen3-tts-flash')
+      const enrollModel = service === 'qianwen'
+        ? (/^qwen3-tts|^qwen-tts$/i.test(targetModel) ? 'qwen-voice-enrollment' : 'voice-enrollment')
+        : (targetModel.startsWith('qwen') ? 'qwen-voice-enrollment' : 'voice-enrollment')
+      const prefix = displayName.replace(/[^a-zA-Z0-9_]/g, '').slice(0, 10) || 'cica'
+      const endpoint = `${service === 'qianwen' ? qianwenBase(region, urls) : (urls.qwen ?? QWEN_URL)}/api/v1/services/audio/tts/customization`
+      const res = await postJson(endpoint, {
+        model: enrollModel,
+        input: {
+          action: 'create_voice',
+          target_model: targetModel,
+          prefix,
+          audio: `data:${audioType};base64,${audioB64}`,
+        },
+      }, { headers: { authorization: `Bearer ${key}` }, proxy: through, signal: bound })
+      const json = parseReply(res.buffer, label)
+      if (json?.code) throw new Error(`${json.code}: ${json.message ?? ''}`.slice(0, 120))
+      const createdId = json?.output?.voice_id
+      if (!createdId) throw new Error(msg`阿里千问未返回 voice_id`)
+      for (let i = 0; i < 15; i += 1) {
+        const qRes = await postJson(endpoint, {
+          model: enrollModel,
+          input: { action: 'query_voice', voice_id: createdId },
+        }, { headers: { authorization: `Bearer ${key}` }, proxy: through, signal: bound })
+        const qJson = parseReply(qRes.buffer, label)
+        const st = qJson?.output?.status
+        if (!st || st === 'OK') break
+        if (st !== 'DEPLOYING' && st !== 'QUEUED') throw new Error(msg`阿里千问音色训练失败：${st}`)
+        await new Promise(resolve => setTimeout(resolve, 2000))
+      }
+      return { id: String(createdId), name: displayName }
+    }
+
+    throw httpError(400, msg`${label} 不支持上传音频克隆音色`)
+  }
+
+  try {
+    return await bounded(timeoutMs, signal, run)
+  } catch (error) {
+    if (signal?.aborted) throw error
+    if (error?.status) throw error
+    throw cloudFailure(label, error, key, { route: routeOf(service, region, through), proxyMenu })
   }
 }

@@ -5,7 +5,7 @@
 // variables there. This app leaves that regex out (web/render.js withoutOwnStatus)
 // and runs no helper scripts.
 import YAML from 'yaml'
-import { SHOWS, STATUS_THEMES, cleanStatusSpec, paletteColors, phoneApps, planMap, rangeOf, skinClass } from '../../web/shared/status.js'
+import { SHOWS, STATUS_THEMES, cleanSkin, cleanStatusSpec, paletteColors, phoneApps, planMap, rangeOf, skinClass } from '../../web/shared/status.js'
 import { msg } from '../i18n.mjs'
 import { skinnedFrame } from './status-frame.mjs'
 
@@ -296,7 +296,8 @@ export function mvuHelper(words) {
 /** How a model writes a layout: the <status_bar> block and what goes in it, for the format part of a system prompt. */
 export const STATUS_FORMAT = () => `<status_bar>{"title": "标题，可空", "theme": "editorial", "fields": [{"path": "变量路径", "label": "短名", "show": "meter", "min": 0, "max": 100, "page": "页名，两三个字，可不写"}]}</status_bar>
   show 可选：${SHOWS.join('、')}。meter 要写 min 和 max，rating 要写 max。theme 可选：${STATUS_THEMES.join('、')}（editorial 是文艺杂志风：近白透一点清水蓝的纸、宋体和衬线字；meadow 是晴野：手绘线条、草地和小动物，明快可爱；sigil 是夜曜纹章：黑曜石、鎏金和绯红魔纹，西幻暗黑；daybreak 是晨笺：晨间手账风，暖白的纸，书脊竖排大字，雾蓝的衬线标题配花体字，磨砂面板，清爽雅致；aquarelle 是天光云影：水彩写生本，米白水彩纸、手绘墨线框，顶上的水彩天空随故事时间变化（状态栏里要有一个叫「时间」的变量才会变），楷体手写感，温柔通透；cobalt 是钴蓝：单色孔版印刷风，再生纸上一种钴蓝油墨，整块蓝底反白标题、网点、编号、粗体窄字，利落有冲击力；afterschool 是放课后：昭和招牌加千禧年游戏机菜单的感觉：奶油色搪瓷招牌和番茄红大字做标题，下面是深蓝的菜单底、白边蓝窗、明黄名牌、像素格数值条和视觉小说式对话框，带一点显像管扫描线，怀旧又俏皮；lineart 是线稿：工程图纸风，暖灰方格纸带图框和标题栏，近黑的均匀细线画一台拆开的机器人和引线标注，粗黑无衬线标题配等宽小字，尺寸线式数值条带红色箭头，冷静精致；signal 是信号：高科技追踪屏风，近黑的底只用一种薄荷绿，小格子点阵、方框和坐标读数、汇向目标的细线，等宽大写小标签，分组按扇区编号，数值条是一排格子，冷静利落；mercury 是流银：液态金属风，近黑的底，镀铬波纹和抛光金属字，暗色玻璃面板带一道亮边，水银管一样的数值条，只用银白灰黑，冷而有光泽；redink 是赤墨：暗黑撞色风，颗粒感白纸、大块纯黑、只用一种正红，毛笔字反白标题、黑底白字的小标签、红色印章，凌厉有冲击力；kaleido 是万华：黑底撞色，整条状态栏都是颜色：全色喷流、红绿蓝错开的圆环和碎片、虹彩边框，每组一块镶色黑玻璃加斜切色块组名，粗渐变数值条，张扬有冲击力）。写全所有要显示的变量。
-  按这张卡配色时不写 theme，写 "palette": {"bg": "#101820", "ink": "#f2f2f2", "accent": "#e0a030"}，三个都是六位颜色，分别是背景、文字、强调。theme、palette 和 page 不改就不写，原样留着。`
+  按这张卡配色时不写 theme，写 "palette": {"bg": "#101820", "ink": "#f2f2f2", "accent": "#e0a030"}，三个都是六位颜色，分别是背景、文字、强调。theme、palette 和 page 不改就不写，原样留着。
+  有定制外观时，如果用户只想改状态栏底色（例如调暗底色并保留原外观），只写 <status_bar>{"background":"#1a1c24"}</status_bar>，按要求挑一个六位颜色。这个写法只覆盖底色，其他设置由程序原样保留，不用写 palette、theme、fields 或 CSS。`
 
 const themeNames = () => ({ editorial: msg`文艺杂志`, meadow: msg`晴野`, sigil: msg`夜曜纹章`, daybreak: msg`晨笺`, aquarelle: msg`天光云影`, cobalt: msg`钴蓝`, afterschool: msg`放课后`, lineart: msg`线稿`, signal: msg`信号`, mercury: msg`流银`, redink: msg`赤墨`, kaleido: msg`万华` })
 
@@ -308,7 +309,7 @@ export function statusLines(spec) {
     spec.title ? `${msg`标题`}: ${spec.title}` : '',
     spec.theme ? `${msg`主题`}: ${themeNames()[spec.theme] ?? spec.theme}` : '',
     // Its rules are not for reading in a line: which look it is tells one from another.
-    skin ? `${msg`定制外观`}: ${skin.name || msg`未命名`} (${skinClass(skin.css).slice(5)})${skin.base ? ` · ${msg`叠在 ${themeNames()[skin.base] ?? skin.base} 上`}` : ''}` : '',
+    skin ? `${msg`定制外观`}: ${skin.name || msg`未命名`} (${skinClass(skin.css).slice(5)})${skin.base ? ` · ${msg`叠在 ${themeNames()[skin.base] ?? skin.base} 上`}` : ''}${skin.bg ? ` · ${msg`背景`} ${skin.bg}` : ''}` : '',
     palette ? `${msg`配色`}: ${msg`背景`} ${palette.bg} · ${msg`文字`} ${palette.ink} · ${msg`强调`} ${palette.accent}` : '',
     spec.portrait || spec.scene ? `${msg`图片`}: ${[spec.portrait ? msg`立绘` : '', spec.scene ? msg`场景图` : ''].filter(Boolean).join(' · ')}` : '',
     spec.effect ? `${msg`动效`}: ${spec.effect}` : '',
@@ -334,7 +335,7 @@ export function statusPart(card) {
     // the look's, left out of the layout (written back as it is, it would read as a theme picked in its place).
     const { skin, ...layout } = card.statusBar
     if (skin?.base) delete layout.theme
-    const kept = skin ? `\n（这张卡的状态栏有一套定制外观${skin.name ? `「${skin.name}」` : ''}${skin.base ? `，叠在主题 ${skin.base} 上` : ''}，改布局时程序会原样留着，不用写；写了 theme 就会换掉它。）` : ''
+    const kept = skin ? `\n（这张卡的状态栏有一套定制外观${skin.name ? `「${skin.name}」` : ''}${skin.base ? `，叠在主题 ${skin.base} 上` : ''}，${skin.bg ? `单独底色是 ${skin.bg}` : '使用外观原来的底色'}。改布局时原样保留外观；仅改底色时用 background；写 theme 会换掉外观。）` : ''
     return `<status_bar>${JSON.stringify(layout)}</status_bar>${kept}`
   }
   return drawsOwnBar(card) ? '（这张卡用自己的正则或脚本画状态栏，不要写 <status_bar>）' : '（这张卡还没有状态栏布局）'
@@ -345,10 +346,13 @@ function withOwnLook(spec, written, before) {
   if (!before) return spec
   const look = written.theme === undefined && !spec.palette ? { ...(before.theme ? { theme: before.theme } : {}), ...(before.palette ? { palette: before.palette } : {}) } : {}
   // 定制外观 stays till a theme is written in its place (the one it goes over, written back, is no other).
-  const skin = before.skin && (written.theme === undefined || written.theme === before.skin.base) ? { skin: before.skin } : {}
+  const skin = before.skin && (written.theme === undefined || written.theme === before.skin.base) ? before.skin : null
+  const bg = spec.palette?.bg
+  // A full palette edit that keeps the look should also replace its visible background.
+  const keptSkin = skin && bg && bg !== before.palette?.bg ? { ...skin, bg } : skin
   const paged = written.fields.some(field => field?.page !== undefined)
   const pageOf = field => before.fields.find(item => item.path === field.path)?.page
-  return { ...spec, ...look, ...skin, fields: paged ? spec.fields : spec.fields.map(field => (pageOf(field) ? { ...field, page: pageOf(field) } : field)) }
+  return { ...spec, ...look, ...(keptSkin ? { skin: keptSkin } : {}), fields: paged ? spec.fields : spec.fields.map(field => (pageOf(field) ? { ...field, page: pageOf(field) } : field)) }
 }
 
 /** A model's <status_bar> in an answer as a change to the card's layout: [] when there is none, or it cannot be read. */
@@ -362,8 +366,13 @@ export function readStatus(body, card) {
   } catch {
     return []
   }
+  const before = card.statusBar
+  if (before?.skin && written && Object.hasOwn(written, 'background')) {
+    const bg = cleanSkin({ ...before.skin, bg: written.background })?.bg
+    return bg ? [statusChange(before, { ...before, skin: { ...before.skin, bg } })] : []
+  }
   const spec = cleanStatusSpec(written)
-  return spec ? [statusChange(card.statusBar ?? null, withOwnLook(spec, written, card.statusBar), card.statusBar ? {} : { scripts: true })] : []
+  return spec ? [statusChange(before ?? null, withOwnLook(spec, written, before), before ? {} : { scripts: true })] : []
 }
 
 /** Variables a line each, `path: value`, for a model to pick a layout's paths from. */

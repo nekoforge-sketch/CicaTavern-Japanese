@@ -520,7 +520,7 @@ test('voice: voices listed, speech proxied and cached, a dead bridge explained',
   const { fake, store, media } = await setup(t)
   const [external, ...own] = (await media.voices()).sources
   assert.deepEqual(external, { id: 'bridge', label: '本地语音桥接', chunkMax: 100, configured: true, ok: true, voices: ['jok', '南晚'], cloud: [{ name: 'fish:abc', label: '南晚 · abc', provider: 'Fish Audio · 云端', model: 'drama-3', tags: true }], current: 'jok', remote: false })
-  assert.deepEqual(own.map(s => [s.id, s.configured]), [['openai', false], ['fish', false], ['minimax', false], ['moss', false], ['qwen', false], ['gemini', false]])
+  assert.deepEqual(own.map(s => [s.id, s.configured]), ['openai', 'fish', 'minimax', 'moss', 'qwen', 'qianwenPayg', 'qianwenPlan', 'elevenlabs', 'deepgram', 'qwen-bailian', 'gemini', 'vertex'].map(id => [id, false]))
   const first = await media.speak({ text: '站住。', voice: '南晚', stable: true })
   assert.deepEqual([first.buffer.toString(), first.mime], ['RIFF....WAVE', 'audio/wav'])
   const call = fake.seen.find(r => r.url === '/api/tts')
@@ -1121,6 +1121,15 @@ test('ComfyUI: a LoRA of another family than the model is said so; SDXL text enc
   const short = createMedia(store, { comfyTimes: { poll: 10, run: 100, queue: 300 } })
   state.pendingUntil = Date.now() + 60_000
   await assert.rejects(short.generateImage(chat, 'root', 'x'), /一小时还没轮到这张/)
+
+  // A slow history poll may use the whole drawing budget before a fourth poll can check the queue.
+  const delayed = createMedia(store, { comfyTimes: { poll: 65, run: 100, queue: 340 } })
+  const requests = () => comfy.seen.filter(r => r.url === '/queue').length
+  const before = requests()
+  await assert.rejects(delayed.generateImage(chat, 'root', 'x'), /一小时还没轮到这张/)
+  assert.ok(requests() > before, 'a pending picture is checked at the deadline')
+  state.pendingUntil = 0
+  await assert.rejects(delayed.generateImage(chat, 'root', 'x'), /十分钟还没出图/)
 })
 
 /** A PNG's first bytes as ComfyUI sends them: enough for its size to be read. */

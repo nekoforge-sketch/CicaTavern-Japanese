@@ -215,3 +215,29 @@ test('重写选项 for a subscription reply: the helper model reads the last tur
   const asked = fake.requests.at(-1)
   assert.match(JSON.stringify(asked.messages), /为这一轮的结尾写四个[\s\S]*最近剧情[\s\S]*点一杯拿铁[\s\S]*第 1 次回复/)
 })
+
+test('a hidden reply cannot send its contents out for a new set of choices', async t => {
+  const { fake, store, engine, chat, turn } = await setup(t)
+  const saved = await turn('点一杯拿铁')
+  const tip = activePath(saved).at(-1)
+  tip.hidden = true
+  await store.saveChat(saved)
+  const requests = fake.requests.length
+  await assert.rejects(engine.rewriteChoices(chat.id, tip.id), error => error.status === 409)
+  assert.equal(fake.requests.length, requests)
+  assert.equal((await store.getChat(chat.id)).nodes[tip.id].text, tip.text)
+})
+
+test('an edited or hidden source cannot receive choices from the earlier state', async t => {
+  const { store, engine, chat, turn } = await setup(t)
+  const tip = activePath(await turn('走到窗边')).at(-1)
+  const withChat = store.withChat.bind(store)
+  store.withChat = async (id, run) => {
+    const latest = await store.getChat(id)
+    latest.nodes[tip.id].text = '现在请留在门口。'
+    await store.saveChat(latest)
+    return withChat(id, run)
+  }
+  await assert.rejects(engine.rewriteChoices(chat.id, tip.id), error => error.status === 409)
+  assert.equal((await store.getChat(chat.id)).nodes[tip.id].text, '现在请留在门口。')
+})

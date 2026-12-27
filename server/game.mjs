@@ -6,6 +6,7 @@
 import { randomBytes } from 'node:crypto'
 import { copyFile, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
+import { checkChoiceRule } from './scene-response.mjs'
 import { imageKind } from './appearance.mjs'
 import { replyMarks, sparMark } from '../web/shared/game/marks.js'
 import { AID_BONUS, ATTRIBUTES, ATTRIBUTE_POINTS, AVERAGE, DEFAULT_WORDS, EFFECTS, STRENGTHS, WORD_KEYS, applyOps, attributeNames, cleanKit, cleanRulebook, fieldedOf, joinedByTable, keptSheet, kitBook, rulesOn, sanityWord, settleReply, sheetOf, sheetOnPath, untouchedMarks, wordFor, wornOnArrival } from '../web/shared/game/sheet.js'
@@ -19,6 +20,8 @@ import { heroesOn, swapWrites, switchedTo } from '../web/shared/game/heroes.js'
 import { randomFrom, seedOf } from '../web/shared/game/dice.js'
 import { TIER_TABLE, cleanPick } from '../web/shared/game/start.js'
 import { stateTime, storyDay } from '../web/shared/vn.js'
+import { investigatorSetup } from './coc7.mjs'
+import { cleanCombat } from './coc7-combat.mjs'
 import { httpError, readJsonFile, writeJson } from './store.mjs'
 import { msg } from './i18n.mjs'
 
@@ -128,9 +131,9 @@ function rulesBlock(pausing, bound, fights, foes, ranks, sanity, party, words = 
     ...(fights ? [...FIGHT_RULES, OPENING_RULE, strengthRule(ranks, grows)] : []),
     ...(fights && foes.length ? [`- 这个世界常见的敌人：${foes.slice(0, MAX_FOES_TOLD).join('、')}。写到其中的哪一种就照抄这个名字，几个一起上写数量（${foes[0]}×2），不要改叫法或给名字加编号。`] : []),
     ...(fights && party ? [PARTY_RULE, PARTY_LIFE_RULE] : []),
-    `- 行动选项：每组挑 1 到 2 个有风险的，在那一行末尾加 【检定|属性|DC数字】，比如 B. 翻过断崖【检定|${grace}|DC12】。这种不用结束回复，其余的不加，不要每个都加。`,
+    `- ${checkChoiceRule}例如 B. 翻过断崖【检定|${grace}|DC12】。选项上的标记不结束回复，玩家选了才检定。`,
     `- 检定可以带上物品，写背包里的名字：帮得上忙的写在后面，比如 B. 用绳索翻过断崖【检定|${grace}|DC12|绳索】，有它加 ${AID_BONUS} 点；非它不可的写需要，比如 【检定|${mind}|DC12|需要:铜钥匙】，没有就做不到。`,
-    '- 带检定的选项是冒险：成功要比不带检定的明显拿到更多（线索、物品、先手、信任），失败要付出代价。不带检定的一定做得到，但只推进一小步，没有额外好处。写选项时让这个差别看得出来。',
+    '- 需要检定的冒险写清风险与收益。普通行动照常产生合理的结果。',
     `- ${attributesLine(words)}。DC：8 容易，12 一般，16 困难，20 极难。`,
     `- ${OWN_ACTIONS}：玩家可以不选选项，自己写。他用到游戏状态里没有的东西（打火、纸笔这类随身小物不算），或者要做超出本事的事（一句话秒杀强敌、凭空得到宝物、跳过过程直接成功），不要照做：写他摸了个空或者没成，局面照样往前走，再在行动选项里给能走的路。合理的行动照常写。`,
     '- 贵重的东西（稀有的装备、秘传的本事、大笔钱财）不白给：要经过检定、战斗，或者付出代价才能得到。',
@@ -373,7 +376,7 @@ function turnAsks({ fights, fightRate, foes, wantsFight, mayFight, own, safe, ba
   else if (mayFight) asks.push(`如果玩家这一轮是在对人动手：先写一两句开打的场面，再写 ${FIGHT_MARK} 结束回复，不要自己写打斗的过程和结果。不是的话这条作废，也不要为此安排敌人。`)
   else if (fights && !battle && turnsSinceFight(turns) >= FIGHT_EVERY[fightRate]) {
     const foe = foeToBring(foes, turns, spot)
-    asks.push(`已经好几轮没有打斗了，这一轮的行动选项里放一个战斗选项，行尾加 ${FIGHT_MARK}${foe ? `，敌人可以是${foe}` : ''}。如果现在在室内、安全的地方，或者是亲密、平静的场面，这条作废：不放战斗选项，也不要安排敌人或动静打断。`)
+    asks.push(`如果眼前已有可交手的敌人、玩家又有理由动手，可以在冒险选项里加 ${FIGHT_MARK}${foe ? `，符合当前场景的敌人可以是${foe}` : ''}。闲聊和安全场合略过，不专门安排冲突。`)
   }
   if (own) asks.push(`这一轮是玩家${OWN_ACTIONS}：他写的是想做什么，结果由你定。手上没有的东西拿不出来（打火、纸笔这类随身小物不算），做不到的事做不到，他写的收获不算数。合理的照常写。`)
   if (safe) asks.push('玩家选了不用掷骰的稳妥做法：顺利做到，但不要给线索、物品这类额外好处，那是冒险才有的。')
@@ -402,7 +405,7 @@ export function gamePrompt({ sheet, rank = '', ranks = [], pausing, fights = fal
   const parts = [haveRules ? '' : rulesBlock(pausing, bound, fights, foes, ranks, sheet.sanity !== undefined, party, words, grows, forms, lead, tame, Boolean(heroes)), lastLine === line ? '' : line, lines.length ? `<本轮操作>${lines.join('；')}</本轮操作>` : '', check ? checkBlock(check) : '', battle ? battleBlock({ ...battle, ...(forms?.story?.length ? { story: forms.story } : {}), ...(plain && battle.holds ? { plain: true } : {}) }, words) : '', turnAsks({ fights, fightRate, foes, wantsFight, mayFight, own, safe, battle, spot, spar }, turns)]
   return {
     text: parts.filter(Boolean).join('\n\n'),
-    reminder: !haveRules ? lookBack(bound, sheet) : `${pausing ? `行动结果不确定时写 【检定】 标记并结束回复；${fights ? '躲不掉的打斗写 【战斗】 标记并结束回复；' : ''}` : ''}行动选项里挑 1 到 2 个有风险的，行尾加 【检定|属性|DC数字】，成功的收获要比其余选项多；${fights ? FIGHT_REMINDER[fightRate] : ''}${bound.includes('things') ? '' : '得失写 【获得】【失去】，'}见之前的游戏规则。${lookBack(bound, sheet)}`,
+    reminder: !haveRules ? lookBack(bound, sheet) : `${pausing ? `结果不确定且失败有代价时写 【检定】 标记并结束回复；${fights ? '躲不掉的打斗写 【战斗】 标记并结束回复；' : ''}` : ''}${checkChoiceRule}${fights ? FIGHT_REMINDER[fightRate] : ''}${bound.includes('things') ? '' : '得失写 【获得】【失去】，'}见之前的游戏规则。${lookBack(bound, sheet)}`,
   }
 }
 
@@ -623,9 +626,23 @@ export function parseFoes(text, names, types = []) {
   return out
 }
 
+function cleanStoredBook(value, validateSetup = false) {
+  const book = cleanRulebook(value)
+  if (value?.coc7Start != null) {
+    try { book.coc7Start = investigatorSetup(value.coc7Start) } catch (error) {
+      if (validateSetup || error.status !== 400) throw error
+    }
+  }
+  if (value?.coc7Combat != null) {
+    const combat = cleanCombat(value.coc7Combat, { strict: validateSetup })
+    if (combat) book.coc7Combat = combat
+  }
+  return book
+}
+
 /** A rule book as it goes with a card: the bestiary's pictures stay behind, like the rest of the card's media. */
 function travelling(value) {
-  const { skillPictures: _pictures, ...book } = cleanRulebook(value)
+  const { skillPictures: _pictures, ...book } = cleanStoredBook(value)
   return { ...book, foes: Object.fromEntries(Object.entries(book.foes).map(([name, { file: _left, ...foe }]) => [name, foe])) }
 }
 
@@ -635,7 +652,7 @@ export function createRulebooks(store) {
 
   async function read(cardId) {
     await store.getCard(cardId)
-    return cleanRulebook(await readJsonFile(file(cardId), null))
+    return cleanStoredBook(await readJsonFile(file(cardId), null))
   }
 
   /**
@@ -654,7 +671,11 @@ export function createRulebooks(store) {
   function change(cardId, patch) {
     const run = (locks.get(cardId) ?? Promise.resolve()).then(async () => {
       const current = await read(cardId)
-      const book = cleanRulebook({ ...current, ...(typeof patch === 'function' ? await patch(current) : patch) })
+      const changes = typeof patch === 'function' ? await patch(current) : patch
+      if (changes?.coc7Combat != null) {
+        changes.coc7Combat = cleanCombat(changes.coc7Combat, { strict: true, known: current.coc7Combat?.roster })
+      }
+      const book = cleanStoredBook({ ...current, ...changes }, true)
       await writeJson(file(cardId), book)
       if (rulesOn(book) !== rulesOn(current)) await judgeTableOn(cardId, !rulesOn(book))
       return book
@@ -753,7 +774,7 @@ export function createRulebooks(store) {
   async function inherit(fromId, toId) {
     const book = await readJsonFile(file(fromId), null)
     if (!book) return
-    const kept = cleanRulebook(book)
+    const kept = cleanStoredBook(book)
     await writeJson(file(toId), kept)
     // The pictures the book names go along: the bestiary's and the skills'.
     const files = [...Object.values(kept.foes).map(foe => ['foes', foe.file]), ...Object.values(kept.skillPictures ?? {}).map(picture => ['skills', picture])].filter(([, name]) => name)

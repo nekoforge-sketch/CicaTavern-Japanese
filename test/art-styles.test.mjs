@@ -500,18 +500,22 @@ test('立绘 page and 图库: 多选 deletes the style on show; the card\'s own 
   assert.equal(view.items.find(item => item.entryId === 'jiang001' && item.style === 'c4').hasStyles, true)
   assert.equal(view.items.find(item => item.entryId === 'shuang01' && item.face === 'smile').hasStyles, undefined)
   await page.evaluate(`window.asked = []; window.confirm = text => (window.asked.push(text), false); document.getElementById('open-gallery').click()`)
-  const deleteIn = async id => {
-    const tile = `[...document.querySelectorAll('dialog[open] .gallery-item')].find(b => b.querySelector('img')?.getAttribute('src') === ${JSON.stringify(view.items.find(item => item.id === id).src)})`
-    await page.clickWhen(tile)
-    await page.clickWhen(`[...document.querySelectorAll('dialog[open] button')].find(b => b.textContent === '删除所选' && !b.disabled)`)
-    const asked = await page.once('window.asked.length', 'window.asked.splice(0)')
-    await page.clickWhen(tile)
-    return asked[0]
+  const select = async (entryId, face, style) => {
+    const item = view.items.find(row => row.entryId === entryId && row.face === face && row.style === style)
+    assert.equal(item.kind, 'sprite')
+    const tile = `[...document.querySelectorAll('dialog[open] .gallery-item')].find(b => b.querySelector('img')?.getAttribute('src') === ${JSON.stringify(item.src)})`
+    await page.clickWhen(`(${tile})?.querySelector('.gallery-check')`)
+    await page.until(`(${tile})?.querySelector('.gallery-check')?.getAttribute('aria-pressed') === 'true'`)
+    assert.deepEqual(await page.evaluate(`[...document.querySelectorAll('dialog[open] button')].filter(b => b.textContent.startsWith('删除所选')).map(b => b.disabled)`), [true])
   }
-  const idOf = (entryId, face, style) => view.items.find(item => item.entryId === entryId && item.face === face && item.style === style).id
-  assert.match(await deleteIn(idOf('jiang001', 'neutral', 'c4')), /默认画风的立绘、表情和衣服，别的画风的这张也一起删/)
-  assert.doesNotMatch(await deleteIn(idOf('jiang001', 'neutral', 'aurora')), /别的画风的这张/)
-  assert.doesNotMatch(await deleteIn(idOf('shuang01', 'smile', 'c4')), /别的画风的这张/)
+  // In R2 a gallery selection is exportable. Only the sprite library above manages these assets.
+  await select('jiang001', 'neutral', 'c4')
+  await select('jiang001', 'neutral', 'aurora')
+  await select('shuang01', 'smile', 'c4')
+  assert.equal(await page.evaluate(`[...document.querySelectorAll('dialog[open] button')].some(b => b.textContent === '导出所选（3）' && !b.disabled)`), true)
+  assert.deepEqual(await page.evaluate('window.asked'), [])
+  assert.deepEqual(await left(), [['shuang01', []], ['jiang001', ['aurora']]])
+  assert.deepEqual((await call('/api/gallery')).body.items.map(row => row.id).sort(), view.items.map(row => row.id).sort())
 })
 
 test('存为 CG before any CG was shown: the card\'s CGs still show in the chat\'s style (in a browser)', inBrowser, async t => {

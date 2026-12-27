@@ -188,7 +188,7 @@ const READ = '我先读。\n<tool name="read_file" path="novel/一.txt"/>'
 const EDIT = '<tool name="edit_file" path="novel/一.txt">\n<old>雨停了。</old>\n<new>雪停了。</new>\n</tool>'
 
 test('off until turned on; then the chat’s folders only: read, changed after a yes, known in later turns, taken back', async t => {
-  const { api, chat, turn, answer, waiting, sent, novel, last, text } = await setup(t, ['没有工具', READ, EDIT, '改好了。', '还记得。'])
+  const { app, api, chat, turn, answer, waiting, sent, novel, last, text } = await setup(t, ['没有工具', READ, EDIT, '改好了。', '还记得。'])
   // Off: nothing is told of tools, and nothing can be given.
   assert.equal((await api('GET', `/api/chats/${chat.id}/tools`)).on, false)
   assert.equal((await api('PUT', `/api/chats/${chat.id}/tools`, { folders: [{ path: novel, mode: 'write' }] })).status, 400)
@@ -196,12 +196,17 @@ test('off until turned on; then the chat’s folders only: read, changed after a
   assert.doesNotMatch(JSON.stringify(sent[0].messages), /read_file/)
 
   assert.equal((await api('PUT', '/api/tools', { on: true })).on, true)
-  await api('PUT', `/api/chats/${chat.id}`, { webSearch: true })
+  const at = '/api/chats/' + chat.id
+  assert.equal((await api('PUT', at, { webSearch: true })).webSearch, false, 'a model with no adapter cannot start a search')
+  const [base] = await app.store.getProviders()
+  await app.store.saveProviders([base, { ...base, id: 'linked', api: 'openai-responses' }])
+  assert.equal((await api('PUT', at, { model: 'linked/m', webSearch: true })).webSearch, true)
   const given = await api('PUT', `/api/chats/${chat.id}/tools`, { folders: [{ path: novel, mode: 'write' }] })
   assert.deepEqual(given.folders.map(folder => [folder.label, folder.mode, folder.free]), [['novel', 'write', false]])
   assert.equal(given.searchOff, true, 'a search would go out past anything asked')
   assert.equal((await api('GET', `/api/chats/${chat.id}`)).webSearch, false)
 
+  assert.equal((await api('PUT', at, { model: 'p/m' })).webSearch, false)
   const running = turn('把雨改成雪')
   const asked = await waiting()
   assert.deepEqual([asked.op, asked.path, asked.diff.added], ['edit', 'novel/一.txt', 1])

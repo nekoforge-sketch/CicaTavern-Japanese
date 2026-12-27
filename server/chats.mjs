@@ -1,31 +1,61 @@
 // A chat is a tree of turns. Each assistant node remembers the Agent SDK
 // session + message uuid it ended on, so any node can be continued (resume) or
 // branched from (fork at that uuid) without replaying anything.
-import { greetingsOf } from './cards.mjs'
+import { directCard, greetingsOf, rulebookOf } from './cards.mjs'
 import { guideView } from './guide-text.mjs'
+
 import { chatPlot, plotView } from './plot.mjs'
+
 import { cleanPlot, fitProgress, progressOn, sceneOf, SPOILERS, cleanPace, TIGHTNESS } from '../web/shared/plot.js'
 import { buildChatPrompt, chatTemplates, fixedWorldBooks, replaceMacros, templateText } from './prompt.mjs'
 import YAML from 'yaml'
+import { createOriginalChat, originalView, originalSystemPrompt } from './original-play.mjs'
+import { forgedOriginalState, originalPublicBooks } from './original-forge.mjs'
 import { constantEntries, entryText, initialState, isInitvar, lateEntries } from './worldbook.mjs'
-import { applyStateUpdates, applyWrites, displayText } from './state.mjs'
+import { applyStateUpdates, applyWrites, displayText, visibleStoryText } from './state.mjs'
+import { branchExperiences } from './turn-memory.mjs'
+import { cleanReplyPace } from './reply-pace.mjs'
 import { diffWrites, hasEjs, renderTemplate } from './template.mjs'
 import { httpError, newId } from './store.mjs'
 import { MIN_TURNS, RECENT_TURNS, STORY_FORMAT, storyPath, storyTurns, turnsSinceCompaction, withoutHidden } from './recap.mjs'
 import { msg } from './i18n.mjs'
 import { estimateTokens } from './context.mjs'
-import { BASIC_ID, VN_ID, asksChoices, basicPreset, vnPreset } from './basic.mjs'
+import { BASIC_ID, VN_ID, asksChoices, basicPreset, conditionalChoices, vnPreset } from './basic.mjs'
 import { readSillyTavernChat, writeSillyTavernChat } from './st-chat.mjs'
 import { markSpeakers } from '../web/shared/vn.js'
 import { hasVariableMacros, replaceVariableMacros } from '../web/shared/vars.js'
 import { gateOf, withoutGameMarks } from '../web/shared/game/marks.js'
-import { sheetOnPath } from '../web/shared/game/sheet.js'
+import { rulesOn, sheetFromNativeActor, sheetOnPath } from '../web/shared/game/sheet.js'
 import { chatScriptList, regexChanges, regexTarget, thRegex, withRegexChanges, writerOf } from '../web/shared/regex.js'
 import { applyScripts } from './regex-guard.mjs'
 import { cardPick, DEFAULT_ITEM, defaultOf, itemOf, pickFor } from '../web/shared/personas.js'
 import { chatBooks, withChatChanges } from './frames.mjs'
 import { cardScriptsFor } from './card-scripts.mjs'
-import { cleanEntry, MAX_ENTRIES, memoryOf, snapshotOf } from './memory.mjs'
+import { cleanEntry, MAX_ENTRIES, memoryOf, snapshotOf, visibleMemoryEntries } from './memory.mjs'
+import { isCoC, readCoCArchive } from './coc7.mjs'
+import { applyCreationAnswers, creationRequiredForGreeting, validateCreationAnswers } from '../web/shared/creation.js'
+
+const creationTokens = new Map()
+const MAX_CREATION_TOKENS = 500
+const CREATION_TOKEN_TTL_MS = 10 * 60 * 1000
+
+function pruneCreationTokens(now = Date.now()) {
+  for (const [k, entry] of creationTokens) {
+    if (entry.done && now - entry.at > CREATION_TOKEN_TTL_MS) creationTokens.delete(k)
+  }
+  while (creationTokens.size > MAX_CREATION_TOKENS) {
+    const first = creationTokens.keys().next().value
+    if (first === undefined) break
+    creationTokens.delete(first)
+  }
+}
+
+function creationErrorMessage(check) {
+  if (check.reason === 'pick') return msg`请为「${check.field}」选择一个有效选项`
+  if (check.reason === 'points') return msg`「${check.field}」的点数分配无效，需要正好分配 ${check.total} 点`
+  if (check.reason === 'text') return msg`请检查「${check.field}」的输入内容`
+  return msg`开局问卷答案格式无效`
+}
 
 /**
  * A chat's books: the card's own, the imported ones it has mounted, then the
@@ -34,17 +64,27 @@ import { cleanEntry, MAX_ENTRIES, memoryOf, snapshotOf } from './memory.mjs'
  * @param chat - a chat whose card wrote to its books (frames.mjs): what that chat reads.
  */
 export async function booksForCard(store, card, settings = null, chat = null) {
-  if (card.direct) return []
-  const books = card.book ? [{ ...card.book, id: `card-${card.id}` }] : []
-  const { globalBookIds = [] } = settings ?? await store.getSettings()
-  for (const id of new Set([...(card.worldbookIds ?? []), ...globalBookIds])) {
-    try {
-      books.push(await store.getBook(id))
-    } catch {
-      // A deleted worldbook is simply skipped.
+  if (chat?.original) return []
+  const books = []
+  if (!card.direct) {
+    if (card.book) books.push({ ...card.book, id: `card-${card.id}` })
+    const { globalBookIds = [] } = settings ?? await store.getSettings()
+    for (const id of new Set([...(card.worldbookIds ?? []), ...globalBookIds])) {
+      try {
+        books.push(await store.getBook(id))
+      } catch {
+        // A deleted worldbook is simply skipped.
+      }
     }
   }
-  return chat ? withChatChanges([...books, ...chatBooks(chat)], chat) : books
+  for (const id of chat?.extraBookIds ?? []) {
+    if (books.some(book => book.id === id)) continue
+    const extra = await store.getBook(id).catch(() => null)
+    if (extra) books.push(extra)
+  }
+  const available = chat ? withChatChanges([...books, ...chatBooks(chat)], chat) : books
+  if (!available.length || !isCoC(chat)) return available
+  return available.map(book => ({ ...book, entries: book.entries.filter(entry => !entry.content?.includes('<judge_rules>')) }))
 }
 
 /**
@@ -56,7 +96,7 @@ export async function booksForCard(store, card, settings = null, chat = null) {
  */
 export async function mountChange(store, chat, card) {
   if (!Array.isArray(chat.bookIds)) return null
-  const books = await booksForCard(store, card)
+  const books = await booksForCard(store, card, null, chat)
   const now = new Set(books.map(book => book.id))
   const before = new Set(chat.bookIds)
   const frozen = book => constantEntries([book]).length + lateEntries([book], { atDepth: chat.loreAtDepth === true }).length
@@ -242,7 +282,39 @@ export async function chatPicks(store, chat, card) {
   const [personas, styles] = await Promise.all([store.getPersonas(), store.getStyles()])
   const own = itemOf(personas, chat.personaId ?? DEFAULT_ITEM)
   const fresh = newChatPicks(card, personas, styles)
-  return { persona: own ?? fresh.persona, style: itemOf(styles, chat.styleId ?? DEFAULT_ITEM) ?? fresh.style, name: own ? null : fresh.name }
+  const investigator = isCoC(chat) ? chat.coc7.investigator.name : ''
+  const persona = own ?? fresh.persona
+  return {
+    persona: investigator ? investigatorPersona(persona, investigator) : persona,
+    style: itemOf(styles, chat.styleId ?? DEFAULT_ITEM) ?? fresh.style,
+    name: investigator || (own ? null : fresh.name),
+  }
+}
+
+const investigatorPersona = (persona, name) => ({ ...persona, name, description: persona.name === name ? persona.description : '' })
+
+/**
+ * Resolve the single active player persona across startChat, rebuildPrompt,
+ * per-turn preset rendering, and card frame info: bound standalone PC owns
+ * <user> (merged with any CoC7 investigator name), filtering rule sheets by
+ * the story's system; otherwise falls back to CoC7 investigator or Persona.
+ */
+export function resolveChatPlayer({ card, persona, playerActor = null, castActors = [], coc7 = null, userName = '' }, store = null) {
+  const ruleSystem = rulebookOf(card)?.system || (coc7 ? 'coc7' : 'none')
+  if (playerActor && store?.actors) {
+    const pc = store.actors.toPersonaCompat(playerActor, { ruleSystem, castActors })
+    if (coc7?.investigator?.name) return { ...pc, name: coc7.investigator.name }
+    return pc
+  }
+  if (coc7?.investigator?.name) return investigatorPersona(persona, coc7.investigator.name)
+  return playerOf(card, persona, userName || persona.name || '你')
+}
+
+export async function playerPersonaFor(store, chat, card, persona) {
+  const playerActor = chat?.playerActorId && store.actors ? await store.actors.get(chat.playerActorId).catch(() => null) : null
+  const ids = participatingActorIds(chat)
+  const castActors = ids.length && store.actors ? await store.actors.getMany(ids) : []
+  return resolveChatPlayer({ card, persona, playerActor, castActors, coc7: chat?.coc7 ?? null, userName: chat?.names?.user }, store)
 }
 
 /**
@@ -279,15 +351,48 @@ const leadOf = (built, prefix) => (built.presetLead ?? []).map(m => ({ role: m.r
 const leadText = chat => (chat.presetLead ?? []).map(m => m.content).join('\n\n')
 const leadChars = chat => leadText(chat).length
 
+function actorChatCard(stored, castActors, actorScenario = '') {
+  const names = castActors.map(a => a.name).filter(Boolean)
+  const isGroup = names.length > 1
+  const name = isGroup ? names.slice(0, 3).join('、') : (names[0] || msg`同伴`)
+  const scenario = String(actorScenario ?? '').trim() || (isGroup ? msg`跨故事自由群聊` : msg`跨故事自由私聊`)
+  return {
+    ...stored,
+    direct: false,
+    name,
+    description: '',
+    personality: '',
+    scenario,
+    mesExample: '',
+    systemPrompt: '',
+    postHistoryInstructions: '',
+  }
+}
+
 export async function rebuildPrompt(store, chat, presetId = chat.presetId ?? '') {
-  const card = await store.getCard(chat.cardId)
-  const [picks, settings, chosen, globalScripts, regexSets] = await Promise.all([chatPicks(store, chat, card), store.getSettings(), presetFor(store, presetId ?? ''), store.getRegex(), store.getRegexSets()])
+  if (chat.original) {
+    chat.systemPrompt = originalSystemPrompt
+    return chat
+  }
+  const stored = await store.getCard(chat.cardId)
+  const npcIds = participatingActorIds(chat)
+  const [picks, settings, chosen, globalScripts, regexSets, castActors, playerActor] = await Promise.all([
+    chatPicks(store, chat, stored),
+    store.getSettings(),
+    presetFor(store, presetId ?? ''),
+    store.getRegex(),
+    store.getRegexSets(),
+    npcIds.length && store.actors ? store.actors.getMany(npcIds) : [],
+    chat.playerActorId && store.actors ? store.actors.get(chat.playerActorId).catch(() => null) : null,
+  ])
+  const card = chat.isActorChat ? actorChatCard(stored, castActors, chat.actorScenario) : stored
   // A deleted preset, or a chat from before the built-in one: rebuilt with the built-in preset.
   const preset = chosen ?? basicPreset(settings)
   const books = await booksForCard(store, card, settings, chat)
+  const player = resolveChatPlayer({ card, persona: picks.persona, playerActor, castActors, coc7: chat.coc7 ?? null, userName: picks.name || chat.names?.user }, store)
   // A card renamed in 修改角色卡: {{char}} in later turns follows the prefix. So does
   // the player's name when the chat's persona was deleted and another took its place.
-  chat.names = { ...chat.names, char: card.name, ...(picks.name ? { user: picks.name } : {}) }
+  chat.names = { ...chat.names, char: card.name, ...(playerActor ? { user: player.name } : picks.name ? { user: picks.name } : {}) }
   chat.personaId = picks.persona.id
   chat.styleId = picks.style.id
   // A chat begun without variables on a card that has them now (修改角色卡 made it an MVU card): they start
@@ -311,7 +416,7 @@ export async function rebuildPrompt(store, chat, presetId = chat.presetId ?? '')
   try {
     // The preset's {{getglobalvar}} reads the app's variables; what its {{setglobalvar}} writes is not kept on a rebuild, as
     // its templates' writes are not.
-    built = buildChatPrompt({ card, persona: playerOf(card, picks.persona, chat.names.user), style: picks.style.text, settings, books: fixedWorldBooks(books, scripts, chat.names), hasState, preset, render: prefix.render, fill: prefix.fill, globals: structuredClone(settings.globalVars ?? {}) })
+    built = buildChatPrompt({ card, persona: player, style: picks.style.text, settings, books: fixedWorldBooks(books, scripts, chat.names), actors: castActors, hasState, preset, render: prefix.render, fill: prefix.fill, globals: structuredClone(settings.globalVars ?? {}) })
     built.systemPrompt = prefix.resolve(built.systemPrompt)
     built.presetLead = leadOf(built, prefix)
   } finally {
@@ -329,20 +434,58 @@ export async function rebuildPrompt(store, chat, presetId = chat.presetId ?? '')
   return chat
 }
 
-/**
- * A new chat with the card's opening `greetingIndex`; `plotId`: one of the card's 剧本 to play (plot.mjs chatPlot),
- * '' none (自由发挥).
- */
-export async function createChat(store, cardId, greetingIndex = 0, { plotId = '' } = {}) {
-  const card = plotId ? await store.getCard(cardId) : null
-  const plot = plotId ? card.plots?.find(item => item.id === plotId) : null
-  if (plotId && !plot) throw httpError(404, msg`这个剧本不在了`)
+export async function createChat(store, cardId, greetingIndex = 0, coc7 = null, castOptions = {}) {
+  const selectedPlotId = castOptions.plotId ?? coc7?.plotId ?? ''
+  if (coc7 && Object.hasOwn(coc7, 'plotId')) coc7 = null
+  const card = selectedPlotId ? await store.getCard(cardId) : null
+  const plot = selectedPlotId ? card.plots?.find(item => item.id === selectedPlotId) : null
+  if (selectedPlotId && !plot) throw httpError(404, msg`这个剧本不在了`)
   // Made before the chat, so a broken one is refused with nothing saved.
   const playing = plot ? chatPlot(plot, { spoiler: plot.source === 'imported' ? 'blind' : 'all' }) : null
+
   return startChat(store, cardId, ({ card, state, open }) => {
     const greetings = greetingsOf(card)
-    return open(state, greetings[Math.min(Math.max(0, greetingIndex), greetings.length - 1)] ?? '')
-  }, { initialize: true, plot: playing })
+    const index = Math.min(Math.max(0, Number(greetingIndex) || 0), Math.max(0, greetings.length - 1))
+    return { ...open(state, greetings[index] ?? ''), greetingIndex: index }
+  }, { initialize: true, coc7, greetingIndex, ...castOptions, plot: playing })
+}
+
+export async function createActorGroupChat(store, { actorIds = [], playerActorId = '', extraBookIds = [], scenario = '', title = '' } = {}) {
+  if (!store.actors) throw httpError(400, msg`当前未启用独立人物存储`)
+  const pcId = typeof playerActorId === 'string' ? playerActorId.trim() : ''
+  const cleanIds = [...new Set((Array.isArray(actorIds) ? actorIds : []).filter(id => typeof id === 'string' && id.trim() && id !== pcId))]
+  const actors = cleanIds.length ? await store.actors.getMany(cleanIds) : []
+  if (!actors.length) throw httpError(400, msg`请至少选择 1 位参演人物`)
+  const cleanScenario = String(scenario ?? '').trim().slice(0, 400)
+  const cleanTitle = String(title ?? '').trim().slice(0, 80)
+  const names = actors.map(a => a.name)
+  const defaultTitle = actors.length === 1
+    ? `${names[0]} · 私聊`
+    : actors.length <= 3
+      ? `${names.join('、')} · 群聊`
+      : `${names.slice(0, 2).join('、')}等${actors.length}人 · 群聊`
+  const joined = names.join('、')
+  const greeting = cleanScenario
+    ? `*（${cleanScenario}。${joined}在场，看向你。）*`
+    : actors.length === 1
+      ? `*（${joined}出现在你面前，看向你。）*`
+      : `*（${joined}齐聚于此，各自打量着场中情形与你。）*`
+  const cleanBooks = [...new Set((Array.isArray(extraBookIds) ? extraBookIds : []).filter(id => typeof id === 'string' && id.trim()))]
+  const direct = await store.getCard('direct').catch(() => store.saveCard(directCard()))
+  return startChat(store, direct.id, ({ state, open }) => open(state, greeting), {
+    initialize: false,
+    actorIds: actors.map(a => a.id),
+    playerActorId: pcId,
+    extraBookIds: cleanBooks,
+    isActorChat: true,
+    actorTitle: cleanTitle || defaultTitle,
+    actorScenario: cleanScenario,
+  })
+}
+
+export async function createActorChat(store, actorId, { playerActorId = '', extraBookIds = [] } = {}) {
+  const actor = await store.actors.get(actorId)
+  return createActorGroupChat(store, { actorIds: [actor.id], playerActorId, extraBookIds })
 }
 
 /** [InitVar]-style entries with their EJS run once, as ST-Prompt-Template renders @@initial_variables before reading it. */
@@ -378,12 +521,13 @@ export function mountedInitWrites(books, state, names) {
  * @param ctx - chatTemplates options: { names, card, preset, books, scripts, local, global }.
  * @returns { text, state, local, global, errors }: `local` and `global` are writes (state.mjs applyWrites).
  */
-function openWith(ctx, state, greeting) {
+function openWith(ctx, state, greeting, { afterInit = null } = {}) {
+  const seedState = afterInit ? afterInit(openingInit(state, greeting)) : openingInit(state, greeting)
   let rendered = greeting
   let writes = null
   const errors = []
   if (hasEjs(greeting)) {
-    const session = chatTemplates({ ...ctx, state: openingInit(state, greeting), messages: [{ role: 'assistant', text: greeting }], runType: 'render_permanent' })
+    const session = chatTemplates({ ...ctx, state: seedState, messages: [{ role: 'assistant', text: greeting }], runType: 'render_permanent' })
     try {
       rendered = session.resolveInjected(templateText(session, greeting, errors))
       writes = session.writes()
@@ -392,7 +536,7 @@ function openWith(ctx, state, greeting) {
     }
   }
   const text = replaceMacros(rendered, ctx.names)
-  return { text, state: applyWrites(greetingState(state, text), writes?.message), local: writes?.local ?? [], global: writes?.global ?? [], errors }
+  return { text, state: applyWrites(greetingState(state, text, afterInit), writes?.message), local: writes?.local ?? [], global: writes?.global ?? [], errors }
 }
 
 /**
@@ -440,27 +584,51 @@ async function saveGlobalWrites(store, writes) {
  * with that opening's variables. `text`: an opening the card's page wrote itself
  * instead (one it had the model write, set as floor 0), its variables from its update blocks.
  */
-export async function switchOpening(store, chat, index, text) {
+export async function switchOpening(store, chat, index, { creation, text, by = null } = {}) {
   if (Object.values(chat.nodes).some(node => node.parent === 'root')) throw httpError(409, msg`对话已经开始，不能再换开场白`)
   const card = await store.getCard(chat.cardId)
   const greetings = greetingsOf(card)
   const own = typeof text === 'string'
   if (own && !text.trim()) throw httpError(400, msg`没有这个开场白`)
   if (!own && (!Number.isInteger(index) || index < 0 || index >= greetings.length)) throw httpError(400, msg`没有这个开场白`)
+  const needsCreation = !chat.isActorChat && !card.direct && creationRequiredForGreeting(card.creation, Number.isInteger(index) ? index : chat.greetingIndex ?? 0)
+  let answers = null
+  if (needsCreation) {
+    if (creation !== undefined && creation !== null) {
+      const check = validateCreationAnswers(card.creation, creation)
+      if (!check.ok) throw httpError(400, creationErrorMessage(check), { code: 'INVALID_CREATION', field: check.field })
+      answers = check.cleaned
+    } else if (chat.creation?.answers) {
+      const check = validateCreationAnswers(card.creation, chat.creation.answers)
+      if (check.ok) answers = check.cleaned
+    }
+    if (!answers) {
+      throw httpError(409, msg`这个开场需要先填写开局问卷`, { creationRequired: true, creation: card.creation, greetingIndex: index })
+    }
+  }
   const [settings, { persona }, globalScripts, regexSets] = await Promise.all([store.getSettings(), chatPicks(store, chat, card), store.getRegex(), store.getRegexSets()])
   const preset = await presetFor(store, chat.presetId ?? '')
   const books = await booksForCard(store, card, settings, chat)
   const ctx = { names: chat.names, card, preset, books, scripts: scriptsOf(card, preset, globalScripts, regexSets, chat.regexChanges), local: chat.frameVars ?? {}, global: settings.globalVars ?? {} }
-  const opened = openWith(ctx, initialState(books, initvarText(chat.names)), own ? text.replace(/\r\n/g, '\n') : greetings[index])
-  Object.assign(chat.nodes.root, { text: opened.text, display: displayText(opened.text), state: opened.state })
+  const baseState = initialState(books, initvarText(chat.names))
+  const afterCreation = needsCreation && answers ? s => applyCreationAnswers(s, card.creation, answers) : null
+  const startState = afterCreation ? afterCreation(baseState) : baseState
+  const opened = openWith(ctx, startState, own ? text.replace(/\r\n/g, '\n') : greetings[index], { afterInit: afterCreation })
+  const finalState = opened.state
+  Object.assign(chat.nodes.root, { text: opened.text, display: displayText(opened.text), state: finalState })
+  if (!own) chat.greetingIndex = index
+  if (needsCreation && answers) chat.creation = { answers }
   // The card's scripts set the new opening's variables up as they did the first's (VARIABLE_INITIALIZED).
   chat.nodes.root.state = await cardScriptsFor(store).initialized(card, chat, chat.nodes.root.state)
   if (opened.errors.length) chat.nodes.root.templateErrors = opened.errors
   else delete chat.nodes.root.templateErrors
   if (opened.local.length) chat.frameVars = applyWrites(chat.frameVars ?? {}, opened.local)
   await saveGlobalWrites(store, opened.global)
-  // Nothing has been sent yet: a prefix whose templates read the opening's state is rendered again.
-  if (prefixHasTemplates(card, preset, persona)) await rebuildPrompt(store, chat, chat.presetId ?? '')
+  // Rebuild frozen prompt whenever templates OR native creation/initial state could change the opening prompt.
+  if (prefixHasTemplates(card, preset, persona) || Boolean(card.creation?.fields?.length) || Object.keys(chat.nodes.root.state ?? {}).length > 0) {
+    await rebuildPrompt(store, chat, chat.presetId ?? '')
+  }
+  if (own && by) notePluginWrite(chat, by, chat.nodes.root.id)
   chat.updatedAt = new Date().toISOString()
   return store.saveChat(chat)
 }
@@ -470,8 +638,10 @@ export async function switchOpening(store, chat, index, text) {
  * opening replaces the card's [InitVar] values (as MVU does), then any update
  * block in the opening applies on top.
  */
-export function greetingState(state, greeting) {
-  return applyStateUpdates(openingInit(state, greeting), greeting.replace(/<initvar>[\s\S]*?<\/initvar>/gi, '')).state
+export function greetingState(state, greeting, afterInit = null) {
+  const init = openingInit(state, greeting)
+  const seeded = afterInit ? afterInit(init) : init
+  return applyStateUpdates(seeded, greeting.replace(/<initvar>[\s\S]*?<\/initvar>/gi, '')).state
 }
 
 /** The state an opening starts from: its <initvar> block, else the card's initial values. */
@@ -499,86 +669,171 @@ function openingInit(state, greeting) {
  * @param options.initialize - a new opening (not a story brought in): the card's scripts set its variables up
  *   (VARIABLE_INITIALIZED, card-scripts.mjs).
  */
-async function startChat(store, cardId, makeRoot, { userName = '', initialize = false, plot = null } = {}) {
-  const stored = await store.getCard(cardId)
-  // 直连对话 answers under a name in the page's language, and without a preset's story rules.
-  const card = stored.direct ? { ...stored, name: msg`助手` } : stored
-  const [personas, styles, settings, globalScripts, regexSets] = await Promise.all([store.getPersonas(), store.getStyles(), store.getSettings(), store.getRegex(), store.getRegexSets()])
-  const preset = card.direct ? null : await presetFor(store, settings.presetId)
-  const books = await booksForCard(store, card, settings)
-  const picks = newChatPicks(card, personas, styles)
-  const player = playerOf(card, picks.persona, userName || picks.name)
-  const names = { char: card.name, user: player.name }
-  const ctx = { names, card, preset, books, scripts: scriptsOf(card, preset, globalScripts, regexSets), local: {}, global: settings.globalVars ?? {} }
-  const root = makeRoot({ card, names, state: initialState(books, initvarText(names)), open: (state, greeting) => openWith(ctx, state, greeting) })
-  let frameVars = applyWrites({}, root.local)
-  const globalVars = applyWrites(settings.globalVars ?? {}, root.global)
-  const errors = [...(root.errors ?? [])]
-  const now = new Date().toISOString()
-  const prefix = prefixTemplates({ ...ctx, state: root.state, local: frameVars, global: globalVars, messages: [{ role: 'assistant', text: root.text }] })
-  let built
-  let globalWrites = root.global ?? []
-  try {
-    const presetGlobals = structuredClone(globalVars)
-    built = buildChatPrompt({ card, persona: player, style: picks.style.text, settings, books: fixedWorldBooks(books, ctx.scripts, names), hasState: Object.keys(root.state).length > 0, preset, render: prefix.render, fill: prefix.fill, globals: presetGlobals })
-    built.systemPrompt = prefix.resolve(built.systemPrompt)
-    built.presetLead = leadOf(built, prefix)
-    const writes = prefix.writes()
-    root.state = applyWrites(root.state, writes.message)
-    frameVars = applyWrites(frameVars, writes.local)
-    // The preset's {{setglobalvar}} and the like as it was rendered, then its templates'.
-    globalWrites = [...globalWrites, ...diffWrites(globalVars, presetGlobals), ...writes.global]
-    errors.push(...prefix.errors)
-  } finally {
-    prefix.dispose()
+async function startChat(store, cardId, makeRoot, { userName = '', initialize = false, coc7 = null, actorIds = [], playerActorId = '', extraBookIds = [], isActorChat = false, actorTitle = '', actorScenario = '', rulebook = null, greetingIndex = 0, creation = null, creationToken = '', originalSnapshot = null, originalRelationship = null, originalChatId = '', originalOpeningId = '', forgedOriginal = null, plot = null } = {}) {
+  const tokenKey = typeof creationToken === 'string' && creationToken.trim() ? `${cardId}:${creationToken.trim().slice(0, 80)}` : ''
+  if (tokenKey) {
+    pruneCreationTokens()
+    const existing = creationTokens.get(tokenKey)
+    if (existing) {
+      if (!existing.done) await existing.promise.catch(() => {})
+      if (creationTokens.get(tokenKey)?.done) {
+        throw httpError(409, msg`不要重复提交开局问卷`, { code: 'DUPLICATE_SUBMIT' })
+      }
+    }
   }
-  await saveGlobalWrites(store, globalWrites)
-  const chat = {
-    id: newId(),
-    cardId,
-    title: root.title ?? `${card.name} · ${localStamp(new Date())}`,
-    createdAt: now,
-    updatedAt: now,
-    names,
-    // Frozen at creation: editing the card later does not invalidate this chat's cache.
-    systemPrompt: built.systemPrompt,
-    loreAtDepth: true,
-    presetId: preset?.id ?? null,
-    presetName: preset?.name ?? null,
-    presetVars: built.presetVars,
-    ...(built.presetLead.length ? { presetLead: built.presetLead } : {}),
-    bookIds: books.map(b => b.id),
-    // 你的角色 and 文风 it was started with: kept when the card's picks or the defaults change (chatPicks).
-    personaId: picks.persona.id,
-    styleId: picks.style.id,
-    tips: {},
-    stateDirty: false,
-    // Every reply keeps its <choices> in the history (basic.mjs keepsChoices).
-    choicesKept: '',
-    // Chat-wide variables: the template `local` scope, Tavern Helper's chat variables.
-    ...(Object.keys(frameVars).length ? { frameVars } : {}),
-    nodes: {
-      root: {
-        id: 'root',
-        parent: null,
-        role: 'assistant',
-        text: root.text,
-        display: displayText(root.text),
-        state: root.state,
-        ...(errors.length ? { templateErrors: errors } : {}),
-        ...(root.compaction ? { compaction: root.compaction } : {}),
-        ...(root.game ? { game: root.game } : {}),
-        // 剧本: where an imported story was on its plot.
-        ...(root.plot ? { plot: root.plot } : {}),
-        sel: null,
-        sdk: null,
-        createdAt: now,
+  const run = async () => {
+    const stored = await store.getCard(cardId)
+    if (initialize && stored.originalStart) {
+      const originalStart = { ...stored.originalStart }
+      if (originalSnapshot) originalStart.snapshot = originalSnapshot
+      if (originalRelationship) originalStart.relationship = originalRelationship
+      const card = { ...stored, originalStart }
+      const chat = createOriginalChat(card)
+      if (originalChatId && originalOpeningId) { chat.id = originalChatId; chat.originalOpeningId = originalOpeningId }
+      return store.saveChat(chat)
+    }
+    if (coc7 && stored.direct) throw httpError(400, msg`请把 CoC7 存档导入到角色卡`)
+    const greetings = greetingsOf(stored)
+    const activeGreetingIndex = Math.min(Math.max(0, Number(greetingIndex) || 0), Math.max(0, greetings.length - 1))
+    const needsCreation = !isActorChat && !stored.direct && creationRequiredForGreeting(stored.creation, activeGreetingIndex)
+    let validatedCreation = null
+    if (needsCreation) {
+      if (!creation || typeof creation !== 'object') {
+        throw httpError(400, msg`请先完成开局问卷`, { creationRequired: true, creation: stored.creation, greetingIndex: activeGreetingIndex })
+      }
+      const check = validateCreationAnswers(stored.creation, creation)
+      if (!check.ok) throw httpError(400, creationErrorMessage(check), { code: 'INVALID_CREATION', field: check.field })
+      validatedCreation = check.cleaned
+    }
+    const cleanActorIds = Array.isArray(actorIds) ? [...new Set(actorIds.filter(id => id && id !== playerActorId))] : []
+    const [personas, styles, settings, globalScripts, regexSets, castActors, playerActor] = await Promise.all([
+      store.getPersonas(),
+      store.getStyles(),
+      store.getSettings(),
+      store.getRegex(),
+      store.getRegexSets(),
+      cleanActorIds.length && store.actors ? store.actors.getMany(cleanActorIds) : [],
+      playerActorId && store.actors ? store.actors.get(playerActorId).catch(() => null) : null,
+    ])
+    // 直连对话 answers under a name in the page's language, and without a preset's story rules.
+    const card = isActorChat
+      ? actorChatCard(stored, castActors, actorScenario)
+      : stored.direct ? { ...stored, name: msg`助手` } : stored
+    const preset = card.direct ? null : await presetFor(store, settings.presetId)
+    const allBooks = await booksForCard(store, card, settings, { coc7, extraBookIds })
+    const original = forgedOriginal ? forgedOriginalState(forgedOriginal) : null
+    const ownBookId = `card-${card.id}`
+    const selectedBookIds = new Set([...(card.worldbookIds ?? []), ...(extraBookIds ?? [])])
+    const books = original ? [
+      ...allBooks.filter(book => book.id === ownBookId),
+      ...originalPublicBooks(allBooks.filter(book => selectedBookIds.has(book.id)), original),
+    ] : allBooks
+    const picks = newChatPicks(card, personas, styles)
+    const player = resolveChatPlayer({ card, persona: picks.persona, playerActor, castActors, coc7, userName: userName || picks.name }, store)
+    const names = { char: card.name, user: original && (forgedOriginal.playerPersonId || !playerActor) ? forgedOriginal.playerName : player.name }
+    if (original) original.initial.playerName = names.user
+    const ctx = { names, card, preset, books, scripts: scriptsOf(card, preset, globalScripts, regexSets), local: {}, global: settings.globalVars ?? {} }
+    const effectiveRulebook = rulebook ?? (card.direct ? null : rulebookOf(card))
+    const initialNativeGame = !coc7 && !card.direct && playerActor?.sheets?.native && rulesOn(effectiveRulebook)
+      ? sheetFromNativeActor(effectiveRulebook, playerActor.sheets.native)
+      : null
+    const baseState = initialState(books, initvarText(names))
+    const afterCreation = validatedCreation ? s => applyCreationAnswers(s, stored.creation, validatedCreation) : null
+    const stateBeforeOpen = afterCreation ? afterCreation(baseState) : baseState
+    const root = makeRoot({ card, names, state: stateBeforeOpen, open: (state, greeting) => openWith(ctx, state, greeting, { afterInit: afterCreation }) })
+    if (validatedCreation) root.state = applyCreationAnswers(root.state, stored.creation, validatedCreation)
+    if (!root.game && initialNativeGame) root.game = initialNativeGame
+    let frameVars = applyWrites({}, root.local)
+    const globalVars = applyWrites(settings.globalVars ?? {}, root.global)
+    const errors = [...(root.errors ?? [])]
+    const now = new Date().toISOString()
+    const prefix = prefixTemplates({ ...ctx, state: root.state, local: frameVars, global: globalVars, messages: [{ role: 'assistant', text: root.text }] })
+    let built
+    let globalWrites = root.global ?? []
+    try {
+      const presetGlobals = structuredClone(globalVars)
+      built = buildChatPrompt({ card, persona: player, style: picks.style.text, settings, books: fixedWorldBooks(books, ctx.scripts, names), actors: castActors, hasState: Object.keys(root.state).length > 0, preset, render: prefix.render, fill: prefix.fill, globals: presetGlobals })
+      built.systemPrompt = prefix.resolve(built.systemPrompt)
+      built.presetLead = leadOf(built, prefix)
+      const writes = prefix.writes()
+      root.state = applyWrites(root.state, writes.message)
+      frameVars = applyWrites(frameVars, writes.local)
+      globalWrites = [...globalWrites, ...diffWrites(globalVars, presetGlobals), ...writes.global]
+      errors.push(...prefix.errors)
+    } finally {
+      prefix.dispose()
+    }
+    await saveGlobalWrites(store, globalWrites)
+    const loadedExtraIds = (extraBookIds ?? []).filter(id => books.some(b => b.id === id))
+    const savedGreetingIndex = Number.isInteger(root.greetingIndex) ? root.greetingIndex : activeGreetingIndex
+    const chat = {
+      id: newId(),
+      cardId,
+      ...(isActorChat ? { isActorChat: true } : {}),
+      ...(actorScenario ? { actorScenario } : {}),
+      ...(castActors.length ? { actorIds: castActors.map(a => a.id) } : {}),
+      ...(playerActor ? { playerActorId: playerActor.id } : {}),
+      ...(loadedExtraIds.length ? { extraBookIds: loadedExtraIds } : {}),
+      ...(coc7 ? { coc7 } : {}),
+      ...(Number.isInteger(savedGreetingIndex) ? { greetingIndex: savedGreetingIndex } : {}),
+      ...(validatedCreation ? { creation: { answers: validatedCreation } } : {}),
+      ...(original ? { original } : {}),
+      title: root.title ?? (actorTitle || `${card.name} · ${localStamp(new Date())}`),
+      createdAt: now,
+      updatedAt: now,
+      names,
+      // Frozen at creation: editing the card later does not invalidate this chat's cache.
+      systemPrompt: original ? originalSystemPrompt : built.systemPrompt,
+      loreAtDepth: true,
+      ...(plot && !original ? { plot } : {}),
+      presetId: preset?.id ?? null,
+      presetName: preset?.name ?? null,
+      presetVars: built.presetVars,
+      ...(built.presetLead.length ? { presetLead: built.presetLead } : {}),
+      bookIds: books.map(b => b.id),
+      // 你的角色 and 文风 it was started with: kept when the card's picks or the defaults change (chatPicks).
+      personaId: picks.persona.id,
+      styleId: picks.style.id,
+      tips: {},
+      stateDirty: false,
+      // Every reply keeps its <choices> in the history (basic.mjs keepsChoices).
+      choicesKept: '',
+      // Chat-wide variables: the template `local` scope, Tavern Helper's chat variables.
+      ...(Object.keys(frameVars).length ? { frameVars } : {}),
+      nodes: {
+        root: {
+          id: 'root',
+          parent: null,
+          role: 'assistant',
+          text: root.text,
+          display: displayText(root.text),
+          state: root.state,
+          ...(errors.length ? { templateErrors: errors } : {}),
+          ...(root.compaction ? { compaction: root.compaction } : {}),
+          ...(root.game ? { game: root.game } : {}),
+          ...(root.plot ? { plot: root.plot } : {}),
+          ...(root.cocState ? { cocState: root.cocState } : {}),
+          ...(root.cocCheck ? { cocCheck: root.cocCheck } : {}),
+          sel: null,
+          sdk: null,
+          createdAt: now,
+        },
       },
-    },
+    }
+    if (initialize) chat.nodes.root.state = await cardScriptsFor(store).initialized(card, chat, chat.nodes.root.state)
+    return store.saveChat(chat)
   }
-  if (plot) chat.plot = plot
-  if (initialize) chat.nodes.root.state = await cardScriptsFor(store).initialized(card, chat, chat.nodes.root.state)
-  return store.saveChat(chat)
+  if (!tokenKey) return run()
+  const promise = run()
+  creationTokens.set(tokenKey, { done: false, promise, at: Date.now() })
+  try {
+    const chat = await promise
+    creationTokens.set(tokenKey, { done: true, chatId: chat.id, at: Date.now() })
+    return chat
+  } catch (error) {
+    creationTokens.delete(tokenKey)
+    throw error
+  }
 }
 
 const isPlainObject = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value)
@@ -622,8 +877,12 @@ export function exportStory(chat, nodeId) {
     recent: tail.map(node => ({ role: node.role, text: node.text })),
     state: tip.state ?? {},
     ...(sheetOnPath(path) ? { game: sheetOnPath(path) } : {}),
-    // 长期记忆: the 记忆簿 in force there (its turns numbered as this story's are).
-    ...(memoryOf(path)?.entries.length ? { memory: memoryOf(path).entries } : {}),
+    ...(isCoC(chat) ? { coc7: chat.coc7, cocState: tip.cocState ?? chat.coc7.initial, ...(tip.cocCheck ? { cocCheck: tip.cocCheck } : {}) } : {}),
+    // 长期记忆: the 记忆簿 in force there (its turns numbered as this story's are), without hidden-only entries.
+    ...(() => {
+      const entries = visibleMemoryEntries(memoryOf(path)?.entries ?? [], path).map(({ sources, ...entry }) => entry)
+      return entries.length ? { memory: entries } : {}
+    })(),
     // 剧本: the chat's copy, its settings, and where the story was on it.
     ...(chat.plot?.copy ? { plot: { copy: chat.plot.copy, start: chat.plot.start, tightness: chat.plot.tightness, ...(chat.plot.pace ? { pace: chat.plot.pace } : {}), spoiler: chat.plot.spoiler, askAtFork: Boolean(chat.plot.askAtFork), paused: Boolean(chat.plot.paused), progress: progressOn(chat.plot.copy, withoutHidden(path), chat.plot.start) } } : {}),
   }
@@ -668,7 +927,7 @@ export function readStory(archive) {
     title: typeof archive.title === 'string' ? archive.title.replace(/(（导入）| \(imported\))$/, '').slice(0, 60) : '',
     card: typeof archive.card === 'string' ? archive.card : '',
     exportedAt: typeof archive.exportedAt === 'string' ? archive.exportedAt : null,
-    memory: (Array.isArray(archive.memory) ? archive.memory : []).map(entry => cleanEntry(entry)).filter(Boolean).slice(0, MAX_ENTRIES),
+    memory: (Array.isArray(archive.memory) ? archive.memory : []).map(entry => cleanEntry(entry)).filter(Boolean).map(({ sources, ...entry }) => entry).slice(0, MAX_ENTRIES),
     plot: storyPlot(archive.plot),
   }
 }
@@ -680,10 +939,12 @@ export function readStory(archive) {
  */
 export async function importStory(store, cardId, archive) {
   const story = readStory(archive)
+  const coc = readCoCArchive(archive)
   return startChat(store, cardId, ({ card, state }) => ({
     text: story.recent.at(-1).text,
     state: mergeState(state, story.state),
     ...(story.game ? { game: story.game } : {}),
+    ...(coc ? { cocState: coc.state, cocCheck: coc.check } : {}),
     title: msg`${story.title || card.name}（导入）`,
     compaction: {
       summary: story.summary,
@@ -696,7 +957,7 @@ export async function importStory(store, cardId, archive) {
       ...(story.memory.length ? { memory: snapshotOf(story.memory, { turns: story.turns, by: 'import' }) } : {}),
     },
     ...(story.plot?.progress ? { plot: story.plot.progress } : {}),
-  }), { plot: story.plot?.plot ?? null })
+  }), { plot: story.plot?.plot ?? null, coc7: coc?.game })
 }
 
 // SillyTavern's default player names: the persona here names the player instead.
@@ -831,7 +1092,11 @@ export function forkChat(chat, nodeId) {
     createdAt: now,
     updatedAt: now,
     tips: {},
-    forkedFrom: { chatId: chat.id, nodeId, at: now },
+    forkedFrom: { chatId: chat.id, nodeId, at: now, storyId: chat.forkedFrom?.storyId || chat.forkedFrom?.chatId || chat.id },
+    ...(chat.original ? { original: structuredClone({
+      ...chat.original,
+      checkpoints: Object.fromEntries(Object.entries(chat.original.checkpoints).filter(([id]) => Object.hasOwn(nodes, id))),
+    }) } : {}),
     // 剧本: a change of the player's not sent yet stays with the chat it was made in.
     ...(chat.plot ? { plot: { ...structuredClone(chat.plot), pending: null } } : {}),
     nodes,
@@ -954,6 +1219,7 @@ export function deleteMessage(chat, id, deleted = true) {
   if (!node || (index < 0 && !node.deleted)) throw httpError(404, msg`这条消息不在当前对话里`)
   if (!deleted && node.forgotten) throw httpError(400, msg`这条消息的内容已经清掉了，不能恢复：删除之后又写了新的一轮`)
   if (node.id === 'root') throw httpError(400, msg`开场不能删除`)
+  if (deleted && isCoC(chat) && node.cocCheck && index === path.length - 1) throw httpError(409, msg`请完成这项检定，或回滚到上一段剧情`)
   if (node.compaction) throw httpError(400, msg`压缩点所在的这一条不能删除：之后接着写的都从这里开始`)
   const compactedAt = path.findLastIndex(n => n.compaction)
   if (index >= 0 && index < compactedAt) throw httpError(400, msg`这条消息在上次压缩之前，模型现在只读剧情存档，删除它不起作用；要去掉内容，可以修改存档`)
@@ -996,6 +1262,75 @@ export function pathTo(chat, id) {
     node = node.parent ? chat.nodes[node.parent] : null
   }
   return path
+}
+
+function normCastKey(value) {
+  return String(value ?? '').trim().toLowerCase()
+}
+
+export function participatingActorIds(chat) {
+  const inactive = new Set((chat?.npcParticipants ?? []).filter(npc => !npc.active).map(npc => npc.actorId))
+  return (chat?.actorIds ?? []).filter(id => !inactive.has(id))
+}
+
+function hasParticipantDecision(chat, transition) {
+  return (chat.npcParticipants ?? []).some(npc =>
+    npc.reason !== undefined && (npc.actorId && transition.actorId
+      ? npc.actorId === transition.actorId
+      : normCastKey(npc.name) === normCastKey(transition.name)))
+}
+
+/** Pending mid-chat cast transitions created on `path` that have not yet settled on `path`. */
+export function pendingTransitionsOnPath(chat, path) {
+  const list = Array.isArray(chat?.castTransitions) ? chat.castTransitions : []
+  if (!list.length) return []
+  const nodeIds = new Set((path ?? []).map(n => n?.id).filter(Boolean))
+  const settledIds = new Set()
+  for (const node of path ?? []) {
+    for (const id of node?.settledTransitions ?? []) settledIds.add(id)
+  }
+  return list.filter(tr => {
+    if (!tr || settledIds.has(tr.id)) return false
+    // Participation changes are for the chat, including after switching branches.
+    if (tr.npcId) return true
+    if (!nodeIds.has(tr.baseNodeId)) return false
+    return !['npc_join', 'npc_leave', 'scene_depart'].includes(tr.kind) || !hasParticipantDecision(chat, tr)
+  })
+}
+
+/** Characters who cleanly departed in this branch and have not subsequently rejoined on `path`. */
+export function departedCharactersOnPath(chat, path) {
+  const byId = new Map((chat?.castTransitions ?? []).map(tr => [tr.id, tr]))
+  const departed = new Map()
+  for (const node of path ?? []) {
+    for (const id of node?.settledTransitions ?? []) {
+      const tr = byId.get(id)
+      if (!tr || !tr.name) continue
+      const key = normCastKey(tr.name)
+      if (!key) continue
+      if (tr.kind === 'scene_depart' || (tr.kind === 'npc_leave' && (tr.inSceneAtChange || tr.reason))) {
+        if (hasParticipantDecision(chat, tr)) continue
+        departed.set(key, {
+          name: tr.name,
+          ...(tr.actorId ? { actorId: tr.actorId } : {}),
+          ...(tr.reason ? { reason: tr.reason } : {}),
+          nodeId: node.id,
+        })
+      } else if (tr.kind === 'npc_join') {
+        departed.delete(key)
+      }
+    }
+  }
+  return [...departed.values()]
+}
+
+/** Drop transitions whose base node was deleted/pruned and cap history length. */
+export function pruneCastTransitions(chat) {
+  const list = Array.isArray(chat?.castTransitions) ? chat.castTransitions : []
+  const valid = list.filter(tr => tr && tr.id && (tr.npcId || (tr.baseNodeId && chat?.nodes?.[tr.baseNodeId])))
+  if (valid.length > 40) chat.castTransitions = valid.slice(-40)
+  else if (valid.length) chat.castTransitions = valid
+  else delete chat.castTransitions
 }
 
 /** Make `id` visible: point every ancestor's `sel` along its path and lift any rollback above it. */
@@ -1072,10 +1407,12 @@ export function editMessage(chat, id, text, { sentInput = input => input } = {})
   let promptMissed = false
   if (node.role === 'assistant') {
     node.display = displayText(node.game ? withoutGameMarks(next) : next)
+    if (visibleStoryText(before) !== visibleStoryText(next)) delete node.experiences
     // The stop written out of the reply is no stop.
     if (node.gate && !gateOf(next)) delete node.gate
     delete node.historyTrim
   } else if (typeof node.prompt === 'string') {
+    for (const reply of childrenOf(chat, node.id)) delete reply.experiences
     const swapped = swapInput(node.prompt, sentInput(before), sentInput(next)) ?? swapInput(node.prompt, before, next)
     if (swapped === null) promptMissed = true
     else node.prompt = swapped
@@ -1123,9 +1460,11 @@ export function chatView(chat) {
       // `text` is ready to show; `raw` + `state` let the UI run the card's display regex and variable macros.
       text: node.role === 'user' ? node.text : node.display,
       raw: node.text,
+      ...(typeof node.voiceCue === 'string' ? { voiceCue: node.voiceCue } : {}),
       // A player's message: the variables before it, with what its turn's templates wrote.
       state: node.role === 'assistant' ? node.state ?? {} : applyWrites(chat.nodes[node.parent]?.state ?? {}, [...(node.templateWrites ?? []), ...(node.gameWrites ?? [])]),
       game: node.game ?? undefined,
+      ...(isCoC(chat) ? { cocState: node.cocState, cocCheck: node.cocCheck, cocResult: node.cocResult } : {}),
       gate: node.gate ?? undefined,
       check: node.check ?? undefined,
       battle: node.battle ?? undefined,
@@ -1203,11 +1542,20 @@ export function chatView(chat) {
   return {
     id: chat.id,
     cardId: chat.cardId,
+    ...(chat.isActorChat ? { isActorChat: true } : {}),
+    ...(chat.actorIds?.length ? { actorIds: chat.actorIds } : {}),
+    ...(chat.playerActorId ? { playerActorId: chat.playerActorId } : {}),
+    ...(chat.extraBookIds?.length ? { extraBookIds: chat.extraBookIds } : {}),
+    ...(Number.isInteger(chat.greetingIndex) ? { greetingIndex: chat.greetingIndex } : {}),
+    ...(chat.creation ? { creation: chat.creation } : {}),
     title: chat.title,
+    ...(isCoC(chat) ? { coc7: chat.coc7 } : {}),
     names: chat.names,
     model: chat.model ?? null,
     // Its own 思考 for its replies ('off' or an effort), null following the provider and the settings.
     thinking: chat.thinking ?? null,
+    replyPace: cleanReplyPace(chat.replyPace) ?? null,
+    voiceNarrationMode: ['dialogue', 'smart'].includes(chat.voiceNarrationMode) ? chat.voiceNarrationMode : 'legacy',
     webSearch: Boolean(chat.webSearch),
     // 群聊显示 (plans/27): the lines someone says drawn as bubbles with their faces. Only how it shows; the text is the same.
     group: Boolean(chat.group?.on),
@@ -1227,6 +1575,7 @@ export function chatView(chat) {
     createdAt: chat.createdAt,
     updatedAt: chat.updatedAt,
     path,
+    ...(chat.original ? { original: originalView(chat, active) } : {}),
     // What the next turn follows: the latest reply, even one deleted (it is not in `path` then).
     replyTip: lastAssistant?.id ?? null,
     folded: foldedTurns(chat, index, active),
@@ -1243,11 +1592,14 @@ export function chatView(chat) {
     ...(chat.pluginVars?.length ? { pluginVars: chat.pluginVars } : {}),
     // Its preset asks each reply for <choices>: the latest reply can have them written again (重写选项).
     asksChoices: asksChoices(chat),
+    conditionalChoices: conditionalChoices(chat),
     systemPromptChars: chat.systemPrompt.length + leadChars(chat),
     // What compaction cannot shrink (card, constant worldbook entries, preset): the page warns when it is most of the threshold.
     systemPromptTokens: estimateTokens(chat.systemPrompt) + estimateTokens(leadText(chat)),
     // 长期记忆: how many entries the 记忆簿 in force has.
     memoryEntries: memoryOf(active)?.entries.length ?? 0,
+    ...(pendingTransitionsOnPath(chat, active).length ? { pendingTransitions: pendingTransitionsOnPath(chat, active) } : {}),
+    ...(departedCharactersOnPath(chat, active).length ? { departedNames: departedCharactersOnPath(chat, active).map(d => d.name) } : {}),
     // 剧情向导: the plan being followed, and whether it holds on this branch (guide-text.mjs); it rests while a 剧本 runs.
     guide: guideView(chat.guide, active, { held: Boolean(chat.plot?.copy && !chat.plot.paused) }),
     // 剧本: the chat's copy of the plot and where the story is on it (plot.mjs).
@@ -1269,6 +1621,7 @@ export function memoryView(chat) {
   for (const node of path) if (node.role === 'user') ids[++turn] = node.id
   const compacted = path.findLast(node => node.compaction)
   return {
+    experiences: branchExperiences(path),
     entries: (snapshot?.entries ?? []).map(entry => ({ ...entry, sourceId: ids[entry.from] ?? null })),
     turns: snapshot?.turns ?? 0,
     at: snapshot?.at ?? null,
@@ -1305,7 +1658,14 @@ export function chatSummary(chat) {
   return {
     id: chat.id,
     cardId: chat.cardId,
+    ...(chat.isActorChat ? { isActorChat: true } : {}),
+    ...(chat.actorIds?.length ? { actorIds: chat.actorIds } : {}),
+    ...(chat.playerActorId ? { playerActorId: chat.playerActorId } : {}),
+    ...(chat.extraBookIds?.length ? { extraBookIds: chat.extraBookIds } : {}),
+    ...(Number.isInteger(chat.greetingIndex) ? { greetingIndex: chat.greetingIndex } : {}),
+    ...(chat.creation ? { creation: chat.creation } : {}),
     title: chat.title,
+    ...(isCoC(chat) ? { system: chat.coc7.system } : {}),
     updatedAt: chat.updatedAt,
     turns,
     preview: (last?.role === 'user' ? last.text : markSpeakers(last?.display ?? '')).slice(0, 80),

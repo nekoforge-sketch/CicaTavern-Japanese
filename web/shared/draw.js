@@ -43,7 +43,7 @@ export function picturesOnLines(images, texts) {
 }
 
 // As offered, the usual first.
-export const DRAW_BACKENDS = Object.freeze(['openai', 'gemini', 'novelai', 'comfy', 'sdwebui'])
+export const DRAW_BACKENDS = Object.freeze(['openai', 'qwen', 'gemini', 'novelai', 'comfy', 'sdwebui'])
 export const NAI_MODEL_IDS = Object.freeze(['nai-diffusion-5-full', 'nai-diffusion-5-curated', 'nai-diffusion-4-5-full', 'nai-diffusion-4-5-curated'])
 export const GEMINI_IMAGE_MODELS = Object.freeze(['gemini-2.5-flash-image', 'gemini-3-pro-image-preview'])
 
@@ -59,6 +59,7 @@ export const IMAGE_PRESET_KEYS = Object.freeze([
   'comfyUrl', 'comfyMode', 'comfyTemplate', 'comfyModel', 'comfyClip', 'comfyClip2', 'comfyClipType', 'comfyVae', 'comfySteps', 'comfyCfg', 'comfyNegative', 'comfySampler', 'comfyScheduler',
   'comfyWorkflowTag',
   'geminiImageProvider', 'geminiImageModel', 'geminiReference',
+  'qwenImageProvider', 'qwenImageModel', 'qwenReference',
   'sdUrl', 'sdSteps', 'sdCfg', 'sdSampler', 'sdNegative',
   'naiModel', 'naiQuality', 'naiReference', 'naiRefFidelity', 'naiRefStyle', 'naiV5Empty', 'naiNegative',
   'localModels',
@@ -125,6 +126,7 @@ export function hostOf(url) {
 
 export function drawChoices({ media = {}, providers = [], workflow = null, novelai = null, own = [] } = {}) {
   const find = id => (id ? providers.find(p => p.id === id && p.api !== 'anthropic-messages') : null) ?? null
+  const tokenPlan = provider => /^https:\/\/token-plan\.(?:maas\.qianwenaiapi\.com|cn-beijing\.maas\.aliyuncs\.com)(?:\/|$)/i.test(provider?.baseURL ?? '')
   // A provider's models are { id, label? } (providers.mjs); ids are what a request names.
   const listed = provider => (Array.isArray(provider?.models) ? provider.models.map(m => (typeof m === 'string' ? m : m?.id)).filter(id => typeof id === 'string' && id) : [])
   const drawing = list => list.filter(id => IMAGE_MODEL.test(id))
@@ -137,8 +139,18 @@ export function drawChoices({ media = {}, providers = [], workflow = null, novel
         return method(Boolean(host), 'provider', { provider: host, providerId: IMAGE_URL_PROVIDER, model: media.imageModel ?? '', models: unique([media.imageModel]) })
       }
       const provider = find(media.imageProvider)
+      if (tokenPlan(provider)) return method(false, 'qwen-native', { saved: false })
       const known = drawing(listed(provider)).length ? drawing(listed(provider)) : listed(provider)
       return method(Boolean(provider), 'provider', { provider: provider?.name ?? '', providerId: provider?.id ?? '', model: media.imageModel ?? '', models: unique([media.imageModel, ...known]) })
+    }
+    if (id === 'qwen') {
+      const provider = find(media.qwenImageProvider) ?? providers.find(p => p.api !== 'anthropic-messages' &&
+        /^https:\/\/(?:token-plan\.maas\.qianwenaiapi\.com|dashscope(?:-intl)?\.aliyuncs\.com)(?:\/|$)/i.test(p.baseURL))
+      const model = media.qwenImageModel || 'qwen-image-3.0-pro'
+      return method(Boolean(provider), 'provider', {
+        provider: provider?.name ?? '', providerId: provider?.id ?? '', model,
+        models: unique([model, ...listed(provider).filter(name => /^(?:qwen-image(?:-|$)|wan.*-image)/i.test(name))]),
+      })
     }
     if (id === 'gemini') {
       const provider = find(media.geminiImageProvider)

@@ -478,7 +478,7 @@ test('a Chinese page writing Chinese asks exactly as before; an English card get
   assert.equal(zhPlan.language, '简体中文')
   assert.ok(zhPlan.entries.some(e => e.name === '林小雨_基础信息'))
   assert.match(entriesRequest(zhPlan, zhPlan.entries.slice(0, 1), []).system, /用 YAML 风格的中文/)
-  assert.match(newCard(zhPlan).creatorNotes, /由 CicaTavern「创作角色卡」生成。/)
+  assert.match(newCard(zhPlan).creatorNotes, /由 CicaTavern「创建故事」生成。/)
   assert.equal(reviewRequest(newCard(zhPlan), []).system.includes('用简体中文写'), false)
 
   const enPlan = normalizePlan(PLAN, { language: 'English' })
@@ -486,7 +486,7 @@ test('a Chinese page writing Chinese asks exactly as before; an English card get
   assert.match(request.system, /用 YAML 风格：/)
   assert.match(request.system, /全文English。/)
   const card = newCard(enPlan)
-  assert.match(card.creatorNotes, /Made with CicaTavern's card creator\./)
+  assert.match(card.creatorNotes, /Made with CicaTavern's story creator\./)
   assert.match(card.description, /^林小雨: .*with <user>: /m)
   assert.match(card.entries.find(e => e.part === 'rules').content, /^Variable update rules:/)
   assert.match(reviewRequest(card, [], 'English').system, /suggestion 也用English写/)

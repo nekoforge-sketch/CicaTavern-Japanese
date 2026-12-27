@@ -14,9 +14,15 @@ import { renderUsage } from '/usage.js'
 import { initPresets } from '/presets.js'
 import { initProviders } from '/providers.js'
 import { initMedia } from '/media.js'
+import { hasVoiceCategories, voiceOptionGroups } from '/minimax-voice-filters.js'
+import { createVoiceConversation } from '/voice-conversation.js'
 import { initHistory } from '/history.js'
-import { ACTION_ICONS, createMenu, MENU_ICONS, whoLine } from '/menu.js'
+import { ACTION_ICONS, comboBox, createMenu, MENU_ICONS, whoLine } from '/menu.js'
+import { createModelPicker } from '/model-picker.js'
+import { createReplyPaceControl } from '/reply-pace.js'
+import { hydrogenEffort, modelEffortRef, savedModelEffort } from '/shared/model-efforts.js'
 import { initForge } from '/forge.js'
+import { initOriginalBooks } from '/original-books.js'
 import { initUpdate } from '/update.js'
 import { initWorkshop } from '/workshop.js'
 import { initPublish } from '/workshop-publish.js'
@@ -27,6 +33,8 @@ import { createReveal } from '/stream-reveal.js'
 import { byGroup, findSettings, markPlace, markWords, markedParts, pageItems, snippetOf } from '/settings-search.js'
 import { initRegex, rebuildTrustMarks, unreviewedTrustQuestion } from '/regex.js'
 import { countText, initBooks, matchesTerms, searchBox, searchTerms } from '/books.js'
+import { initActors } from '/actors.js'
+import { initButler } from '/butler.js'
 import { initCardEdit } from '/card-edit.js'
 import { initTalkDialog } from '/talk-dialog.js'
 import { REFERENCE_FILES, referenceBody, referenceChips } from '/talk.js'
@@ -35,6 +43,11 @@ import { initCardPermissions } from '/card-permissions.js'
 import { cleanEntry, createFramePermissions, decideEntry, entryDecision } from '/shared/frame-permissions.js'
 import { currentLook, hoverPlay, isVideoCg, playCg, videoThumb } from '/game-look.js'
 import { initVn } from '/vn.js'
+import { openCastOrganize } from '/cast-organize.js'
+import { initLearning } from '/learning/index.js'
+import { creationRequiredForGreeting } from '/shared/creation.js'
+import { openCreationDialog } from '/creation-dialog.js'
+import { withoutReadings } from '/learning/selection.js'
 import { initNovelVn } from '/novel-vn.js'
 import { initCardArt } from '/card-art.js'
 import { bubbleAt, bubbleHtml, bubblesIn, paintFaces, readingBubbles, withBubbles } from '/group-chat.js'
@@ -98,6 +111,7 @@ const ui = {
   },
   branchFrom: null, // { parentId, label } — send from this node instead of the tip
   cardDetails: new Map(), // cardId → card detail incl. regexScriptList
+  ruleDetails: new Map(), // cardId → card game rules
   presetDetails: new Map(), // presetId → preset detail incl. regexScriptList
   models: [], // /api/models choices
   defaultModel: null,
@@ -116,9 +130,9 @@ function modelOption(m, selected) {
 }
 
 /** Options grouped by source (one group per provider). */
-function modelOptions(selected) {
+function modelOptions(selected, models = ui.models) {
   const groups = new Map()
-  for (const m of ui.models) {
+  for (const m of models) {
     const group = m.group ?? t`其他`
     if (!groups.has(group)) groups.set(group, [])
     groups.get(group).push(modelOption(m, selected))
@@ -130,7 +144,7 @@ async function loadModels() {
   try {
     const data = await api('/api/models')
     ui.models = data.choices
-    ui.defaultModel = data.defaultModel
+    ui.defaultModel = modelEffortRef(data.defaultModel)
     ui.reasoning = data.reasoning ?? null
   } catch {
     ui.models = []
@@ -148,9 +162,9 @@ function renderModelSelect() {
   const known = ui.models.some(m => m.id === ui.defaultModel)
   select.replaceChildren(...[
     el('option', { value: '', selected: !chat.model, text: known ? t`默认（${labelOf(ui.defaultModel)}）` : t`默认（未选，去设置里选一个）` }),
-    ...modelOptions(chat.model),
+    ...modelOptions(modelEffortRef(chat.model)),
     // A chat model that is gone (provider deleted, subscription off) still shows as selected.
-    chat.model && !ui.models.some(m => m.id === chat.model) ? el('option', { value: chat.model, selected: true, text: t`${chat.model}（不可用）` }) : null,
+    chat.model && !ui.models.some(m => m.id === modelEffortRef(chat.model)) ? el('option', { value: chat.model, selected: true, text: t`${chat.model}（不可用）` }) : null,
     el('option', { value: MANAGE_PROVIDERS, text: t`管理模型供应商…` }),
   ].filter(Boolean))
   select.disabled = ui.generating
@@ -440,28 +454,26 @@ function initPillOrder(row) {
 function renderThinkingSelect() {
   const select = $('chat-thinking')
   const chat = ui.chat
-  const model = chat && ui.models.find(m => m.id === (chat.model || ui.defaultModel))
-  // Haiku 4.5 takes none of it: nothing to pick.
-  select.hidden = !model || Boolean(model.subscription) || Boolean(model.noThinking)
+  const ref = chat?.model || ui.settings?.model || ui.defaultModel
+  const model = ui.models.find(choice => choice.id === modelEffortRef(ref))
+  const supported = model?.reasoningEfforts ?? []
+  select.hidden = !chat || !supported.length
   if (select.hidden) return
-  const { thinking, effort } = ui.reasoning ?? {}
-  // As providers.mjs sends it: Claude by 设置's 思考 (a provider's 关闭 does not reach it), the rest by the provider's 关闭.
-  const off = !model.alwaysThinks && (model.claude ? thinking !== 'adaptive' : Boolean(model.thinkingOff))
-  const follows = off ? t`关` : effort || 'low'
-  const choices = [
-    ['', t`思考：默认（${follows}）`],
-    ['off', model.alwaysThinks ? t`思考：关（这个模型关不掉）` : t`思考：关`],
-    ...['low', 'medium', 'high', 'xhigh', 'max'].map(level => [level, t`思考：${level}`]),
-  ]
-  select.replaceChildren(...choices.map(([value, text]) => el('option', { value, text, selected: (chat.thinking ?? '') === value })))
+  const configured = hydrogenEffort(ref) || savedModelEffort(ui.settings, 'chat', ref)
+  const fallback = supported.includes(configured) ? t`思考：默认（${configured}）` : t`思考：跟随模型默认`
+  select.replaceChildren(el('option', { value: '', text: fallback }),
+    ...supported.map(effort => el('option', { value: effort, text: t`思考：${effort}` })))
+  select.value = !hydrogenEffort(ref) && supported.includes(chat.thinking) ? chat.thinking : ''
 }
 
 const changeChatThinking = guard(async () => {
   const chat = ui.chat
   const thinking = $('chat-thinking').value
-  const view = await api(`/api/chats/${chat.id}`, { method: 'PUT', body: { thinking } })
+  const model = hydrogenEffort(chat.model) ? modelEffortRef(chat.model) : undefined
+  const view = await api(`/api/chats/${chat.id}`, { method: 'PUT', body: { thinking, model } })
   if (ui.chat?.id !== chat.id) return
-  ui.chat = { ...ui.chat, thinking: view.thinking }
+  ui.chat = { ...ui.chat, model: view.model, thinking: view.thinking }
+  renderModelSelect()
   renderThinkingSelect()
 })
 
@@ -489,7 +501,7 @@ const changeChatModel = guard(async () => {
   }
   const view = await api(`/api/chats/${chat.id}`, { method: 'PUT', body: { model } })
   if (ui.chat?.id !== chat.id) return toast(t`「${chat.title}」改用 ${labelOf(view.model || ui.defaultModel)}。`)
-  ui.chat = { ...ui.chat, model: view.model }
+  ui.chat = { ...ui.chat, model: view.model, thinking: view.thinking }
   renderModelSelect()
   renderSearchButton()
   toast(t`这个对话改用 ${labelOf(view.model || ui.defaultModel)}。缓存按模型区分，下一轮会重新写入一次缓存。`)
@@ -509,13 +521,14 @@ function openUsage() {
 }
 
 // ─── API ────────────────────────────────────────────────────────────────
-async function api(path, { method = 'GET', body } = {}) {
+async function api(path, { method = 'GET', body, signal } = {}) {
   const timing = perf.start('fetch')
   const res = await fetch(path, {
     method,
     // A chat view's states each once (web/shared/vars.js shareStates), put back here for everything that reads it.
     headers: { ...(method === 'GET' ? {} : { 'content-type': 'application/json', 'x-agent-tavern': '1' }), [SHARED_STATES_HEADER]: '1', ...perfHeaders() },
     body: body === undefined ? undefined : JSON.stringify(body),
+    signal,
   })
   const data = unshareStates(await res.json().catch(() => ({})))
   if (perf.on) {
@@ -523,16 +536,29 @@ async function api(path, { method = 'GET', body } = {}) {
     const report = res.headers.get('x-perf-trace')
     if (report) try { perf.server(path, JSON.parse(decodeURIComponent(report))) } catch {}
   }
-  if (!res.ok) throw Object.assign(new Error(data.error || t`请求失败（${res.status}）`), { status: res.status, contextFull: data.contextFull === true, needsChoice: data.needsChoice === true, needsConfirm: data.needsConfirm === true, more: data.more ?? null, modsOnly: data.modsOnly === true, needsAdult: data.needsAdult === true, cancelled: data.cancelled === true })
+  if (!res.ok) throw Object.assign(new Error(data.error || t`请求失败（${res.status}）`), {
+    status: res.status,
+    contextFull: data.contextFull === true,
+    needsChoice: data.needsChoice === true,
+    needsConfirm: data.needsConfirm === true,
+    more: data.more ?? null,
+    modsOnly: data.modsOnly === true,
+    needsAdult: data.needsAdult === true,
+    cancelled: data.cancelled === true,
+    ...(Array.isArray(data.missingBricks) ? { missingBricks: data.missingBricks } : {}),
+    ...(data.creationRequired ? { creationRequired: true, ...(data.creation ? { creation: data.creation } : {}), ...(data.greetingIndex !== undefined ? { greetingIndex: data.greetingIndex } : {}) } : {}),
+    ...(data.code ? { code: data.code } : {}),
+  })
   return data
 }
 
 /** POST that answers with server-sent events; calls onEvent per event. */
-async function stream(path, body, onEvent) {
+async function stream(path, body, onEvent, { signal } = {}) {
   const res = await fetch(path, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', 'x-agent-tavern': '1', [SHARED_STATES_HEADER]: '1', ...perfHeaders() },
+    headers: { accept: 'text/event-stream', 'content-type': 'application/json', 'x-agent-tavern': '1', [SHARED_STATES_HEADER]: '1', ...perfHeaders() },
     body: JSON.stringify(body),
+    signal,
   })
   if (!res.ok || !res.body) {
     const data = await res.json().catch(() => ({}))
@@ -704,12 +730,33 @@ const openToolPrompts = guard(async (group = '') => {
 })
 
 /** 图库 (角色卡 → 图库): every picture of every card and chat, to pick and export (web/gallery.js, loaded when first opened). */
-const openGallery = guard(async () => {
+async function showGallery({ cardId = ui.chat?.cardId ?? '', pick = false } = {}) {
   const { openGallery: open } = await import('/gallery.js').catch(() => {
     throw Object.assign(new Error(t`图库要重启后台服务后才能用：关掉所有窗口等一分钟，再从桌面图标打开。`), { status: 404 })
   })
-  await open({ api, el, toast, guard, download: downloadPath, viewPicture: (...args) => mediaUi.viewPicture(...args) }, { cardId: ui.chat?.cardId ?? '' })
-})
+  return open({
+    api, el, toast, guard, download: downloadPath,
+    openActor: id => actorsUi.openById(id),
+    viewPicture: (src, prompt, label, options) => mediaUi.viewPicture(src, prompt, label, options),
+    onDeleted: async items => {
+      const cards = [...new Set(items.filter(item => item.kind === 'scene').map(item => item.cardId))]
+      if (cards.length) {
+        cardArt.forget()
+        await vnUi.refreshScenes(cards)
+      }
+      const cgCards = [...new Set(items.filter(item => item.kind === 'cg' && !item.chatId).map(item => item.cardId))]
+      if (cgCards.length) await vnUi.refreshCgs(cgCards)
+      const current = ui.chat
+      if (current && items.some(item => item.chatId === current.id)) {
+        const fresh = await api(`/api/chats/${current.id}`).catch(() => null)
+        if (fresh && ui.chat === current && !ui.generating) setChat(fresh)
+      } else if (cards.includes(current?.cardId)) {
+        renderChat()
+      }
+    },
+  }, { cardId, pick })
+}
+const openGallery = guard(() => showGallery())
 
 /** web/card-pack.js (导出角色卡 → 带上图片和设置, and a zip picked in 导入角色卡), loaded when first needed. */
 const cardPackModule = () => import('/card-pack.js').catch(() => {
@@ -802,7 +849,7 @@ function renderGuide() {
   else if (guideUi) guideUi.then(guide => guide.sync(story ? chat : null)).catch(() => {})
   else $('guide-bar').hidden = true
 }
-const openGuide = guard(async () => (await loadGuide()).open())
+const toggleGuide = guard(async () => (await loadGuide()).toggle())
 
 // 剧本 (web/plot.js, web/plot-edit.js, loaded when first needed): the bar of the scene the story plays, the 剧本 pill in
 // the top bar (the route map, or a plot to put on), the card's plots, and the chapter lines and ending cards between
@@ -908,7 +955,7 @@ const managePlots = guard(async (cardId = ui.chat?.cardId ?? ui.cardId, options 
 })
 function renderPlot() {
   const chat = ui.chat
-  const story = Boolean(chat) && chat.cardId !== DIRECT_CARD
+  const story = Boolean(chat) && chat.cardId !== DIRECT_CARD && !chat.original
   const pill = $('chat-plot')
   const plots = ui.cardDetails.get(chat?.cardId)?.plots ?? []
   pill.hidden = !story || (!chat.plot && !plots.length)
@@ -1510,8 +1557,11 @@ function renderAnswer(text) {
   return html + (open ? markdownHtml(rest.slice(0, open.index)) + folded(t`思考中…`, open[2]) : markdownHtml(rest))
 }
 
+/** Whether `chat` is a plain assistant Direct Chat rather than a story or 1v1 actor roleplay. */
+const isDirectAnswer = chat => Boolean(chat) && chat.cardId === DIRECT_CARD && !chat.isActorChat
+
 /** A reply as it is being written. */
-const liveHtml = (chat, text) => (chat?.cardId === DIRECT_CARD ? renderAnswer(streamingText(text)) : renderStory(streamingText(text), { partial: true, group: groupFor(chat) }))
+const liveHtml = (chat, text) => (isDirectAnswer(chat) ? renderAnswer(streamingText(text)) : renderStory(streamingText(text, chat?.coc7), { partial: true, group: groupFor(chat) }))
 
 /**
  * 群聊显示 (plans/27): where the chat has it on, who its card's cast are and their faces (card-art.js cast), for the lines
@@ -1744,12 +1794,15 @@ const PIN_ICON = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M10.2 2.2
 // cards: the ones listed under it; menuCards: all of the group's (pinned ones too), for its ⋯.
 function groupHead(name, cards, folded, { archive = false, menuCards = cards, draggable = false } = {}) {
   const holdsCurrent = folded && cards.some(card => card.id === ui.cardId)
-  return el('li', { class: `group-head${archive ? ' archive' : ''}`, 'data-group': archive ? null : name, draggable: draggable && mouseDrag() ? 'true' : null, role: 'button', tabindex: '0', 'aria-expanded': String(!folded), title: folded ? t`展开` : t`收起`, onclick: () => toggleGroup(name, archive), onkeydown: event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); toggleGroup(name, archive) } } }, [
+  const hasMenu = !archive
+  return el('li', { class: `group-head${archive ? ' archive' : ''}${hasMenu ? ' has-menu' : ''}`, 'data-group': archive ? null : name, draggable: draggable && mouseDrag() ? 'true' : null, role: 'button', tabindex: '0', 'aria-expanded': String(!folded), title: folded ? t`展开` : t`收起`, onclick: () => toggleGroup(name, archive), onkeydown: event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); toggleGroup(name, archive) } } }, [
     el('span', { class: 'group-chevron', 'aria-hidden': 'true', text: '▸' }),
     el('span', { class: 'group-name', text: name }),
     holdsCurrent ? el('span', { class: 'group-current', title: t`正在用的角色卡在这一组里` }) : null,
-    el('span', { class: 'group-count', text: String(cards.length) }),
-    archive ? null : el('button', { type: 'button', class: 'item-del item-edit item-more', title: t`重命名、解散或整组归档`, 'aria-label': t`分组「${name}」：重命名、解散或整组归档`, text: '⋯', onclick: event => { event.stopPropagation(); openGroupMenu(name, menuCards, event.currentTarget) } }),
+    el('span', { class: 'group-tail' }, [
+      el('span', { class: 'group-count', text: String(cards.length) }),
+      hasMenu ? el('button', { type: 'button', class: 'item-del item-edit item-more', title: t`重命名、解散或整组归档`, 'aria-label': t`分组「${name}」：重命名、解散或整组归档`, text: '⋯', onclick: event => { event.stopPropagation(); openGroupMenu(name, menuCards, event.currentTarget) } }) : null,
+    ].filter(Boolean)),
   ])
 }
 
@@ -1810,11 +1863,10 @@ function renderCards() {
     items.push(groupHead(t`已归档`, archived, !open, { archive: true }))
     if (open) items.push(...archived.map(card => cardItem(card, 'archived', true)))
   }
-  if (ui.features?.direct && !filtering) items.unshift(directItem())
   list.replaceChildren(...items)
-  if (ui.cards.length === 0) list.append(el('li', { class: 'muted small', text: t`还没有角色卡` }))
+  if (ui.cards.length === 0) list.append(el('li', { class: 'muted small', text: t`还没有故事` }))
   else if (!found.length && terms.length) list.append(el('li', { class: 'muted small', text: favoritesOnly ? t`收藏里没有找到「${cardQuery.trim()}」` : t`没有找到「${cardQuery.trim()}」` }))
-  else if (!found.length) list.append(el('li', { class: 'muted small', text: t`还没有收藏的角色卡：在卡片的 ⋯ 里点「收藏」` }))
+  else if (!found.length) list.append(el('li', { class: 'muted small', text: t`还没有收藏的故事：在故事的 ⋯ 里点「收藏」` }))
   $('new-chat').disabled = !ui.cardId
   $('import-story').disabled = !ui.cardId
   $('import-story-label').setAttribute('aria-disabled', String(!ui.cardId))
@@ -1824,7 +1876,7 @@ function renderCards() {
 // ─── 直连对话 ─────────────────────────────────────────────────────────
 // Talking to the model with no card: a chat on the hidden card, with nothing of a story around it. With no card at
 // all it is what the box writes to.
-const canDirect = () => Boolean(ui.features?.direct) && (ui.cardId === DIRECT_CARD || !ui.cards.length)
+const canDirect = () => Boolean(ui.features?.direct) && ui.cardId === DIRECT_CARD
 let fitPlaceholder = () => {}
 
 function directItem() {
@@ -1838,7 +1890,7 @@ function directItem() {
 }
 
 function renderDirect() {
-  const on = canDirect()
+  const on = canDirect() && !ui.chat?.isActorChat
   document.body.classList.toggle('direct-chat', on)
   $('direct-attach').hidden = !on
   fitPlaceholder()
@@ -1898,8 +1950,9 @@ function renderChats() {
       el('li', { class: chat.id === ui.chat?.id ? 'active' : '', onclick: () => openChat(chat.id) }, [
         el('div', { class: 'item-main' }, [
           el('div', { class: 'item-title' }, [chat.title, ui.busy.has(chat.id) ? el('span', { class: 'busy-dot', title: t`正在生成` }) : null]),
-          el('div', { class: 'item-sub', text: t`${ago(chat.updatedAt)}　${chat.turns} 轮　${blockShown(chat.preview)}` }),
+          el('div', { class: 'item-sub', text: (chat.system === 'coc7' ? 'CoC7 · ' : '') + t`${ago(chat.updatedAt)}　${chat.turns} 轮　${blockShown(chat.preview)}` }),
         ]),
+        el('button', { class: 'item-del item-edit', title: t`本局设定与人物`, text: '⚙', onclick: event => { event.stopPropagation(); actorsUi.openStoryConsole(chat.id) } }),
         document.documentElement.dataset.edition === 'android' && !android?.saveDownload
           ? null
           : el('button', { class: 'item-del item-edit', title: t`导出这段对话：对话包、SillyTavern 对话记录，或文本、Markdown 文件`, text: '⇩', onclick: event => {
@@ -1949,8 +2002,14 @@ function resetWorkshopGrants(cards) {
   }
 }
 
-async function refreshChats() {
-  ui.chats = ui.cardId ? await api(`/api/chats?cardId=${ui.cardId}`) : []
+let navSeq = 0
+const nextNavSeq = () => ++navSeq
+const isNavCurrent = seq => seq === navSeq
+
+async function refreshChats({ seq = navSeq, cardId = ui.cardId } = {}) {
+  const chats = cardId ? await api(`/api/chats?cardId=${cardId}`) : []
+  if (!isNavCurrent(seq) || ui.cardId !== cardId) return
+  ui.chats = chats
   renderChats()
 }
 
@@ -1959,15 +2018,16 @@ async function refreshChats() {
  * @param options.held - { chatId, title }: a chat whose opening held the page last time, not opened by itself (正则限时).
  */
 const selectCard = guard(async (id, { byHand = false, held = null, chatId = '' } = {}) => {
+  const seq = nextNavSeq()
   const recorded = perf.begin('switch', ui.cards.find(card => card.id === id)?.name ?? id)
   try {
-    await showCard(id, byHand, held, chatId)
+    await showCard(id, byHand, held, seq, chatId)
   } finally {
     recorded()
   }
 })
 
-async function showCard(id, byHand, held = null, chatId = '') {
+async function showCard(id, byHand, held = null, seq = nextNavSeq(), chatId = '') {
   ui.cardId = id
   mediaUi.setCard(id)
   // The chosen card shows in the list, even when it sits in a folded group or the archive.
@@ -1975,18 +2035,24 @@ async function showCard(id, byHand, held = null, chatId = '') {
   if (chosen?.archived) ui.archiveOpen = true
   else if (chosen?.group && foldedGroups.delete(chosen.group)) saveFolded()
   renderCards()
-  await refreshChats()
+  await refreshChats({ seq, cardId: id })
+  if (!isNavCurrent(seq)) return
   const card = await api(`/api/cards/${id}`)
+  if (!isNavCurrent(seq)) return
   ui.cardDetails.set(id, card)
   showCardInfo(card)
-  if (ui.chats[0] && ui.chats[0].id === held?.chatId) await recoverHeldChat(held.chatId, ui.chats[0].title ?? held.title, held.fresh)
-  // A chat asked for by name (使用空间 → 打开): that one, not the latest first and then it.
-  else if (chatId && ui.chats.some(chat => chat.id === chatId)) await openChat(chatId)
-  else if (ui.chats[0]) await openChat(ui.chats[0].id)
-  else setChat(null)
-  closeDrawers()
-  // 直连对话 starts one without asking: its 联网 and model are the chat's, to be set before the first message.
-  if (byHand && !ui.chats[0] && ui.cardId === id && (id === DIRECT_CARD || (await dialogAnswer($('start-dialog'), 'no')) === 'yes')) await newChat()
+  const initialChat = id === DIRECT_CARD && byHand ? (ui.chats.find(c => !c.isActorChat) ?? null) : ui.chats[0]
+  if (initialChat && initialChat.id === held?.chatId) await recoverHeldChat(held.chatId, initialChat.title ?? held.title, held.fresh, seq)
+  else if (chatId && ui.chats.some(chat => chat.id === chatId)) await openChat(chatId, { seq })
+  else if (initialChat) await openChat(initialChat.id, { seq })
+  else {
+    setChat(null, { seq })
+    closeDrawers()
+    // 直连对话 starts one without asking: its 联网 and model are the chat's, to be set before the first message.
+    if (byHand && ui.cardId === id && isNavCurrent(seq) && (id === DIRECT_CARD || (await dialogAnswer($('start-dialog'), 'no')) === 'yes') && isNavCurrent(seq)) await newChat()
+    return
+  }
+  if (isNavCurrent(seq)) closeDrawers()
 }
 
 /** The chosen card's author, tags, notes and scripts, under the card list. */
@@ -2386,12 +2452,27 @@ function askGroupName(title, initial = '') {
  * 做成视觉小说 (创作角色卡 after saving, or a card's ⋯ menu): a new chat with the card, then the mode,
  * the preset offer, how to draw, the 角色名册, 立绘 and 表情 (web/vn.js makeReady), and `places` backgrounds.
  */
-async function makeVisualNovel(id, places = []) {
+async function makeVisualNovel(id, places = [], presetCast = null) {
   await refreshCards()
   await selectCard(id)
   // Done once the chat starts (after the opening is picked, when there are several).
   ui.vnPending = { cardId: id, places }
-  await newChat()
+  await newChat(presetCast)
+}
+
+function organizeStoryCast(card) {
+  return openCastOrganize({
+    cardId: card.id,
+    api,
+    el,
+    toast,
+    guard,
+    onActorsChanged: () => actorsUi.refresh().catch(() => {}),
+    onCardChanged: async () => {
+      ui.cardDetails.delete(card.id)
+      await refreshCards()
+    },
+  })
 }
 
 function openCardMenu(card, anchor) {
@@ -2401,15 +2482,16 @@ function openCardMenu(card, anchor) {
     card.archived && !card.pinned ? null : { label: card.pinned ? t`取消置顶` : t`置顶`, hint: card.pinned ? '' : t`放到列表最上面，不管在哪个分组`, onClick: () => organizeCard(card, { pinned: !card.pinned }) },
     { label: card.favorite ? t`取消收藏` : t`收藏`, hint: card.favorite ? '' : t`卡片上显示星标；搜索框旁的 ☆ 可以只看收藏的卡`, onClick: () => organizeCard(card, { favorite: !card.favorite }) },
     '-',
-    { label: t`修改角色卡`, hint: t`改名字、描述、开场白和世界书，也可以说说想怎么改，让向导来改`, onClick: () => cardEditUi.open(card.id) },
+    { label: t`编辑故事`, hint: t`改名字、描述、开场白和世界书，也可以说说想怎么改，让向导来改`, onClick: () => cardEditUi.open(card.id) },
+    card.direct ? null : { label: t`整理登场人物`, onClick: guard(() => organizeStoryCast(card)) },
     { label: t`发布到工坊…`, hint: t`把这张卡交给工坊审核，通过后别人就能在工坊里找到、安装`, onClick: () => publishUi.open({ type: 'card', localId: card.id, avatar: card.hasAvatar ? `/api/cards/${card.id}/avatar` : null }) },
     ui.workshopCards.has(card.id) ? { label: t`在工坊里查看`, hint: t`这张卡在工坊里的介绍、版本和更新`, onClick: () => workshopUi.openItem(ui.workshopCards.get(card.id).id) } : null,
     // 做成 mod (plans/19 第八节 3): what was changed here since the workshop installed it, published as a mod for it.
     ui.workshopCards.has(card.id) ? { label: t`做成 mod…`, hint: t`把你在这张卡上做的改动（加的设定、改的文字、立绘……）做成 mod 发到工坊，别人装上原卡后可以加装`, onClick: () => publishUi.open({ type: 'mod', localId: card.id, avatar: card.hasAvatar ? `/api/cards/${card.id}/avatar` : null }) } : null,
     !ui.workshopCards.has(card.id) && ui.workshopSame.has(card.id) ? { label: t`在工坊里查看`, hint: t`和工坊里审核过的「${ui.workshopSame.get(card.id).name}」${ui.workshopSame.get(card.id).version} 版相同`, onClick: () => workshopUi.openItem(ui.workshopSame.get(card.id).id) } : null,
-    { label: t`检查这张卡`, hint: t`查写错和对不上的地方，也可以让模型提优化建议；看过改前改后再采用，采用后能撤销`, onClick: () => openCardCheck(card.id) },
+    { label: t`检查故事`, hint: t`查写错和对不上的地方，也可以让模型提优化建议；看过改前改后再采用，采用后能撤销`, onClick: () => openCardCheck(card.id) },
     { label: t`试玩体检`, hint: t`让模型替你玩几回合，查变量和格式有没有写对，再读一遍挑抢话和出戏；点了才发送，发之前告诉你大概多少 token`, onClick: () => openTrial(card.id) },
-    { label: t`做成视觉小说`, hint: t`开一个新对话进入视觉小说模式：选画图方式，再备齐角色名册、立绘和表情`, onClick: guard(() => makeVisualNovel(card.id)) },
+    { label: t`做成视觉小说`, hint: t`开一个新对话进入视觉小说模式：选画图方式，再备齐登场人物名册、立绘和表情`, onClick: guard(() => makeVisualNovel(card.id)) },
     { label: t`卡片界面权限…`, hint: t`卡片界面自己发送、调用模型、经 CicaTavern 联网：问过一次之后照你的选择来，在这里改`, onClick: () => cardPermissions.open(card) },
     // Held by the workshop (深渊区 not open, 成人内容 off): said, nothing to switch till it opens.
     card.workshopHeld && !card.scriptsOff
@@ -2418,15 +2500,15 @@ function openCardMenu(card, anchor) {
       ? { label: t`打开脚本`, hint: card.scriptsLock ? t`这张卡被工坊标为恶意内容，脚本是应用关掉的` : t`卡里的酒馆助手脚本照常运行，消息里的网页界面照常能点`, onClick: () => switchScripts(card, true) }
       : { label: t`关掉脚本`, hint: t`卡里的代码一概不运行：酒馆助手脚本停下，消息里的网页界面只显示、不能点。对话和设置都不变，随时能再打开`, onClick: () => switchScripts(card, false) },
     // Loaded when asked for: a page already open from before an update goes on working without this file.
-    { label: t`游戏规则…`, hint: t`给这张卡加上由程序计算的检定和物品，模型只按结果写故事`, onClick: () => openCardRules(card) },
+    { label: t`游戏规则…`, hint: t`给这个故事加上由程序计算的检定和物品，模型只按结果写故事`, onClick: () => openCardRules(card) },
     '-',
     { header: t`配图与朗读` },
-    { label: t`配图设置`, hint: t`这张卡的画风、LoRA 和写提示词的额外要求`, onClick: () => mediaUi.openSettings('card-style', { card }) },
-    { label: t`角色名册`, hint: t`这张卡每个角色的长相、衣着、人设图和 LoRA`, onClick: () => mediaUi.openSettings('roster', { card }) },
-    { label: t`音色设置`, hint: t`这张卡的对白音色、旁白音色和每个角色的音色`, onClick: () => mediaUi.openSettings('card-voice', { card }) },
+    { label: t`配图设置`, hint: t`这个故事的画风、LoRA 和写提示词的额外要求`, onClick: () => mediaUi.openSettings('card-style', { card }) },
+    { label: t`登场人物名册`, hint: t`这个故事每个角色的长相、衣着、人设图和 LoRA`, onClick: () => mediaUi.openSettings('roster', { card }) },
+    { label: t`音色设置`, hint: t`这个故事的对白音色、旁白音色和每个角色的音色`, onClick: () => mediaUi.openSettings('card-voice', { card }) },
     { label: t`表情包…`, hint: t`群聊显示里每个角色自己的表情包：每个情绪一张图`, onClick: () => openStickerPanel(card) },
     '-',
-    { header: t`导出角色卡` },
+    { header: t`导出故事 / SillyTavern 角色卡` },
     // The Android WebView ignores <a download>: the app saves it itself (saveDownload), in an app that can.
     card.hasAvatar && (document.documentElement.dataset.edition !== 'android' || android?.saveDownload)
       ? { label: t`PNG 图片`, hint: t`图片里带着整张卡（包括修改过的地方），SillyTavern 可以直接导入`, onClick: () => exportCardPng(card) }
@@ -2448,7 +2530,7 @@ function openCardMenu(card, anchor) {
       ? { label: t`恢复到列表`, onClick: () => organizeCard(card, { archived: false }, t`「${card.name}」回到列表里了${card.group ? t`，在「${card.group}」组` : ''}。`) }
       : { label: t`归档`, hint: t`从列表里收起来，对话和设置都保留，随时可以恢复`, onClick: () => organizeCard(card, { archived: true }, t`已归档「${card.name}」：在列表最下面的「已归档」里，随时可以恢复。`) },
     '-',
-    { label: t`删除角色卡…`, danger: true, onClick: () => deleteCard(card) },
+    { label: t`删除故事…`, danger: true, onClick: () => deleteCard(card) },
   ].filter(Boolean))
 }
 
@@ -2491,10 +2573,12 @@ function openGroupMenu(name, cards, anchor) {
 }
 
 const deleteCard = guard(async card => {
-  if (!confirm(t`删除角色卡「${card.name}」？（它的对话记录会保留）`)) return
+  if (!confirm(t`删除故事「${card.name}」？（它的对话记录会保留）`)) return
   await api(`/api/cards/${card.id}`, { method: 'DELETE' })
-  if (ui.cardId === card.id) { ui.cardId = null; setChat(null) }
+  const wasCurrent = ui.cardId === card.id
+  if (wasCurrent) ui.cardId = null
   await refreshCards()
+  if (wasCurrent) setChat(null)
   await refreshChats()
 })
 
@@ -2510,7 +2594,13 @@ const renameChat = guard(async chat => {
 const deleteChat = guard(async chat => {
   if (!confirm(t`删除对话「${chat.title}」？`)) return
   await api(`/api/chats/${chat.id}`, { method: 'DELETE' })
-  if (ui.chat?.id === chat.id) setChat(null)
+  if (ui.chat?.id === chat.id) {
+    if (chat.isActorChat && ui.cardId === DIRECT_CARD) {
+      ui.cardId = null
+      renderCards()
+    }
+    setChat(null)
+  }
   await refreshChats()
 })
 
@@ -2577,6 +2667,7 @@ const importFiles = guard(async files => {
       // A CharX's picture that is no PNG: made one here and set.
       const left = [...(card.arrived?.left ?? [])]
       if (card.arrived?.iconPath && !(await pack.iconFromZip({ api }, file, card.id, card.arrived.iconPath).catch(() => false))) left.unshift(t`头像`)
+      if (card.arrived?.actors) await actorsUi.refresh().catch(() => {})
       const brought = [pack.arrivedText(card.arrived), left.length ? t`没带上：${left.join(t`、`)}` : ''].filter(Boolean).join(t`；`)
       done.push((card.updated ? t`角色卡「${card.updated}」更新为「${card.name}」` : t`角色卡「${card.name}」`) + (brought ? t`（带着${brought}）` : ''))
       if (card.updated && cardEditUi.cardReplaced(card.id)) done.push(t`开着的「修改角色卡」关上了，再打开就是新的内容`)
@@ -2667,24 +2758,40 @@ function askReplace(previous, updateNote, newNote) {
 }
 
 // ─── Chat ───────────────────────────────────────────────────────────────
-function setChat(chat) {
+function setChat(chat, { seq = null } = {}) {
+  const activeSeq = seq ?? nextNavSeq()
   const switched = chat && chat.id !== ui.chat?.id
+  if (chat?.id !== ui.chat?.id) {
+    dictation?.cancel()
+    if (voiceConversation.active()) {
+      voiceConversation.close({ resume: false })
+      mediaUi.stopReading()
+    }
+  }
   ui.chat = chat
   // The plugins from the workshop that wrote into chats (第九次复核 X2), as the chat was opened: kept over later views.
   if (chat?.pluginWriters) takeWriters(chat.pluginWriters, chat.pluginWritersStamp)
+  const consoleBtn = $('story-console-btn')
+  const consoleCard = chat ? ui.cards.find(item => item.id === chat.cardId) : null
+  const isPureDirect = Boolean((consoleCard?.direct || chat?.cardId === DIRECT_CARD) && !chat?.isActorChat)
+  if (consoleBtn) consoleBtn.hidden = !chat || isPureDirect
+  const settleBtn = $('settle-chat')
+  if (settleBtn) settleBtn.hidden = !(chat && (!isPureDirect || chat.actorIds?.length || chat.playerActorId))
+  learning.sync()
+  renderChatWritingLanguage()
   if (chat) {
-    loadRules(chat)
+    loadRules(chat, { seq: activeSeq })
     dropStaleQueue(chat)
   }
   // A chat opened some other way (a new one, an import): its frames' book names and global variables follow.
   if (chat && ui.frameInfo?.chatId !== chat.id) {
-    loadFrameInfo(chat.id).then(() => {
-      if (ui.chat?.id === chat.id && document.querySelector('#transcript iframe.card-frame')) renderChat()
+    loadFrameInfo(chat.id, { seq: activeSeq }).then(() => {
+      if (isNavCurrent(activeSeq) && ui.chat?.id === chat.id && document.querySelector('#transcript iframe.card-frame')) renderChat()
     })
   }
   if (chat && (!ui.cardDetails.has(chat.cardId) || (chat.presetId && !ui.presetDetails.has(chat.presetId)))) {
     // Render once the card's and preset's regex scripts are known.
-    Promise.all([loadCardDetail(chat.cardId), loadPresetDetail(chat.presetId)]).then(() => { if (ui.chat === chat) renderChat() })
+    Promise.all([loadCardDetail(chat.cardId), loadPresetDetail(chat.presetId)]).then(() => { if (isNavCurrent(activeSeq) && ui.chat === chat) renderChat() })
   }
   // 编辑重发 / 从这里分支 stays through a redraw of the same chat (memory tidied, the server's news, back to the page):
   // only another chat, or a path without the place it sends from, ends it.
@@ -2857,35 +2964,48 @@ function presetChangedByScript(answer, chatId) {
   if (answer.rebuilt) toast(t`预设里的脚本改了这个预设的条目：下一轮会重写一次缓存`, 4000)
 }
 
-const openChat = guard(async id => {
+const openChat = guard(async (id, { seq = null } = {}) => {
+  const chatSeq = seq ?? nextNavSeq()
   const recorded = perf.begin('open', ui.chats.find(chat => chat.id === id)?.title ?? id, { within: ['switch'] })
   try {
-    await showChat(id)
+    await showChat(id, { seq: chatSeq })
   } finally {
     recorded({ messages: ui.chat?.id === id ? ui.chat.path.length : undefined })
   }
 })
 
-async function showChat(id) {
+async function showChat(id, { seq = null } = {}) {
+  const chatSeq = seq ?? nextNavSeq()
   await syncBeforeOpen(id)
+  if (!isNavCurrent(chatSeq)) return
   // With what its frames read: a long chat's file read once for both.
-  ui.frameInfo = { chatId: id }
   const { frameInfo, ...view } = await api(`/api/chats/${id}?frameInfo=1`)
-  if (ui.frameInfo.chatId === id) ui.frameInfo = frameInfo ? { ...frameInfo, chatId: id } : ui.frameInfo
+  if (!isNavCurrent(chatSeq)) return
   // A server from before frameInfo=1 answers without it.
-  if (!frameInfo) await loadFrameInfo(id)
+  const nextFrameInfo = frameInfo ? { ...frameInfo, chatId: id } : await loadFrameInfo(id, { seq: chatSeq, apply: false })
+  if (!isNavCurrent(chatSeq)) return
   // What the drawing depends on (the card's regex and rules), before it: a long chat drawn once, not again as each arrives.
-  await Promise.all([loadRules(view), loadCardDetail(view.cardId), loadPresetDetail(view.presetId)])
+  await Promise.all([loadRules(view, { seq: chatSeq }), loadCardDetail(view.cardId), loadPresetDetail(view.presetId)])
+  if (!isNavCurrent(chatSeq)) return
+  ui.frameInfo = nextFrameInfo
   followServerTurn(view)
   markOpening(view)
-  setChat(view)
+  setChat(view, { seq: chatSeq })
   closeDrawers()
 }
 
-const newChat = guard(async () => {
-  const card = await api(`/api/cards/${ui.cardId}`)
-  // 读小说: a book is read in its own chat; 新对话 opens it where it was left (made again when it was deleted).
+const newChat = guard(async arg => {
+  const presetCast = arg && typeof arg === 'object' && ('actorIds' in arg || 'playerActorId' in arg) && (arg.actorIds?.length || arg.playerActorId) ? arg : null
+  const cardId = ui.cardId
+  const [card, book] = await Promise.all([api(`/api/cards/${cardId}`), cardId === DIRECT_CARD ? null : api(`/api/cards/${cardId}/game`).catch(error => {
+    if (error.status !== 404) throw error
+    return null
+  })])
+  if (ui.cardId !== cardId) return
   if (card.novel) return novelVnUi.resumeBook(card.id)
+  const ready = ui.vnPending
+  ui.vnPending = null
+  const opening = { card, book, ready, presetCast }
   const texts = card.greetingTexts.length ? card.greetingTexts : ['']
   // 剧本: the card's plots to start on, its default one picked; 自由发挥 is none.
   const plots = (card.plots ?? []).filter(plot => plot.scenes?.length)
@@ -2901,10 +3021,10 @@ const newChat = guard(async () => {
     if (Number.isInteger(plot?.greeting)) $('greetings').children[plot.greeting]?.scrollIntoView({ block: 'nearest' })
   }
   $('greeting-plots').replaceChildren(...(plots.length ? plotChoices(plots, card.plotEndings, markOpening) : []))
-  if (texts.length === 1 && !plots.length) return startChat(0)
+  if (texts.length === 1 && !plots.length) return startChat(0, opening)
   const pick = index => {
     $('greeting-dialog').close()
-    startChat(index)
+    startChat(index, opening)
   }
   $('greeting-count').textContent = t`${texts.length} 个开场。点一下文字读完整的，再选一个开始。`
   $('greetings').replaceChildren(...texts.map((text, index) => greetingItem(text, index, pick)))
@@ -2964,15 +3084,61 @@ function greetingItem(text, index, pick) {
   return item
 }
 
-const startChat = guard(async greetingIndex => {
-  const chat = await api('/api/chats', { method: 'POST', body: { cardId: ui.cardId, greetingIndex, plotId: $('greeting-plots').hidden ? '' : ui.newPlot ?? '' } })
+const startChat = guard(async (greetingIndex, { card, book, ready, presetCast = null }) => {
+  const plotId = $('greeting-plots').hidden || card.originalOpening ? '' : ui.newPlot ?? ''
+  let cast = presetCast
+    ? { actorIds: presetCast.actorIds ?? [], playerActorId: presetCast.playerActorId ?? '', extraBookIds: [] }
+    : { actorIds: [], playerActorId: '', extraBookIds: [] }
+  if (!presetCast && !card.direct && card.id !== DIRECT_CARD && ((await actorsUi.refresh().catch(() => [])).length || ui.books.length)) {
+    cast = await actorsUi.pickCast({ cardName: card.name, defaultCast: card.defaultCast ?? null })
+    if (!cast) return
+  }
+  let coc7 = null
+  if (book?.system === 'coc7') {
+    const { chooseInvestigator } = await loadCoC()
+    if (document.querySelector('.coc7-setup[open]')) return
+    const pc = cast.playerActorId ? actorsUi.getActors().find(a => a.id === cast.playerActorId) : null
+    const defaultName = pc?.name || card.userName || ''
+    const initial = pc?.sheets?.coc7 ? { ...pc.sheets.coc7, name: pc.name } : book.coc7Start
+    coc7 = await chooseInvestigator(el, card.name, { defaultName, initial })
+    if (!coc7) return
+  }
+  if (ui.cardId !== card.id) return
+  let chat = null
+  if (!card.direct && card.id !== DIRECT_CARD && creationRequiredForGreeting(card.creation, greetingIndex)) {
+    let pc = cast.playerActorId ? (actorsUi.getActors().find(a => a.id === cast.playerActorId) ?? null) : null
+    if (cast.playerActorId && !pc) {
+      const list = await actorsUi.refresh().catch(() => [])
+      pc = list.find(a => a.id === cast.playerActorId) ?? null
+    }
+    const pictures = await creationPictures(card.id)
+    if (ui.cardId !== card.id) return
+    chat = await openCreationDialog({
+      dialog: $('creation-dialog'),
+      el,
+      creation: card.creation,
+      cardName: card.name,
+      greetingIndex,
+      greetingCount: card.greetingTexts?.length ?? 1,
+      playerActor: pc,
+      pictures,
+      onSubmit: ({ answers, token }) => {
+        if (ui.cardId !== card.id) return null
+        return api('/api/chats', {
+          method: 'POST',
+          body: { cardId: card.id, greetingIndex, plotId, ...cast, ...(coc7 ? { coc7 } : {}), creation: answers, creationToken: token },
+        })
+      },
+    })
+    if (!chat) return
+  } else {
+    chat = await api('/api/chats', { method: 'POST', body: { cardId: card.id, greetingIndex, plotId, ...cast, ...(coc7 ? { coc7 } : {}) } })
+  }
   await refreshChats()
   ui.directTipClosed = false
   setChat(chat)
   $('input').focus()
   // 做成视觉小说 waited for the opening to be picked.
-  const ready = ui.vnPending
-  ui.vnPending = null
   if (ready?.cardId === chat.cardId) await vnUi.makeReady(ready.cardId, ready.places)
 })
 
@@ -3127,23 +3293,28 @@ function vetDisplay(chat) {
 }
 
 /** A chat that held the page, not opened by itself: its display regex tried first, then opened if one was the cause. */
-async function recoverHeldChat(id, title, fresh) {
-  setChat(null)
+async function recoverHeldChat(id, title, fresh, seq = null) {
+  const targetSeq = seq ?? nextNavSeq()
+  setChat(null, { seq: targetSeq })
   const name = title || t`上次的对话`
   if (fresh) reportError('freeze', { message: `打开对话时页面没有反应：${name}` }) // i18n-ignore: the error log is read in Chinese
   toast(t`之前打开「${name}」时页面没有反应，正在检查原因…`, VET_TOTAL_MS)
   const view = await api(`/api/chats/${id}`)
+  if (!isNavCurrent(targetSeq)) return
   await Promise.all([loadCardDetail(view.cardId), loadPresetDetail(view.presetId)])
+  if (!isNavCurrent(targetSeq)) return
   const slow = await vetDisplay(view)
+  if (!isNavCurrent(targetSeq)) return
   if (slow?.length) {
     keepSlowRegex(slow.map(script => script.findRegex))
     for (const script of slow) reportError('slow-regex', { message: `${script.scriptName || '?'}: ${script.findRegex}`.slice(0, 500) }) // i18n-ignore: as written in the card
-    if (ui.cardId !== view.cardId) return
-    await openChat(id)
+    if (ui.cardId !== view.cardId || !isNavCurrent(targetSeq)) return
+    await openChat(id, { seq: targetSeq })
+    if (!isNavCurrent(targetSeq)) return
     toast(t`正则「${slow.map(script => script.scriptName || script.findRegex.slice(0, 30)).join(t`、`)}」在这段对话上跑不完，卡住了页面，这台设备上显示时先跳过它。可以在 设置 → 写作 → 正则 里关掉或修改。`, 15_000)
     return
   }
-  if (ui.cardId !== view.cardId || ui.chat) return
+  if (ui.cardId !== view.cardId || ui.chat || !isNavCurrent(targetSeq)) return
   toast(t`之前打开「${name}」时页面没有反应，这次没有自动打开它。可能是这张卡的界面脚本卡住了：可以先导出或删掉这段对话，或者再试一次。`, 30_000, { action: { text: t`仍然打开`, run: () => openChat(id) } })
 }
 
@@ -3191,7 +3362,10 @@ function markPicked() {
 // ─── 游戏规则 ───────────────────────────────────────────────────────────
 // The open card's rule book, and the page's side of the rules (web/game-play.js) when there is any use for it.
 const rules = { cardId: null, book: null, play: null, sound: null }
-const rulesRunning = () => rules.play && rules.book && rules.book.level !== 'off'
+const rulesRunning = () => !ui.chat?.coc7 && rules.play && rules.book && rules.book.level !== 'off'
+let cocUI
+const loadCoC = async () => (cocUI ?? (cocUI = await import('/coc7.js')))
+let rulesLoad = 0
 // The turn's operations (used a thing, put one right): per chat, for the reply they were made on. { chatId: { tip, ops } }
 const QUEUE_KEY = 'cicatavern.gameQueue'
 
@@ -3221,6 +3395,7 @@ function setQueue(chat, ops) {
   if (ops.length) all[chat.id] = { tip: chat.path.at(-1)?.id, ops: rules.play ? rules.play.foldOps(ops) : ops }
   else delete all[chat.id]
   keepQueues(all)
+  if (voiceConversation.realtime() && chat.id === ui.chat?.id && ops.some(op => op.op === 'hero')) voiceConversation.close()
   renderQueue()
   vnUi.refreshEnd()
 }
@@ -3407,6 +3582,7 @@ const openCardRules = guard(async card => {
   await openGameRules(card, {
     el, api, toast,
     chatId: open?.id ?? '',
+    activeCoC: Boolean(open?.coc7),
     state: open?.path.findLast(node => node.role === 'assistant')?.state ?? null,
     drawFoe: (name, done) => vnUi.drawFoe(card.id, name, done, true),
     drawSkill: (name, note, done) => vnUi.drawSkill(card.id, name, note, done),
@@ -3419,14 +3595,36 @@ const openCardRules = guard(async card => {
 const hasGameMarks = chat => chat.path.some(node => node.game || /【(检定|战斗)[|｜]/.test(node.text ?? '')) // i18n-ignore: the marks' own words
 
 /** The card's rules, read again; `force` after they were changed. Nothing is drawn differently without them. */
-async function loadRules(chat, force = false) {
+async function loadRules(chat, forceOrOpts = false) {
+  const opts = typeof forceOrOpts === 'object' && forceOrOpts ? forceOrOpts : { force: Boolean(forceOrOpts) }
+  const { force = false, seq = null } = opts
+  const loading = ++rulesLoad
+  const stale = () => (seq != null && !isNavCurrent(seq)) || loading !== rulesLoad
+  if (chat?.coc7) {
+    Object.assign(rules, { cardId: null, book: null, play: null })
+    rules.sound?.quiet()
+    useGameMarks(null)
+    if (!cocUI) {
+      await loadCoC()
+      if (stale()) return
+      if (ui.chat?.id === chat.id) renderChat()
+    }
+    return
+  }
   if (!chat || (!force && rules.cardId === chat.cardId && (rules.play || !hasGameMarks(chat)))) return
-  rules.cardId = chat.cardId
-  const book = await api(`/api/cards/${chat.cardId}/game`).catch(() => null)
+  if (force) ui.ruleDetails.delete(chat.cardId)
+  let book = ui.ruleDetails.has(chat.cardId) ? ui.ruleDetails.get(chat.cardId) : undefined
+  if (book === undefined) {
+    book = await api(`/api/cards/${chat.cardId}/game`).catch(err => (err?.status === 404 ? null : undefined))
+    if (book !== undefined) ui.ruleDetails.set(chat.cardId, book)
+    else book = null
+  }
+  if (stale()) return
   const wanted = (book && book.level !== 'off') || hasGameMarks(chat)
   const play = wanted ? await import('/game-play.js').catch(() => null) : null
-  if (rules.cardId !== chat.cardId) return
+  if (stale()) return
   const drawn = Boolean(rules.play)
+  rules.cardId = chat.cardId
   Object.assign(rules, { book, play })
   if (play && !rules.sound) rules.sound = play.createSound()
   if (rulesRunning()) loadMusic(chat.cardId)
@@ -3721,7 +3919,7 @@ const settleFight = guard(async (chat, tip, gate, ops, fight) => {
   // One from the choices was the player's action: those are the turn's words.
   const words = gate.choice ? { input: gate.choice } : {}
   const game = { settle: true, ops, battle: fight, ...(gate.choice ? { choice: gate.choice } : {}) }
-  const done = await generate('turn', { parentId: tip.id, ...words, game, marks: vnUi.marks(chat), ...(gate.choice && gate.by?.length ? { by: gate.by } : {}) }, gate.choice ?? t`战斗结束`, rules.play.fightOutcome(fight.over))
+  const done = await generate('turn', { parentId: tip.id, ...words, game, ...vnUi.turnFormat(chat), ...(gate.choice && gate.by?.length ? { by: gate.by } : {}) }, gate.choice ?? t`战斗结束`, rules.play.fightOutcome(fight.over))
   if (done) keepFight(fightSpot(gate, tip), null)
 })
 
@@ -3861,7 +4059,7 @@ const rollGate = guard(async () => {
   const result = rules.play.rollCheck(rules.play.sheetFor(chat, rules.book, ops), rules.book, gate, chat.id, tip.id, '')
   rules.play.showRoll(el, result, rules.sound, rules.book)
   markQueueSent(chat)
-  await generate('turn', { parentId: tip.id, game: { settle: true, ops }, marks: vnUi.marks(chat) }, rules.play.checkLine(result), rules.play.rollOutcome(result, rules.book))
+  await generate('turn', { parentId: tip.id, game: { settle: true, ops }, ...vnUi.turnFormat(chat) }, rules.play.checkLine(result), rules.play.rollOutcome(result, rules.book))
 })
 
 /** The panel in front of the fight the story is waiting at. */
@@ -3880,6 +4078,57 @@ function gateCard(chat) {
     fightBeneath(chat) && !fightsKept()[fightSpot(gate, chat.path.at(-1))] ? el('button', { type: 'button', class: 'btn small', text: t`直接了结`, title: t`对手远弱于你：不进战斗画面，按自动战斗算出结果`, disabled: ui.generating, onclick: quickFight }) : null,
     el('button', { type: 'button', class: 'btn primary small', text: fightsKept()[fightSpot(gate, chat.path.at(-1))] ? t`继续战斗` : gate.spar ? t`开始切磋` : t`开始战斗`, disabled: ui.generating, onclick: startFight }),
   ])
+}
+
+const coCCheckAtTip = chat => chat?.coc7 ? chat.path.at(-1)?.cocCheck : null
+let coCActionRunning = false
+let coCAnimated = null
+const coCDice = (chat, node) => cocUI.coCDice(el, node.cocCheck, coCAnimated?.chatId === chat.id && coCAnimated.nodeId === node.id)
+
+const handleCoC = guard(async ({ action, value }) => {
+  const chat = ui.chat
+  const node = chat?.path.at(-1)
+  if (!node?.cocCheck || ui.generating || coCActionRunning) return
+  coCActionRunning = true
+  try {
+    if (action === 'push') {
+      value = await cocUI.choosePush(el, value)
+      if (!value || ui.chat?.id !== chat.id || ui.chat.path.at(-1)?.id !== node.id) return
+    }
+    const view = action === 'continue' ? chat : await api(`/api/chats/${chat.id}/coc7`, { method: 'POST', body: { nodeId: node.id, action, value } })
+    if (ui.chat?.id !== chat.id || ui.chat.path.at(-1)?.id !== node.id) return
+    const changedDice = action === 'roll' || action === 'defend' ? !node.cocCheck.result : action === 'push' && !node.cocCheck.result?.pushed
+    if (changedDice) coCAnimated = { chatId: chat.id, nodeId: node.id }
+    if (view !== chat) {
+      setChat(view)
+      vnUi.refreshEnd()
+    }
+    coCAnimated = null
+    if (action === 'accept' || action === 'continue') {
+      await generate('turn', { parentId: node.id, game: { settle: true }, ...vnUi.turnFormat(view) }, '', cocUI.coCRollRecord(view.path.at(-1).cocCheck))
+    }
+  } finally {
+    coCAnimated = null
+    coCActionRunning = false
+  }
+})
+
+const openInvestigator = node => {
+  const chat = ui.chat
+  const card = ui.cards.find(item => item.id === chat?.cardId)
+  if (chat?.coc7 && cocUI) cocUI.showInvestigator(el, chat, node ?? chat.path.at(-1), card ? () => openCardRules(card) : null)
+}
+
+function coCCheckCard(chat, node) {
+  const gate = cocUI?.coCGate(chat, node)
+  return gate ? el('div', { class: 'gate-card coc7-check' }, [
+    el('span', { class: 'gate-line', text: gate.line }),
+    coCDice(chat, node),
+    ...gate.actions.map(option => el('button', {
+      type: 'button', class: 'btn small' + (option.primary ? ' primary' : ''), text: option.label,
+      disabled: ui.generating, onclick: () => handleCoC(option),
+    })),
+  ]) : null
 }
 
 function sendChoice(text, node = null) {
@@ -3998,18 +4247,20 @@ function busyChanged() {
 function drawChat() {
   const box = $('transcript')
   const chat = ui.chat
+  replyPaceUi.update()
   renderQueue()
-  // A book's chat (读小说) is read, not written in: the box says so.
   const bookChat = Boolean(chat?.book)
-  $('input').disabled = (!chat && !canDirect()) || ui.generating || bookChat
-  $('send').disabled = (!chat && !canDirect()) || ui.generating || bookChat
+  const coCWaiting = Boolean(coCCheckAtTip(chat))
+  $('input').disabled = (!chat && !canDirect()) || ui.generating || coCWaiting || bookChat
+  learning.assistant.sync()
+  $('send').disabled = (!chat && !canDirect()) || ui.generating || coCWaiting || bookChat
   fitPlaceholder()
   $('stop').hidden = !ui.generating
   $('send').hidden = ui.generating
   busyChanged()
   $('edit-state').disabled = !chat || ui.generating
   const heading = $('chat-title')
-  heading.textContent = chat ? chat.title : canDirect() ? t`直连对话` : ui.cardId ? t`点「新对话」开始` : t`选择一张角色卡开始`
+  heading.textContent = chat ? chat.title : canDirect() ? t`直连对话` : ui.cardId ? t`点「新对话」开始` : t`选择一个故事开始`
   heading.classList.toggle('renamable', Boolean(chat))
   heading.title = chat ? t`点击重命名` : ''
   renderModelSelect()
@@ -4021,6 +4272,11 @@ function drawChat() {
   renderPlot()
   renderGroupPill()
   $('topbar-row').hidden = !chat
+  const originalProgress = $('original-progress-btn')
+  if (originalProgress) {
+    originalProgress.hidden = !chat?.original
+    originalProgress.disabled = ui.generating
+  }
   const presetPill = $('chat-preset')
   presetPill.hidden = !chat
   if (chat) {
@@ -4051,8 +4307,8 @@ function drawChat() {
   renderDirect()
   const showEmpty = () => {
     const direct = canDirect()
-    EMPTY.querySelector('.empty-title').textContent = direct ? t`不用角色卡，直接在下面输入就能和模型聊天。` : EMPTY_WORDS[0]
-    EMPTY.querySelector('.muted').textContent = direct ? t`可以开联网搜索，也可以附文本文件。想玩角色扮演，在左边导入或创作一张角色卡。` : EMPTY_WORDS[1]
+    EMPTY.querySelector('.empty-title').textContent = direct ? t`不用建故事，直接在下面输入就能和模型聊天。` : EMPTY_WORDS[0]
+    EMPTY.querySelector('.muted').textContent = direct ? t`可以开联网搜索，也可以附文本文件。想玩互动故事，在左边导入或创建一个故事。` : EMPTY_WORDS[1]
     box.replaceChildren(EMPTY)
   }
   if (!chat) {
@@ -4070,7 +4326,7 @@ function drawChat() {
   // the new words where the old ones were (the old version stays behind ‹ ›).
   const cutAt = job?.after ? chat.path.findIndex(node => node.id === job.after) : -1
   const cut = cutAt >= 0 ? new Set(chat.path.slice(cutAt + 1).map(node => node.id)) : null
-  const blank = node => (chat.cardId === DIRECT_CARD && node.id === 'root' && !node.compaction) || node.id === continuing || Boolean(cut?.has(node.id))
+  const blank = node => (isDirectAnswer(chat) && node.id === 'root' && !node.compaction) || node.id === continuing || Boolean(cut?.has(node.id))
   const nodes = drawMessages(chat, lastAssistant, blank)
   if (chat.folded > 0) {
     nodes.push(
@@ -4104,6 +4360,7 @@ function drawChat() {
   const vnTiming = perf.start('vn')
   vnUi.render(chat)
   vnTiming()
+  learning.sync()
 }
 
 // ─── Drawing a long chat again ──────────────────────────────────────────
@@ -4637,6 +4894,10 @@ async function applyChanges() {
 function speakerFace(chat, role) {
   // A one-character name (the default 你) would just be repeated.
   if (role === 'user') return [...(chat.names.user ?? '')].length > 1 ? el('span', { class: 'face user', 'aria-hidden': 'true', text: [...chat.names.user][0] }) : null
+  if (chat.isActorChat && chat.actorIds?.length) {
+    const actor = actorsUi?.getActors?.().find(a => a.id === chat.actorIds[0])
+    if (actor?.avatar) return el('img', { class: 'face', src: `/api/actors/${encodeURIComponent(actor.id)}/files/${encodeURIComponent(actor.avatar)}`, alt: '', decoding: 'async' })
+  }
   const card = ui.cards.find(c => c.id === chat.cardId)
   if (card?.hasAvatar) return el('img', { class: 'face', src: `/api/cards/${card.id}/avatar`, alt: '', decoding: 'async' })
   return el('span', { class: 'face', 'aria-hidden': 'true', text: (chat.names.char || '?').slice(0, 1) })
@@ -4684,7 +4945,7 @@ function shownText(element) {
   const pictures = [...element.querySelectorAll('.reply-images:not([hidden])')]
   for (const box of pictures) box.hidden = true
   // 群聊显示: a bubble read as 名字：台词.
-  const text = readingBubbles(element, () => element.innerText.trim())
+  const text = readingBubbles(element, () => withoutReadings(element).trim())
   for (const box of pictures) box.hidden = false
   return text
 }
@@ -4840,7 +5101,7 @@ function renderNode(chat, node, isLastAssistant, depth = 0) {
   // ── What there is to say of it: what needs a hand, on the latest reply, with its button; the rest behind 「状态 4 项」.
   const facts = []
   const fixes = []
-  const onward = again ? { label: t`继续生成`, attrs: busyOff(), onClick: () => continueReply(node.id) } : null
+  const onward = again && !node.cocCheck ? { label: t`继续生成`, attrs: busyOff(), onClick: () => continueReply(node.id) } : null
   const say = (text, detail = '', { act = null, warn = false, quiet = !warn, icon } = {}) =>
     (latest && (act || warn) ? fixes.push({ text, detail, quiet, icon, act }) : facts.push({ text, detail, warn }))
   if (!isUser && node.stateChanges?.length) {
@@ -4857,7 +5118,7 @@ function renderNode(chat, node, isLastAssistant, depth = 0) {
   else if (!isUser && node.truncated) say(t`⚠ 写到输出上限，被截断`, capTitle(node), { act: onward, warn: true })
   else if (!isUser && node.more) facts.push({ text: t`自动续写 ${node.more} 次`, detail: t`模型写到了单次输出的上限，程序从断开的地方自动接着写了 ${node.more} 次，拼成了这一条。常这样的话，在「模型供应商」这个供应商的「高级」里把「最大输出 token」填大，一次写完更省。不想自动接着写，在「设置 → 世界书与状态」里关。` })
   // A reply stopped at a roll has its update and choices still to come, in the turn that settles it.
-  const closed = latest && node.id !== 'root' && !node.compaction && !node.gate && !chat.book
+  const closed = latest && node.id !== 'root' && !node.compaction && !node.gate && !node.cocCheck && !chat.book
   if (closed && missingUpdate(chat, node)) {
     const filling = ui.busy.get(chat.id)?.kind === 'fill'
     say(node.updateUnread ? t`⚠ 变量更新读不出来` : t`⚠ 这轮没写变量更新`, node.updateUnread ? t`这一轮模型写了变量更新块，但格式坏得一条也读不出来，状态没跟着剧情变。「补写变量」让模型重写这一块，正文不动。` : t`这张卡每轮结尾要写 <UpdateVariable> 变量更新块，这一轮模型没写，状态不会跟着剧情变。「补写变量」让模型只补这一块，正文不动。`, {
@@ -4886,7 +5147,7 @@ function renderNode(chat, node, isLastAssistant, depth = 0) {
     })
   }
   const rewrite = closed && chat.asksChoices ? choicesRewrite(chat, node, raw, choices) : null
-  if (rewrite?.missing) say(t`⚠ 这轮没写选项`, t`模型这一轮没有在结尾写行动选项。「补写选项」让模型只写这四项，正文不动。`, { warn: true, act: rewrite })
+  if (rewrite?.missing && !chat.conditionalChoices) say(t`⚠ 这轮没写选项`, t`模型这一轮没有在结尾写行动选项。「补写选项」让模型只写这四项，正文不动。`, { warn: true, act: rewrite })
   if (node.templateErrors?.length) say(t`⚠ ${node.templateErrors.length} 条 EJS 模板出错`, node.templateErrors.join('\n'), { warn: true })
   // 长期记忆: the 记忆簿 entries this round's message brought back (a line of their own, below); the tidy after the latest reply.
   const recalled = !isUser ? chat.path[at - 1]?.recalled : null
@@ -4924,7 +5185,7 @@ function renderNode(chat, node, isLastAssistant, depth = 0) {
     // `now`: in the tap, as 复制…'s entries (iOS 26 refuses a clipboard write once the sheet has slid away).
     copy: !pending && { icon: 'copy', label: t`复制`, now: true, onClick: () => { const button = article()?.querySelector('.act.copy'); if (button) copyMessage(button, node, choices) } },
     copyPart: !isUser && { icon: 'copy', label: t`复制…`, sub: t`全部，或只要正文、状态、选项`, onClick: () => { const box = article(); if (box) copyMenu(box.querySelector('.msg-more') ?? box, box, node, choices) } },
-    onward: again && { icon: 'onward', label: t`继续生成`, sub: t`从停下的地方接着写，成为新的一版`, hint: t`从这条回复停下的地方接着写（写到上限被截断、你停止了、或中途断开时用）。写完是这条回复的新版本，原来那版在 ‹ › 里还能翻到`, busy: true, onClick: () => continueReply(node.id) },
+    onward: again && !node.cocCheck && { icon: 'onward', label: t`继续生成`, sub: t`从停下的地方接着写，成为新的一版`, hint: t`从这条回复停下的地方接着写（写到上限被截断、你停止了、或中途断开时用）。写完是这条回复的新版本，原来那版在 ‹ › 里还能翻到`, busy: true, onClick: () => continueReply(node.id) },
     branch: !isUser && !isLastAssistant && !pending && { icon: 'branch', label: t`从这里分支`, sub: t`就在这段对话里另写一条线`, busy: true, onClick: branchHere },
     fork: !isUser && (node.id !== 'root' || node.compaction) && { icon: 'fork', label: t`分支到新对话`, sub: t`带上到这里的剧情开一个新对话`, hint: t`开一个新对话，只带上到这一条为止的剧情（之后的对话和其他版本都不带），原对话不变`, busy: true, onClick: () => forkChat(node.id) },
     back: !isUser && !isLastAssistant && !pending && { icon: 'back', label: t`回滚到这里`, sub: t`收起之后的对话，随时能恢复`, hint: t`收起之后的对话，状态也回到这一轮；随时可以恢复`, busy: true, onClick: () => rollbackTo(node.id) },
@@ -4947,7 +5208,7 @@ function renderNode(chat, node, isLastAssistant, depth = 0) {
       onClick: () => openHideFloors({ mode: 'keep', keep: chat.path.length - roundStart }),
     },
     export: latest && (node.id !== 'root' || node.compaction) && { icon: 'save', label: t`导出存档`, sub: t`存成文件，以后或换新版卡接着写`, hint: t`把剧情存档、最近几轮原文和变量存成文件，可以在新对话或新版本的角色卡里接着写`, busy: true, onClick: () => exportStory(node) },
-    remove: own && { icon: 'remove', label: t`删除这一条`, sub: t`模型之后不再看到它，变量不回退`, danger: true, busy: true, onClick: () => deleteMessage(node.id) },
+    remove: own && !(node.cocCheck && node.id === chat.path.at(-1)?.id) && { icon: 'remove', label: t`删除这一条`, sub: t`模型之后不再看到它，变量不回退`, danger: true, busy: true, onClick: () => deleteMessage(node.id) },
   }
   const groups = (...lists) => lists.map(list => list.filter(Boolean)).filter(list => list.some(entry => !entry.header)).flat()
   const openMore = event => {
@@ -4978,7 +5239,7 @@ function renderNode(chat, node, isLastAssistant, depth = 0) {
           actButton('right', t`下一个版本`, () => selectNode(node.siblingIds[node.siblingIndex + 1]), busyOff(node.siblingIndex === node.siblingCount - 1)),
         ])
       : null,
-    again ? actButton('redo', t`重新生成`, () => regenerate(node.parent), { text: true, cls: 'lead', ...busyOff() }) : null,
+    again && !node.cocCheck?.result ? actButton('redo', t`重新生成`, () => regenerate(node.parent), { text: true, cls: 'lead', ...busyOff() }) : null,
     entries.branch ? actButton('branch', t`从这里分支`, branchHere, { title: t`从这里分支：就在这段对话里另写一条线`, ...busyOff() }) : null,
     entries.resend ? actButton('resend', t`编辑重发`, resendThis, { ...busyOff() }) : null,
     actButton('copy', t`复制`, event => copyMessage(event.currentTarget, node, choices), { cls: 'copy', title: isUser ? t`复制这条消息的文字` : t`复制这条回复的正文；全部、状态或选项在「⋯」里` }),
@@ -4986,6 +5247,7 @@ function renderNode(chat, node, isLastAssistant, depth = 0) {
     isUser ? null : mediaUi.toolsFor(node),
     hasMore ? actButton('more', t`更多`, openMore, { cls: 'msg-more', 'aria-haspopup': 'menu', 'aria-expanded': 'false' }) : null,
     el('span', { class: 'msg-gap' }),
+    learning.assistant.messageButton(chat, node, { class: 'learning-message-action', iconOnly: true }),
     factsButton(facts),
   ].filter(Boolean)
   const bar = !isUser && isLastAssistant && !cardStatus ? statusFor(chat, node) : null
@@ -5002,6 +5264,7 @@ function renderNode(chat, node, isLastAssistant, depth = 0) {
         el('button', { type: 'button', class: 'btn small', text: node.compaction.editable ? t`查看 / 修改` : t`查看`, onclick: () => openRecap(node) }),
       ])
     : null
+  const coCResult = node.cocResult && cocUI?.coCRollRecord(node.cocResult)
   const group = groupFor(chat)
   // 群聊显示: a reply with lines in it of which none could be told whose (no marks, no good guess) shows as a story.
   if (!isUser && group && node.id !== 'root' && !node.auto && (shown.match(/[「“『]/g)?.length ?? 0) >= 2 && !bubblesIn(shown, group)) {
@@ -5013,6 +5276,28 @@ function renderNode(chat, node, isLastAssistant, depth = 0) {
       group && !isUser ? null : speakerFace(chat, node.role),
       group && !isUser ? null : el('span', { class: 'name', text: name }),
       node.id === 'root' ? el('span', { text: imported ? t`剧情存档` : t`开场` }) : null,
+      node.id === 'root' && !imported && chat.path.length === 1 && !chat.isActorChat && (ui.cardDetails.get(chat.cardId)?.greetingTexts?.length ?? 0) > 1
+        ? (() => {
+            const count = ui.cardDetails.get(chat.cardId).greetingTexts.length
+            const activeIdx = Number.isInteger(chat.greetingIndex) ? chat.greetingIndex : pickedOpening(ui.cardDetails.get(chat.cardId).greetingTexts, node.raw ?? node.text)
+            const select = el('select', {
+              class: 'root-opening-select',
+              'aria-label': t`切换开场白`,
+              disabled: ui.generating,
+              onchange: guard(async event => {
+                const nextIdx = Number(event.target.value)
+                event.target.value = String(activeIdx)
+                const view = await switchChatOpening(chat.id, nextIdx)
+                if (view && stillOpen(chat.id)) {
+                  coverDrawn.picks.set(chat.id, nextIdx)
+                  setChat(view)
+                }
+              }),
+            }, Array.from({ length: count }, (_, idx) => el('option', { value: String(idx), text: t`开场 ${idx + 1}`, selected: idx === activeIdx })))
+            select.value = String(activeIdx)
+            return select
+          })()
+        : null,
       // Seen without hovering (the round's buttons show only then): this round is not sent.
       node.hidden && !isUser ? el('span', { class: 'chip hidden-tag', title: t`这一轮（你的输入和这条回复）不发给模型，只留在对话里`, text: t`已隐藏` }) : null,
     ]),
@@ -5025,14 +5310,22 @@ function renderNode(chat, node, isLastAssistant, depth = 0) {
     isUser && !pending ? regexNotice(chat, node, { own: true }) : null,
     // The message sent, while the reply is written: its pages wait with their scripts off (第十一次复核 Z1, Z5).
     pending && segments(shown).some(part => part.kind === 'html') ? regexNotice(chat, node) ?? el('div', { class: 'regex-notice muted small', text: t`等回复写完，这条消息里的界面才会运行脚本。` }) : null,
-    node.auto ? null : withChoiceNotes(messageBody(shown, () => frameContextNow(chat, node), { answer: !isUser && chat.cardId === DIRECT_CARD, lazy: drawing.lazy && depth > EAGER_FRAMES, group: isUser ? null : group }), choiceNoteOf(chat, { checks, fights })),
+    node.auto ? null : withChoiceNotes(messageBody(shown, () => frameContextNow(chat, node), { answer: !isUser && isDirectAnswer(chat), lazy: drawing.lazy && depth > EAGER_FRAMES, group: isUser ? null : group }), choiceNoteOf(chat, { checks, fights })),
     node.check ? el('div', { class: `roll-record ${node.check.tier}`, text: rules.play?.rollLine(node.check) ?? node.text }) : null,
+    coCResult ? el('div', { class: `roll-record ${coCResult.tier}`, text: coCResult.text }) : null,
     node.battle ? el('div', { class: 'roll-record', text: rules.play?.battleLine(node.battle, rules.book) ?? node.text }) : null,
     isLastAssistant && !isUser ? sheetChanges(chat, node) : null,
     isUser ? null : mediaUi.gallery(chat, node),
     bar,
-    choices.length ? withRewrite(choiceList(el, choices, { onFill: text => pickChoice(text, node), onSend: text => sendChoice(text, node), disabled: ui.generating, noteOf: choiceNoteOf(chat, { checks, fights }) }), rewrite) : null,
+    choices.length ? withRewrite(choiceList(el, choices, { onFill: text => pickChoice(text, node), onSend: text => sendChoice(text, node), disabled: ui.generating, noteOf: choiceNoteOf(chat, { checks, fights }) }), rewrite)
+      : rewrite?.missing && chat.conditionalChoices ? el('button', { type: 'button', class: 'btn small ghost', text: rewrite.label, title: rewrite.hint, ...rewrite.attrs, onclick: rewrite.onClick }) : null,
     isLastAssistant && !isUser && pendingGate(chat) ? gateCard(chat) : null,
+    isLastAssistant && !isUser && chat.coc7 && node.id === chat.path.at(-1)?.id && cocUI
+      ? el('div', { class: 'coc7-current' }, [
+        el('button', { type: 'button', class: 'btn small ghost', text: t`调查员`, onclick: () => openInvestigator(node) }),
+        el('span', { class: 'muted small', text: cocUI.coCResourcesLine(chat, node) }),
+        coCCheckCard(chat, node),
+      ]) : null,
     fixRows(fixes),
     pending ? null : messageBar(buildTools, drawing.lazy && depth > EAGER_FRAMES),
     recalled?.length ? recallLine(node.id, recalled) : null,
@@ -5068,7 +5361,7 @@ function replyDisplay(chat, node, isLastAssistant, depth = 0) {
   const cardStatus = usesStatusPlaceholder(scripts)
   const variables = { local: chat.frameVars ?? {}, global: ui.frameInfo?.chatId === chat.id ? ui.frameInfo.globalVars ?? {} : {} }
   const regexTiming = perf.start('regex')
-  let shown = renderedDisplay(chat, node, displayOf(node, { scripts, names: chat.names, depth, withStatus: isLastAssistant && cardStatus, variables }))
+  let shown = renderedDisplay(chat, node, displayOf(node, { scripts, names: chat.names, depth, withStatus: isLastAssistant && cardStatus, variables, coc7: chat.coc7 }))
   // Regex from the workshop (a 正则集 on the card, the chat's preset): the pages it built or changed run with their
   // scripts off. The pages the same reply shows without it are the trusted ones; any other is its (render.js htmlFrame).
   // Both passes drawn the same way (its templates too: 第四次复核 P4), the second without the workshop's regex.
@@ -5088,7 +5381,7 @@ function replyDisplay(chat, node, isLastAssistant, depth = 0) {
     else frameBlame.delete(node.id)
   } else if (sources.length) {
     const pagesOf = text => new Set(segments(text).filter(part => part.kind === 'html').map(part => part.body))
-    const without = drop => pagesOf(renderedDisplay(chat, node, displayOf(node, { scripts: scriptsFor(chat, { drop: new Set(drop) }), names: chat.names, depth, withStatus: isLastAssistant && cardStatus, variables })))
+    const without = drop => pagesOf(renderedDisplay(chat, node, displayOf(node, { scripts: scriptsFor(chat, { drop: new Set(drop) }), names: chat.names, depth, withStatus: isLastAssistant && cardStatus, variables, coc7: chat.coc7 })))
     const trusted = without(sources.map(source => source.key))
     trustedFrames.set(node.id, trusted)
     // Which of them changed a page: one whose leaving out alone takes a changed page away (all of them when none does
@@ -5115,8 +5408,9 @@ function replyDisplay(chat, node, isLastAssistant, depth = 0) {
     // A display regex turned the named block into something else: its choices from the reply as written.
     else choices = choicesByName(raw, choiceNames)
   }
+  if (node.cocCheck) choices = []
   // A choice with a roll shows as its words; what it rolls is looked up by them.
-  const play = isLastAssistant && !isUser ? rules.play : null
+  const play = isLastAssistant && !isUser && !chat.coc7 ? rules.play : null
   if (play) choices = choices.map(text => play.parseChoice(text).text)
   // The choices a sent text is matched against: those shown, or those a preset's display regex drew in a page of its own.
   const picks = play && !choices.length ? otherChoices(raw, choiceNames).choices.map(text => play.parseChoice(text).text) : choices
@@ -5138,6 +5432,7 @@ function redrawMessage(nodeId) {
   if (!old) return
   const lastAssistant = [...chat.path].reverse().find(n => n.role === 'assistant')
   patchKeepingFrames(old, renderNode(chat, chat.path[index], chat.path[index] === lastAssistant, chat.path.length - 1 - index))
+  learning.subtitles.scan(old)
 }
 
 // A frame that is moved or taken out of the page starts again (its card loses what it was doing), so the
@@ -5273,6 +5568,43 @@ const coverWatch = globalThis.IntersectionObserver ? new IntersectionObserver(en
   for (const entry of entries) entry.target.classList.toggle('offstage', !entry.isIntersecting)
 }) : null
 
+async function creationPictures(cardId) {
+  if (!cardId) return null
+  const result = await api(`/api/cards/${cardId}/creation/pictures?data=1`).catch(() => null)
+  return result?.images ?? null
+}
+
+async function switchChatOpening(chatId, index, text, context = null) {
+  const opening = typeof text === 'string' ? { index, text, by: writersBody(context) } : { index }
+  try {
+    return await api(`/api/chats/${chatId}/opening`, { method: 'POST', body: opening })
+  } catch (error) {
+    if (error.status === 409 && error.creationRequired && error.creation) {
+      const chat = ui.chat?.id === chatId ? ui.chat : null
+      let pc = chat?.playerActorId ? (actorsUi.getActors().find(a => a.id === chat.playerActorId) ?? null) : null
+      if (chat?.playerActorId && !pc) {
+        const list = await actorsUi.refresh().catch(() => [])
+        pc = list.find(a => a.id === chat.playerActorId) ?? null
+      }
+      const card = ui.cardDetails.get(chat?.cardId) ?? null
+      const pictures = await creationPictures(chat?.cardId)
+      return openCreationDialog({
+        dialog: $('creation-dialog'),
+        el,
+        creation: error.creation,
+        cardName: card?.name ?? '',
+        greetingIndex: index,
+        greetingCount: card?.greetingTexts?.length ?? 1,
+        playerActor: pc,
+        pictures,
+        initialAnswers: chat?.creation?.answers ?? null,
+        onSubmit: ({ answers }) => api(`/api/chats/${chatId}/opening`, { method: 'POST', body: { ...opening, creation: answers } }),
+      })
+    }
+    throw error
+  }
+}
+
 /** The cover above a chat's opening, or null (the card has none, or the chat no longer starts at its opening). */
 function coverFor(chat) {
   const card = ui.cardDetails.get(chat.cardId)
@@ -5300,14 +5632,15 @@ function coverFor(chat) {
       foldable: true,
       onFold: folded => coverDrawn.folds.set(chat.id, folded),
       onPick: guard(async index => {
-        const view = await api(`/api/chats/${chat.id}/opening`, { method: 'POST', body: { index } })
+        const view = await switchChatOpening(chat.id, index)
+        if (!view) return
         coverDrawn.picks.set(chat.id, index)
         if (stillOpen(chat.id)) setChat(view)
       }),
     })
     coverWatch?.observe(coverDrawn.page.node)
   }
-  coverDrawn.page.mark(coverDrawn.picks.get(chat.id) ?? pickedOpening(openings, root.raw ?? root.text))
+  coverDrawn.page.mark(coverDrawn.picks.get(chat.id) ?? (Number.isInteger(chat.greetingIndex) ? chat.greetingIndex : pickedOpening(openings, root.raw ?? root.text)))
   // Once the story has begun the cover is one line at the top, till it is opened by hand (and as it was left after).
   coverDrawn.page.fold(coverDrawn.folds.get(chat.id) ?? chat.path.length > 1)
   return coverDrawn.page.node
@@ -5528,7 +5861,6 @@ function frameContextFor(chat, node) {
   }
 }
 
-/** The books a chat's card frames see by name, the app's global variables and the player's description. */
 /** 卡的画风 (plans/37): the open chat's card has more than one (its frame-info lists them). */
 const hasArtStyles = chat => (ui.frameInfo?.chatId === chat?.id ? ui.frameInfo.assets?.artStyles?.styles?.length ?? 0 : 0) > 1
 
@@ -5546,12 +5878,14 @@ async function artStyleSaved(chatId) {
   vnUi.artStyleChanged(chatId)
 }
 
-async function loadFrameInfo(chatId) {
+/** The books a chat's card frames see by name, the app's global variables and the player's description. */
+async function loadFrameInfo(chatId, { seq = navSeq, apply = true } = {}) {
   // Asked once per chat, even when it fails: frames then see no book names.
-  ui.frameInfo = { chatId }
+  const fallback = { chatId }
   const info = await api(`/api/chats/${chatId}/frame-info`).catch(() => null)
-  if (info && ui.frameInfo.chatId === chatId) ui.frameInfo = { ...info, chatId }
-  return ui.frameInfo
+  const resolved = info ? { ...info, chatId } : fallback
+  if (apply && isNavCurrent(seq) && ui.chat?.id === chatId) ui.frameInfo = resolved
+  return resolved
 }
 
 function setDraft(text, focus = true, how = {}) {
@@ -6832,6 +7166,7 @@ async function streamFrameGeneration(chatId, body, signal, onDelta) {
 
 function branchFrom(parentId, label) {
   ui.branchFrom = { parentId, label }
+  voiceConversation.sync()
   renderBranchNote()
   $('input').focus()
 }
@@ -6842,12 +7177,17 @@ function renderBranchNote() {
   const note = $('branch-note')
   if (!ui.branchFrom) { note.hidden = true; return }
   note.hidden = false
-  note.replaceChildren(el('span', { text: ui.branchFrom.label }), el('button', { type: 'button', text: t`取消`, onclick: () => { ui.branchFrom = null; renderBranchNote() } }))
+  note.replaceChildren(el('span', { text: ui.branchFrom.label }), el('button', { type: 'button', text: t`取消`, onclick: () => { ui.branchFrom = null; voiceConversation.sync(); renderBranchNote() } }))
 }
 
 const selectNode = guard(async nodeId => {
   const back = rememberPlace()
-  setChat(await api(`/api/chats/${ui.chat.id}/select`, { method: 'POST', body: { nodeId } }))
+  const chatId = ui.chat.id
+  if (voiceConversation.realtime()) await voiceConversation.finishRealtime()
+  if (!stillOpen(chatId)) return
+  const view = await api(`/api/chats/${chatId}/select`, { method: 'POST', body: { nodeId } })
+  if (!stillOpen(chatId)) return
+  setChat(view)
   messageEvent(TAVERN_EVENTS.MESSAGE_SWIPED, nodeId)
   // Swiping keeps the reader where they were and fades the new version in.
   back()
@@ -6855,8 +7195,13 @@ const selectNode = guard(async nodeId => {
 })
 
 const rollbackTo = guard(async nodeId => {
+  const chatId = ui.chat.id
+  if (voiceConversation.realtime()) await voiceConversation.finishRealtime()
+  if (!stillOpen(chatId)) return
   ui.branchFrom = null
-  setChat(await api(`/api/chats/${ui.chat.id}/rollback`, { method: 'POST', body: { nodeId } }))
+  const view = await api(`/api/chats/${chatId}/rollback`, { method: 'POST', body: { nodeId } })
+  if (!stillOpen(chatId)) return
+  setChat(view)
   messageEvent(TAVERN_EVENTS.MESSAGE_DELETED, nodeId)
   toast(t`已回滚，收起了 ${ui.chat.folded} 轮`)
 })
@@ -6963,7 +7308,9 @@ function renderMemory() {
   const on = Boolean(view.settings?.enabled)
   $('memory-on').checked = on
   if (!on) meta.push(t`长期记忆没开：勾上面的「打开长期记忆」后，压缩上下文时会记下记忆簿，之后提到时想起来`)
-  meta.push(view.entries.length ? t`共 ${view.entries.length} 条` : t`还没有条目`)
+  if (view.entries.length) meta.push(t`记忆簿 ${view.entries.length} 条`)
+  if (view.experiences?.length) meta.push(t`本分支记录 ${view.experiences.length} 条`)
+  if (!view.entries.length && !view.experiences?.length) meta.push(t`还没有条目`)
   if (view.turns) meta.push(t`${by[view.by] ?? ''}记到第 ${view.turns} 轮`)
   meta.push(view.compactedTurns ? t`最近一次压缩到第 ${view.compactedTurns} 轮：那之前的条目，提到时会想起来` : t`还没压缩过：原文都在上下文里，条目先只记不发`)
   $('memory-meta').textContent = meta.join(' · ')
@@ -6982,8 +7329,20 @@ function renderMemory() {
     if (!entries.length && !adding.length) return null
     return el('section', { class: 'memory-group' }, [el('h3', { text: `${kinds[kind]} · ${entries.length}` }), ...adding, ...entries.map(memoryCard)])
   })
-  const empty = !view.entries.length && memoryUi.editing !== 'new' ? el('p', { class: 'muted small', text: t`压缩上下文之后，这里会列出模型记下的人物、事件、物品与地点、约定与伏笔。也可以自己新增。` }) : null
-  $('memory-list').replaceChildren(...[empty, ...groups].filter(Boolean))
+  const empty = !view.entries.length && !view.experiences?.length && memoryUi.editing !== 'new' ? el('p', { class: 'muted small', text: t`人物约定和重要经历会随回复记在这里。整理或压缩后还可以查看记忆簿。` }) : null
+  const rows = view.experiences ?? []
+  const journal = rows.length ? el('details', { class: 'memory-group' }, [
+    el('summary', { text: t`本分支的人物与故事记录 · ${rows.length}` }),
+    ...rows.slice().reverse().map(row => el('article', { class: 'memory-entry' }, [
+      el('div', { class: 'memory-head' }, [
+        el('strong', { text: row.people.join(t`、`) || t`故事` }),
+        el('span', { class: 'chip quiet', text: [row.basis, row.kind, row.state].join(' · ') }),
+        el('button', { type: 'button', class: 'btn small ghost', text: t`第 ${row.turn} 轮`, onclick: () => jumpToTurn(row.sourceId) }),
+      ]),
+      el('p', { text: row.note }),
+    ])),
+  ]) : null
+  $('memory-list').replaceChildren(...[journal, rows.length ? null : empty, ...groups].filter(Boolean))
 }
 
 function memoryCard(entry) {
@@ -7195,7 +7554,7 @@ function choicesRewrite(chat, node, raw, choices) {
   const rewriting = ui.busy.get(chat.id)?.kind === 'choices'
   return {
     missing: !own,
-    label: rewriting ? t`重写中…` : own ? t`换一组选项` : t`补写选项`,
+    label: rewriting ? t`正在写选项…` : own ? t`换一组选项` : chat.conditionalChoices ? t`看看行动选项` : t`补写选项`,
     hint: t`只重写这一轮结尾的四个行动选项，正文不动。用写这条回复的模型，读的是和下一轮一样的上下文（命中缓存）`,
     attrs: busyOff(),
     onClick: () => rewriteChoices(node.id),
@@ -7217,7 +7576,7 @@ async function rewriteChoices(nodeId) {
   ui.busy.set(chatId, { kind: 'choices' })
   renderChat()
   renderChats()
-  toast(t`正在重写选项……`, 120000)
+  toast(t`正在写行动选项……`, 120000)
   try {
     const view = await api(`/api/chats/${chatId}/nodes/${nodeId}/rewrite-choices`, { method: 'POST', body: {} })
     ui.busy.delete(chatId)
@@ -7727,7 +8086,7 @@ async function exportParts(chat) {
       if (currentLook().speakers) for (const speaker of sheet.querySelectorAll('.speaker[data-name]')) speaker.textContent = t`${speaker.dataset.name}：`
       for (const { node, display, article } of batch) {
         // 直连对话: the reply's own Markdown, not what it draws.
-        const own = node.auto ? [] : chat.cardId === DIRECT_CARD ? [{ kind: 'story', text: async () => display.shown }] : messageParts(article, node, display.choices)
+        const own = node.auto ? [] : isDirectAnswer(chat) ? [{ kind: 'story', text: async () => display.shown }] : messageParts(article, node, display.choices)
         const parts = [...own, ...rolls(node)]
         out.set(node.id, await Promise.all(parts.map(async part => ({ kind: part.kind, text: await part.text() }))))
       }
@@ -7913,6 +8272,9 @@ function tipId() {
 async function generate(endpoint, body, echoUserText, outcome = null, options = {}) {
   const recorded = perf.begin('reply', ui.chat.title)
   try {
+    if (endpoint === 'turn' && voiceConversation.active() && mediaUi.settings()?.voiceConversationMode !== 'realtime') {
+      body = { ...body, voiceTurn: true }
+    }
     return await writeTurn(endpoint, body, echoUserText, outcome, options)
   } finally {
     recorded({ messages: ui.chat?.path.length })
@@ -8120,7 +8482,7 @@ async function writeTurn(endpoint, body, echoUserText, outcome, { prefix = '', h
       broadcastEvent(TAVERN_EVENTS.MESSAGE_RECEIVED, received, 'normal')
       broadcastEvent(TAVERN_EVENTS.CHARACTER_MESSAGE_RENDERED, received)
       // Drawing and reading aloud wait for a whole reply.
-      if (!cutShort && !upstream) mediaUi.afterTurn(finishedNode, vnUi.turnFlags(finished.cardId))
+      if (!cutShort && !upstream) mediaUi.afterTurn(finishedNode, vnUi.turnFlags(finished.cardId), voiceConversation.active())
       remindCompaction(finished)
       if (brokeOff) toast(brokeOff, 12000, { log: true })
       // What the card's own scripts said this turn (their toastr), as a frame's toasts show.
@@ -8131,7 +8493,10 @@ async function writeTurn(endpoint, body, echoUserText, outcome, { prefix = '', h
     await refreshChats()
     return true
   }
-  if (viewing()) renderChat()
+  if (viewing()) {
+    if (failure?.searchDisabled) ui.chat = { ...ui.chat, webSearch: false }
+    renderChat()
+  }
   renderChats()
   if (failure && failure.status !== 499) {
     // Too long for the model: compact, and send the same words again (they wait in the input box).
@@ -8151,32 +8516,51 @@ async function writeTurn(endpoint, body, echoUserText, outcome, { prefix = '', h
 // Typed in the input box alone, as in SillyTavern: 继续生成 instead of a message.
 const CONTINUE_COMMAND = /^\/(?:continue|继续)$/i // i18n-ignore: a command
 
-const send = guard(async () => {
+let switchingToText = false
+const send = guard(async (spoken = null) => {
   const by = [...new Set([nextSendBy, ...draftWritersNow()].flat().filter(Boolean))]
   nextSendBy = null
   const input = $('input')
-  const text = input.value.trim() || (canDirect() && ui.directFiles.length ? t`请看附上的文件。` : '')
-  if (!text || ui.generating || (!ui.chat && !canDirect())) return
-  // A command a plugin the player has not trusted put in the box is not run; the box keeps it (第十三次复核 R1, R2).
-  if (ui.chat && (CONTINUE_COMMAND.test(text) || playerCommand(text)) && heldDraftWriters(by).length) {
-    sayDraftHeld(heldDraftWriters(by))
-    return
+  const voice = spoken !== null
+  const text = spoken ?? (input.value.trim() || (canDirect() && ui.directFiles.length ? t`请看附上的文件。` : ''))
+  if (!text || ui.generating || coCCheckAtTip(ui.chat) || (!ui.chat && !canDirect())) return
+  if (switchingToText) return
+  if (!voice && voiceConversation.realtime()) {
+    const chatId = ui.chat.id
+    const draft = input.value
+    switchingToText = true
+    try {
+      if (!await voiceConversation.finishRealtime() || !stillOpen(chatId) || input.value !== draft || ui.generating) return
+    } finally {
+      switchingToText = false
+    }
   }
-  // A lone /continue a trusted plugin put there asks the model again: only as one that declared 自己发送 (针对性复核 G2).
-  if (ui.chat && CONTINUE_COMMAND.test(text) && by.length) writersNeed({ card: ui.chat.cardId, writers: by }, 'send')
-  // Sent: who wrote it goes with it, and the box starts over (AA6). Back in the box if it fails, still theirs.
-  draftWriters.clear()
-  renderDraftWriters()
+  if (voice) {
+    // Speech does not consume a separate text draft or its plugin ownership.
+    by.length = 0
+  } else {
+    for (const writer of draftWritersNow()) if (!by.includes(writer)) by.push(writer)
+    // A command a plugin the player has not trusted put in the box is not run; the box keeps it (第十三次复核 R1, R2).
+    if (ui.chat && (CONTINUE_COMMAND.test(text) || playerCommand(text)) && heldDraftWriters(by).length) {
+      sayDraftHeld(heldDraftWriters(by))
+      return
+    }
+    // A lone /continue a trusted plugin put there asks the model again: only as one that declared 自己发送 (针对性复核 G2).
+    if (ui.chat && CONTINUE_COMMAND.test(text) && by.length) writersNeed({ card: ui.chat.cardId, writers: by }, 'send')
+    // Sent: who wrote it goes with it, and the box starts over (AA6). Back in the box if it fails, still theirs.
+    draftWriters.clear()
+    renderDraftWriters()
+  }
   const keepWriters = () => {
     for (const one of by) draftWriters.add(one)
     renderDraftWriters()
   }
-  if (ui.chat && CONTINUE_COMMAND.test(text)) {
+  if (!voice && ui.chat && CONTINUE_COMMAND.test(text)) {
     input.value = ''
     fitInput()
     return continueLatest()
   }
-  if (ui.chat && playerCommand(text)) {
+  if (!voice && ui.chat && playerCommand(text)) {
     input.value = ''
     fitInput()
     try {
@@ -8195,17 +8579,19 @@ const send = guard(async () => {
   if (!ui.chat) await openDirectChat()
   if (!ui.chat) return
   // 直连对话: the files go with this message, and come back to the box if it fails.
-  const files = ui.chat.cardId === DIRECT_CARD ? ui.directFiles : []
-  ui.directFiles = []
-  ui.directReading = ''
+  const files = !voice && isDirectAnswer(ui.chat) ? ui.directFiles : []
+  if (!voice) {
+    ui.directFiles = []
+    ui.directReading = ''
+    input.value = ''
+    fitInput()
+  }
   // Sent from an earlier place (编辑重发, 从这里分支): done with once sent, back if the turn fails.
   const branch = ui.branchFrom
   const parentId = branch?.parentId ?? tipId()
   const after = branch && parentId !== tipId() ? parentId : null
   ui.branchFrom = null
   renderBranchNote()
-  input.value = ''
-  fitInput()
   const chatId = ui.chat.id
   const said = choiceWords(text, parentId)
   const fight = fightOfChoice(said, parentId)
@@ -8222,7 +8608,7 @@ const send = guard(async () => {
   // None of the choices: the player's own action, for the model to weigh against what they have.
   const own = Boolean(rulesRunning()) && !check && !onlyChoices(said, listed?.picks)
   const game = check || ops.length || safe || own ? { game: { check, ops, safe, own } } : {}
-  const ok = await generate('turn', { parentId, input: said, marks: vnUi.marks(ui.chat), ...game, ...(files.length ? { files } : {}), ...(by.length ? { by } : {}) }, said, roll ? rules.play.rollOutcome(roll, rules.book) : null, { after })
+  const ok = await generate('turn', { parentId, input: said, ...vnUi.turnFormat(ui.chat), ...game, ...(files.length ? { files } : {}), ...(by.length ? { by } : {}) }, said, roll ? rules.play.rollOutcome(roll, rules.book) : null, { after })
   if (ok && after) toast(t`原来那一版收在这条消息的 ‹ › 里，点一下就能切回`)
   // Keep the draft so nothing is lost, unless you have moved on to another chat or typed anew.
   if (!ok && ui.chat?.id === chatId && !input.value.trim()) {
@@ -8513,19 +8899,93 @@ const saveState = guard(async () => {
 // ─── Settings ───────────────────────────────────────────────────────────
 // The providers the settings menu shows (模型供应商's row): kept current when the providers window changes them.
 const settingsProviders = []
+let refreshDefaultModelPicker, refreshHelperModelPicker
+let pendingModelEfforts = { chat: {}, helper: {} }
+
+function renderHubModelPicker(select, label, effortId, refresh) {
+  const host = $(effortId)
+  const role = select.name === 'model' ? 'chat' : 'helper'
+  const render = () => {
+    refresh()
+    const ref = select.value
+    const info = ui.models.find(model => model.id === ref)
+    const efforts = info?.reasoningEfforts ?? []
+    host.hidden = !ref
+    host.replaceChildren()
+    if (host.hidden) return
+    const saved = pendingModelEfforts[role][ref] ?? savedModelEffort(ui.settings, role, ref)
+    const effort = el('select', { name: effortId, 'aria-label': label + ' · ' + t`思考强度`, disabled: !efforts.length }, [
+      el('option', { value: '', text: t`跟随模型默认` }),
+      ...efforts.map(value => el('option', { value, text: value })),
+    ])
+    effort.value = efforts.includes(saved) ? saved : ''
+    effort.onchange = () => { pendingModelEfforts[role][ref] = effort.value }
+    host.append(el('label', { class: 'codex-effort-field' }, [t`思考强度`, effort]))
+  }
+  select.onchange = render
+  render()
+}
+
+function writingLanguage(form) {
+  return form.writingLanguageChoice.value === 'custom' ? form.language.value.trim() : form.writingLanguageChoice.value
+}
+
+function fillWritingLanguage(form) {
+  const language = ui.settings.language || zh`简体中文`
+  const select = form.writingLanguageChoice
+  const preset = Array.from(select.options).some(option => option.value !== 'custom' && option.value === language)
+  select.value = preset ? language : 'custom'
+  form.language.value = preset ? '' : language
+  const toggleCustom = () => {
+    const custom = select.value === 'custom'
+    $('custom-writing-language').hidden = !custom
+    form.language.required = custom
+  }
+  select.onchange = toggleCustom
+  toggleCustom()
+}
+
+function renderChatWritingLanguage() {
+  $('current-writing-language').hidden = !ui.chat
+  const summary = $('current-writing-language-summary')
+  const plan = ui.chat && learning.readingLanguages()
+  const labels = { zh: t`简体中文`, ja: t`日语`, en: t`英语`, dialogue: t`跟随对白` }
+  const showLanguage = value => labels[value] ?? t`跟随故事设定`
+  summary.textContent = plan ? t`本局 · 对白 ${showLanguage(plan.dialogue)} · 旁白 ${showLanguage(plan.narration)}` : t`本局语言方案`
+}
+
+function fillDefaultReplyPace(form) {
+  const pace = ui.settings.defaultReplyPace
+  form.replyPaceMode.value = pace?.mode ?? ''
+  form.replyPaceScene.value = pace?.scene ?? 'auto'
+  form.replyPaceLength.value = pace?.length ?? (Number(form.replyLength.value) || 150)
+  const renderFields = () => {
+    const mode = form.replyPaceMode.value
+    $('reply-pace-global-legacy').hidden = Boolean(mode)
+    $('reply-pace-global-scene').hidden = mode !== 'smart'
+    $('reply-pace-global-fixed').hidden = mode !== 'fixed'
+    form.replyPaceLength.required = mode === 'fixed'
+  }
+  form.replyPaceMode.onchange = renderFields
+  renderFields()
+}
 
 const openSettings = guard(async () => {
-  settingsMenu = settingsMenu ?? (createMenu({ dialog: $('settings-dialog'), form: $('settings-form'), el, title: t`设置` }))
+  if (!settingsMenu) settingsMenu = createMenu({ dialog: $('settings-dialog'), form: $('settings-form'), el, title: t`设置`, sidebar: true })
   await loadPersonas()
   ;[ui.settings, ui.personas, ui.styles, ui.books] = await Promise.all([api('/api/settings'), personas && api('/api/personas'), personas && api('/api/styles'), api('/api/worldbooks')])
   ui.persona = personas ? personas.defaultOf(ui.personas) : await api('/api/persona').catch(() => null)
   if (!ui.models.length) await loadModels()
   const form = $('settings-form')
   $('settings-model').replaceChildren(...modelOptions(ui.defaultModel))
+  $('settings-local-text').hidden = !Array.from($('settings-model').options).some(option => /^local-(codex|antigravity)\//.test(option.value))
   for (const key of ['model', 'thinking', 'effort', 'language', 'scanDepth', 'reinjectAfter', 'stateRefreshEvery', 'dynamicStrip', 'worldRecursion', 'replyLength', 'listen']) {
     form[key].value = ui.settings[key] ?? (key === 'listen' ? 'local' : '')
   }
-  showDefaultAsHint(form.language, zh`简体中文`, t`简体中文`)
+  fillWritingLanguage(form)
+  renderChatWritingLanguage()
+  $('open-chat-language').onclick = () => learning.openHub('language')
+  fillDefaultReplyPace(form)
   fillCompaction(form)
   fillMemory(form)
   renderAccess(await api('/api/access').catch(() => null))
@@ -8533,7 +8993,7 @@ const openSettings = guard(async () => {
   fillProxy(form, ui.settings.proxy, await api('/api/network').catch(() => null))
   form.showReasoning.checked = ui.settings.showReasoning === true
   form.autoFillUpdate.checked = ui.settings.autoFillUpdate !== false
-  form.autoFillChoices.checked = ui.settings.autoFillChoices !== false
+  form.autoFillChoices.value = ui.settings.autoFillChoices === true ? 'on' : ui.settings.autoFillChoices === false ? 'off' : 'preset'
   form.autoContinue.checked = ui.settings.autoContinue !== false
   form.statePresent.checked = ui.settings.statePresent !== false
   form.replyToTop.checked = ui.settings.replyToTop !== false
@@ -8550,9 +9010,32 @@ const openSettings = guard(async () => {
   const card = ui.cards.find(c => c.id === ui.cardId)
   renderBookOptions(card)
   renderCardPicks(card)
-  const [providers, presets] = await Promise.all([api('/api/providers').catch(() => null), api('/api/presets').catch(() => []), updateUi.load()])
+  const [providers, presets, mediaView, voiceInfo] = await Promise.all([
+    api('/api/providers').catch(() => null),
+    api('/api/presets').catch(() => []),
+    api('/api/media/settings').catch(() => null),
+    api('/api/media/voices').catch(() => null),
+    updateUi.load(),
+  ])
   settingsMenu.start()
   settingsProviders.splice(0, Infinity, ...(providers?.providers ?? []))
+  pendingModelEfforts = { chat: {}, helper: {} }
+  const previousModel = ui.settings.model
+  const previousHelper = mediaView?.media?.helperModel
+  for (const [role, ref] of [['chat', previousModel], ['helper', previousHelper]]) {
+    const previousEffort = hydrogenEffort(ref)
+    if (previousEffort) pendingModelEfforts[role][modelEffortRef(ref)] = previousEffort
+  }
+  form.model.value = modelEffortRef(form.model.value) || ui.defaultModel || ui.models[0]?.id || ''
+  if (!refreshDefaultModelPicker) {
+    const bind = createModelPicker(el)
+    refreshDefaultModelPicker = bind(form.model, t`选择默认模型`)
+    refreshHelperModelPicker = bind(form.hubHelperModel, t`选择辅助模型`)
+  }
+  fillModelHub(form, { mediaView, voiceInfo, providers: settingsProviders })
+  renderHubModelPicker(form.model, t`默认模型`, 'settings-codex-effort', refreshDefaultModelPicker)
+  if (!fillLocalEmbedding) fillLocalEmbedding = bindLocalEmbedding(form)
+  fillLocalEmbedding(ui.settings.localEmbedding)
   layOutSettings({ form, card, providers: settingsProviders, presets })
   $('settings-dialog').showModal()
   // It opens on the search box: a phone's keyboard stays down until that is tapped.
@@ -8566,27 +9049,63 @@ const openSettings = guard(async () => {
  */
 function renderBookOptions(card, ticked = new Set(card?.worldbookIds ?? [])) {
   const options = $('book-options')
-  if (!card) return options.replaceChildren(document.createTextNode(t`先选择一张角色卡`))
-  options.replaceChildren(
-    cardBookLine(card),
-    ...(ui.books.length
-      ? ui.books.map(book =>
-        el('label', { class: book.global ? 'global' : '' }, [
-          // A global book applies to every card: ticked and fixed here. Whether this card
-          // has it mounted as well is kept (the hidden box), for when it stops being global.
-          book.global
-            ? el('input', { type: 'checkbox', checked: true, disabled: true, 'aria-label': t`${book.name}（全局）` })
-            : el('input', { type: 'checkbox', name: 'book', value: book.id, checked: ticked.has(book.id), 'aria-label': book.name }),
-          book.global ? el('input', { type: 'checkbox', name: 'book', value: book.id, checked: ticked.has(book.id), hidden: true }) : null,
-          el('span', { class: 'book-text' }, [
-            el('span', { class: 'book-name', text: book.name }),
-            el('span', { class: 'book-count', text: bookCount({ entries: book.entries, enabled: book.enabled, constant: book.constant }) }),
-          ]),
-          book.global ? el('span', { class: 'card-book-on', title: t`全局世界书：每张卡的对话都用。在世界书窗口这本的「书的设置」里关掉。`, text: t`全局` }) : null,
-          bookEntriesButton(book.id),
-        ]))
-      : [el('p', { class: 'book-none', text: t`还没有导入独立世界书。想给这张卡多挂一本，先用「导入角色卡、世界书或预设」导入世界书 JSON。` })]),
-  )
+  if (!card) return options.replaceChildren(document.createTextNode(t`先选择一个故事`))
+  options.replaceChildren(cardBookLine(card), ...bookMountRows(ui.books, ticked, bookEntriesButton))
+}
+
+function bookMountRows(books, ticked, entriesButton) {
+  if (!books.length) return [el('p', { class: 'book-none', text: t`还没有导入独立世界书。想给这个故事多挂一本，先用「导入故事、世界书或预设」导入世界书 JSON。` })]
+  return books.map(book => el('label', { class: book.global ? 'global' : '' }, [
+    // Keep an explicit mount on a global book for when it stops being global.
+    book.global
+      ? el('input', { type: 'checkbox', checked: true, disabled: true, 'aria-label': t`${book.name}（全局）` })
+      : el('input', { type: 'checkbox', name: 'book', value: book.id, checked: ticked.has(book.id), 'aria-label': book.name }),
+    book.global ? el('input', { type: 'checkbox', name: 'book', value: book.id, checked: ticked.has(book.id), hidden: true }) : null,
+    el('span', { class: 'book-text' }, [
+      el('span', { class: 'book-name', text: book.name }),
+      el('span', { class: 'book-count', text: bookCount({ entries: book.entries, enabled: book.enabled, constant: book.constant }) }),
+    ]),
+    book.global ? el('span', { class: 'card-book-on', title: t`全局世界书：每张卡的对话都用。在世界书窗口这本的「书的设置」里关掉。`, text: t`全局` }) : null,
+    entriesButton?.(book.id),
+  ]))
+}
+
+async function openCardBookMounts(card, onSaved) {
+  ui.books = await api('/api/worldbooks')
+  const before = new Set(card.worldbookIds)
+  const available = new Set(ui.books.map(book => book.id))
+  const list = el('div', { class: 'book-options' }, bookMountRows(ui.books, before))
+  const cancel = el('button', { type: 'button', class: 'btn ghost', text: t`取消`, onclick: () => dialog.close() })
+  const save = el('button', { type: 'submit', class: 'btn primary', text: t`保存`, disabled: !available.size })
+  const form = el('form', { onsubmit: guard(async event => {
+    event.preventDefault()
+    if (save.disabled) return
+    const ids = [...list.querySelectorAll('input[name="book"]:checked')].map(input => input.value)
+    ids.push(...[...before].filter(id => !available.has(id)))
+    if (ids.length === before.size && ids.every(id => before.has(id))) return dialog.close()
+    save.disabled = cancel.disabled = true
+    try {
+      const chatId = ui.chat?.cardId === card.id ? ui.chat.id : undefined
+      const saved = await api(`/api/cards/${card.id}/worldbooks`, { method: 'PUT', body: { ids, chatId } })
+      dialog.close()
+      onSaved(saved.worldbookIds)
+      await refreshCards()
+      if (chatId && ui.chat?.id === chatId) await offerMountRebuild(saved.prefixChange)
+      toast(t`已保存`)
+    } finally {
+      save.disabled = cancel.disabled = false
+    }
+  }) }, [list, el('div', { class: 'row end' }, [cancel, save])])
+  const dialog = el('dialog', { class: 'dialog', 'aria-labelledby': 'card-book-mounts-title', oncancel: event => {
+    if (cancel.disabled) event.preventDefault()
+  } }, [
+    el('h2', { id: 'card-book-mounts-title', text: t`挂载的世界书` }),
+    el('p', { class: 'hint', text: card.name }),
+    form,
+  ])
+  document.body.append(dialog)
+  dialog.addEventListener('close', () => dialog.remove(), { once: true })
+  dialog.showModal()
 }
 
 // 你的角色 / 文风 (web/personas.js), loaded with 设置: a server started before those files existed answers 404
@@ -8648,7 +9167,7 @@ const pickLabel = (kind, item) => (kind === 'persona' ? personas.personaName(ite
  */
 function renderCardPicks(card) {
   const box = $('card-picks')
-  if (!card) return box.replaceChildren(document.createTextNode(t`先选择一张角色卡`))
+  if (!card) return box.replaceChildren(document.createTextNode(t`先选择一个故事`))
   if (!ui.personas) return box.replaceChildren(document.createTextNode(personasMissing().message))
   const choice = (kind, name, list, title) => {
     const select = el('select', { name, 'aria-label': title }, [
@@ -8706,10 +9225,10 @@ const tickedBooks = () => [...$('book-options').querySelectorAll('input[name="bo
  * The 世界书 window on every imported book (the card list's 世界书, 设置 → 管理世界书), with the chosen card's own
  * book among them and what that card uses marked; with no card chosen, the imported books alone.
  */
-const openBookManager = guard(async () => {
+const openBookManager = guard(async (select = null) => {
   ui.books = await api('/api/worldbooks')
   const card = ui.cards.find(c => c.id === ui.cardId) ?? null
-  await booksUi.open({ card, books: ui.books, mounted: card?.worldbookIds ?? [] })
+  await booksUi.open({ card, books: ui.books, mounted: card?.worldbookIds ?? [], ...(select ? { select } : {}) })
 })
 
 function openBookEntries(id) {
@@ -8720,6 +9239,7 @@ function openBookEntries(id) {
 // they are taken out of the form once, then placed by every layout.
 let settingsMenu = null
 let settingsPages = null
+let fillLocalEmbedding = null
 
 /** 你的角色 / 文风 in the settings menu: the default, how many, and how many cards picked one. */
 function listSummary(kind, list) {
@@ -8831,19 +9351,31 @@ function windowItems(card) {
     place: t`预设 · ${name}`,
     text: `${field.hint} ${field.values.map(([, label]) => label).join(' ')}`,
     go: () => {
+      settingsMenu.selectCategory('write')
       presetsUi.open(id)
       markWords(field.label)
     },
   }))
-  const media = (title, section, text) => ({ title, group: t`配图与朗读`, place: '', text, go: () => mediaUi.openSettings(section) })
+  const media = (title, section, text = '', { panel, mark = false } = {}) => ({
+    title, group: t`配图与朗读`, place: '', text,
+    go: async () => {
+      settingsMenu.selectCategory('media')
+      await mediaUi.openSettings(section, { panel })
+      if (mark) markWords(title)
+    },
+  })
   return [
     ...preset(basic, '', t`基础预设`),
     ...preset(fieldsOf(VN_ID), VN_ID, t`视觉小说预设`),
     media(t`画图方式`, 'image', t`NovelAI ComfyUI SD WebUI Gemini 出图 生图 中转 接口地址`),
+    media(t`画幅`, 'image', '', { mark: true }),
+    media(t`新回复自动配图`, null, '', { panel: 'image', mark: true }),
     media(t`配图提示词`, 'prompt', t`辅助模型 提示词`),
     media(t`我的画风`, 'style-library', t`画师串 画风 默认画风 所有卡`),
     { title: t`图库`, group: t`配图与朗读`, place: '', text: t`所有图片 CG 立绘 背景 配图 批量导出 打包下载`, go: () => openGallery() },
     media(t`朗读来源`, 'voice', t`TTS 音色 Fish MiniMax 配音`),
+    media(t`新回复自动朗读`, null, '', { panel: 'voice', mark: true }),
+    media(t`默认对白音色`, 'default-voice', '', { mark: true }),
     ...(card ? [media(t`这张卡的画风`, 'card-style', t`画风 LoRA`), media(t`角色名册`, 'roster', t`立绘 人设图`), media(t`这张卡的音色`, 'card-voice', t`对白音色 旁白音色`)] : []),
     ...(card ? [{ title: t`游戏规则`, group: card.name, place: '', text: t`检定 骰子 战斗 难度 频率 属性 技能 敌人 图鉴`, go: () => openCardRules(card) }] : []),
     { title: t`主题`, group: t`左下角`, place: '', text: t`配色 深色 浅色 字体 字号 界面大小 背景图`, go: () => $('toggle-theme').click() },
@@ -8857,8 +9389,13 @@ function settingsItems(sections, panels, card) {
   const items = []
   for (const section of sections) {
     if (typeof section.hidden === 'function' ? section.hidden() : section.hidden) continue
-    const group = panels.find(panel => panel.rows.includes(section.id))?.title ?? ''
-    const open = () => (section.action ? section.action() : settingsMenu.show(section.id, 'forward'))
+    const panel = panels.find(panel => panel.rows.includes(section.id))
+    const group = panel?.title ?? ''
+    const open = () => {
+      if (!section.action) return settingsMenu.show(section.id, 'forward')
+      settingsMenu.selectCategory(panel?.id)
+      return section.action()
+    }
     items.push({ title: section.title, group, place: '', text: `${section.summary?.() ?? ''} ${words[section.id] ?? ''}`, go: open })
     if (!section.pane) continue
     for (const { title, text, node, hint } of pageItems(section.pane)) {
@@ -8871,7 +9408,7 @@ function settingsItems(sections, panels, card) {
   return [...items, ...windowItems(card)]
 }
 
-/** The menu: 模型, 写作, 世界书与状态, 连接, 更多, each row with what it is set to now. */
+/** The main settings categories, each row with what it is set to now. */
 function layOutSettings({ form, card, providers, presets }) {
   settingsPages = settingsPages ?? (Object.fromEntries([...form.querySelectorAll('[data-section]')].map(page => [page.dataset.section, page])))
   const value = name => form.elements[name]?.value ?? ''
@@ -8884,8 +9421,12 @@ function layOutSettings({ form, card, providers, presets }) {
   const noChat = () => (ui.chat ? '' : t`先打开一个对话`)
   const sections = [
     {
-      id: 'model', title: t`默认模型`, pane: settingsPages.model,
-      summary: () => [modelName(value('model')) || t`还没选`, value('thinking') === 'off' ? t`不思考` : t`自适应思考`, t`努力 ${value('effort')}`].join(' · '),
+      id: 'model', title: t`模型总控`, pane: settingsPages.model,
+      summary: () => [
+        modelName(value('model')) || t`还没选`,
+        value('hubVoiceConversationMode') === 'realtime' ? t`实时语音` : t`三段式语音`,
+        value('hubSttSource') ? t`STT:${value('hubSttSource')}` : '',
+      ].filter(Boolean).join(' · '),
       status: () => (value('model') ? null : ['warn', t`没选模型`]),
     },
     {
@@ -8903,7 +9444,13 @@ function layOutSettings({ form, card, providers, presets }) {
     },
     {
       id: 'style', title: t`语言与字数`, pane: settingsPages.style,
-      summary: () => [value('language').trim() || t`简体中文`, Number(value('replyLength')) > 0 ? t`每轮约 ${value('replyLength')} 字` : t`字数不限`].join(' · '),
+      summary: () => {
+        const mode = value('replyPaceMode')
+        const summary = mode === 'fixed' ? t`每轮约 ${value('replyPaceLength')} 字`
+          : mode === 'short' ? t`简短` : mode === 'smart' ? t`智能`
+            : Number(value('replyLength')) > 0 ? t`每轮约 ${value('replyLength')} 字` : t`字数不限`
+        return [writingLanguage(form) || t`简体中文`, summary].join(' · ')
+      },
     },
     // Like 挂载的世界书: the row hides without a card, its page stays mounted (#card-picks is filled by id).
     {
@@ -9110,9 +9657,10 @@ function layOutSettings({ form, card, providers, presets }) {
   const cardPicksRow = card
     ? whoLine(el, { cardId: card.hasAvatar ? card.id : '', name: card.name, note: t`这张卡指定的` })
     : el('p', { class: 'menu-who none', text: t`选一张角色卡后，可以给它指定你的角色和文风。` })
+  const writingNote = el('p', { class: 'menu-home-note', text: t`你的角色、文风和写作语言写进对话开局时的固定前缀，只对之后新开的对话生效（已有的对话在各自的窗口里点「用于当前对话」换）；模型、思考、字数和世界书扫描随时生效。` })
   const panels = [
     { id: 'model', title: t`模型`, icon: MENU_ICONS.model, rows: ['model', 'providers', 'compaction', 'memory'] },
-    { id: 'write', title: t`写作`, icon: MENU_ICONS.write, rows: ['persona', 'styles', 'style', 'presets', 'regex', 'helper-scripts', 'blockwords', 'quick-replies', 'tool-prompts', cardPicksRow, 'picks'] },
+    { id: 'write', title: t`写作`, icon: MENU_ICONS.write, rows: ['persona', 'styles', 'style', 'presets', 'regex', 'helper-scripts', 'blockwords', 'quick-replies', 'tool-prompts', cardPicksRow, 'picks', writingNote] },
     { id: 'media', title: t`配图与朗读`, icon: MENU_ICONS.picture, rows: ['media-image', 'media-voice', 'dictation'] },
     { id: 'books', title: t`世界书与状态`, icon: MENU_ICONS.book, rows: ['scan', 'manage-books', cardRow, 'books'] },
     { id: 'link', title: t`连接`, icon: MENU_ICONS.link, rows: ['network', 'access'] },
@@ -9123,52 +9671,395 @@ function layOutSettings({ form, card, providers, presets }) {
     panels,
     search: { find: query => byGroup(findSettings(settingsItems(sections, panels, card), query)), snippet: snippetOf, parts: markedParts },
     sections,
-    note: t`你的角色、文风和写作语言写进对话开局时的固定前缀，只对之后新开的对话生效（已有的对话在各自的窗口里点「用于当前对话」换）；模型、思考、字数和世界书扫描随时生效。`,
     save: { text: t`保存`, onClick: () => saveSettings() },
   })
 }
 
+function localEmbeddingOf(form) {
+  return { url: form.hubEmbeddingUrl.value.trim(), model: form.hubEmbeddingModel.value.trim() }
+}
+
+function bindLocalEmbedding(form) {
+  const url = form.hubEmbeddingUrl
+  const model = form.hubEmbeddingModel
+  const status = $('hub-embedding-status')
+  const modelsButton = $('hub-embedding-models')
+  const testButton = $('hub-embedding-test')
+  let models = []
+  let request = null
+  const label = model.parentElement
+  const picker = comboBox(el, { input: model, options: () => models, empty: t`先读取本机模型，或直接输入模型名` })
+  label.append(picker.box)
+
+  const setBusy = busy => { modelsButton.disabled = testButton.disabled = busy }
+  const clearStatus = () => {
+    request?.abort()
+    request = null
+    setBusy(false)
+    status.textContent = ''
+  }
+
+  url.addEventListener('input', () => {
+    models = []
+    clearStatus()
+  })
+  model.addEventListener('input', clearStatus)
+  $('settings-dialog').addEventListener('close', clearStatus)
+
+  async function check(path, body, progress, onSuccess) {
+    const controller = new AbortController()
+    request = controller
+    setBusy(true)
+    status.textContent = progress
+    try {
+      const result = await api(path, { method: 'POST', body, signal: controller.signal })
+      if (request === controller) onSuccess(result)
+    } catch (error) {
+      if (request === controller) status.textContent = error.message
+    } finally {
+      if (request === controller) {
+        request = null
+        setBusy(false)
+      }
+    }
+  }
+
+  modelsButton.onclick = () => check('/api/local-embedding/models', { url: localEmbeddingOf(form).url }, t`正在读取本机模型…`, result => {
+    models = result.models
+    status.textContent = models.length ? t`已找到 ${models.length} 个已安装模型` : t`没有找到已安装的模型`
+    if (models.length) picker.open()
+  })
+  testButton.onclick = () => check('/api/local-embedding/test', localEmbeddingOf(form), t`正在测试向量模型…`, result => {
+    status.textContent = t`连接成功，${result.model} 返回 ${result.dimensions} 维向量。`
+  })
+
+  return values => {
+    models = []
+    clearStatus()
+    url.value = values?.url || url.placeholder
+    model.value = values?.model || model.placeholder
+  }
+}
+
+function populateHelperModel(form, value = '') {
+  value = modelEffortRef(value)
+  const models = ui.models.filter(model => model.id.includes('/'))
+  const helper = form.hubHelperModel
+  helper.replaceChildren(el('option', { value: '', text: t`跟随对话的模型` }), ...modelOptions(value, models))
+  if (value && !models.some(model => model.id === value)) {
+    helper.append(el('option', { value, text: t`${value}（不可用）` }))
+  }
+  helper.value = value
+  renderHubModelPicker(helper, t`辅助模型`, 'helper-codex-effort', refreshHelperModelPicker)
+}
+
+const fillModelHub = (form, { mediaView, voiceInfo, providers }) => {
+  const media = mediaView?.media ?? {}
+  const ownBackends = mediaView?.ownBackends ?? []
+  const setOptions = (select, list, current, emptyLabel) => {
+    if (!select) return
+    const items = [...list]
+    if (current && !items.some(([v]) => v === current)) items.push([current, current])
+    select.replaceChildren(
+      ...(emptyLabel !== undefined ? [el('option', { value: '', text: emptyLabel })] : []),
+      ...items.map(([value, text]) => el('option', { value, text })),
+    )
+    select.value = current ?? ''
+  }
+
+  const ensureCombo = (input, list) => {
+    if (!input || input.closest('.combo')) return
+    const parent = input.parentNode
+    const next = input.nextSibling
+    parent.insertBefore(comboBox(el, { input, options: () => list }).box, next)
+  }
+  ensureCombo(form.hubSttModel, ['qwen-audio-3.0-asr-flash', 'FunAudioLLM/SenseVoiceSmall', 'whisper-large-v3-turbo', 'gpt-4o-mini-transcribe', 'whisper-1'])
+  ensureCombo(form.hubSttLocalModel, ['small', 'large-v3-turbo'])
+  ensureCombo(form.hubTtsModel, ['gpt-4o-mini-tts', 'tts-1', 'tts-1-hd', 'FunAudioLLM/CosyVoice2-0.5B', 'qwen-audio-3.0-tts-plus', 'qwen-audio-3.0-tts-flash'])
+  ensureCombo(form.hubRealtimeModel, ['qwen-audio-3.0-realtime-plus', 'gpt-realtime', 'gpt-4o-realtime-preview'])
+
+  // 1. Current chat model override banner
+  const chatRow = $('settings-chat-model-row')
+  const chatNote = $('settings-chat-model-note')
+  const clearBtn = $('clear-chat-model')
+  const renderChatNote = () => {
+    if (!ui.chat) {
+      chatRow.hidden = true
+      return
+    }
+    chatRow.hidden = false
+    if (ui.chat.model) {
+      chatNote.textContent = t`当前对话单独选择了模型：${labelOf(ui.chat.model)}`
+      clearBtn.hidden = false
+    } else {
+      chatNote.textContent = t`当前对话正在跟随上面的默认模型`
+      clearBtn.hidden = true
+    }
+  }
+  renderChatNote()
+  clearBtn.onclick = guard(async () => {
+    if (!ui.chat?.model) return
+    const view = await api(`/api/chats/${ui.chat.id}`, { method: 'PUT', body: { model: '' } })
+    ui.chat = { ...ui.chat, model: view.model ?? '' }
+    renderModelSelect()
+    renderChatNote()
+    toast(t`当前对话已切回跟随默认模型`)
+  })
+
+  // 2. Helper & Memory models (bidirectional sync with form.memoryModel)
+  populateHelperModel(form, media.helperModel)
+  form.hubMemoryModel.value = form.memoryModel.value || 'helper'
+  form.hubMemoryModel.onchange = () => {
+    form.memoryModel.value = form.hubMemoryModel.value
+  }
+  form.memoryModel.addEventListener('change', () => {
+    form.hubMemoryModel.value = form.memoryModel.value
+  })
+
+  // 3. Image generation
+  const openaiProviders = providers.filter(p => p.api !== 'anthropic-messages').map(p => [p.id, p.name])
+  const googleProviders = [
+    ...providers.filter(p => p.api === 'google-gemini' || /generativelanguage\.googleapis\.com/i.test(p.baseURL ?? '')),
+    ...providers.filter(p => p.api !== 'google-gemini' && !/generativelanguage\.googleapis\.com/i.test(p.baseURL ?? '') && p.api !== 'anthropic-messages'),
+  ].map(p => [p.id, p.name])
+
+  const baseBackends = [
+    ['openai', t`图片接口（OpenAI 兼容）`],
+    ['qwen', t`千问（Qwen-Image / Token Plan）`],
+    ['gemini', 'Gemini'],
+    ['novelai', 'NovelAI'],
+    ['comfy', 'ComfyUI'],
+    ['sdwebui', 'SD WebUI'],
+    ...ownBackends.map(b => [b.id, b.name]),
+  ]
+  const isQwenUrl = p => /(dashscope(-intl)?\.aliyuncs\.com|token-plan\.maas\.qianwenaiapi\.com)/i.test(p?.baseURL ?? '')
+  const qwenImageProviders = [...openaiProviders.filter(isQwenUrl), ...openaiProviders.filter(p => !isQwenUrl(p))]
+  const qwenImagePick = media.qwenImageProvider || openaiProviders.find(isQwenUrl)?.id || ''
+  setOptions(form.hubImageBackend, baseBackends, media.imageBackend ?? 'openai')
+  setOptions(form.hubImageProvider, openaiProviders, media.imageProvider ?? '', openaiProviders.length ? t`选一个供应商` : t`先在「供应商」里添加`)
+  form.hubImageModel.value = media.imageModel ?? ''
+  setOptions(form.hubQwenImageProvider, qwenImageProviders, qwenImagePick, qwenImageProviders.length ? t`选一个供应商` : t`先在「供应商」里添加`)
+  form.hubQwenImageModel.value = media.qwenImageModel ?? 'qwen-image-3.0-pro'
+  setOptions(form.hubGeminiImageProvider, googleProviders, media.geminiImageProvider ?? '', googleProviders.length ? t`选一个供应商` : t`先在「供应商」里添加`)
+  form.hubGeminiImageModel.value = media.geminiImageModel ?? 'gemini-2.5-flash-image'
+  if (media.naiModel && ![...form.hubNaiModel.options].some(o => o.value === media.naiModel)) {
+    form.hubNaiModel.append(el('option', { value: media.naiModel, text: media.naiModel }))
+  }
+  form.hubNaiModel.value = media.naiModel ?? 'nai-diffusion-5-full'
+  form.hubComfyMode.value = media.comfyMode ?? 'workflow'
+  form.hubComfyModel.value = media.comfyModel ?? ''
+  form.hubSdUrl.value = media.sdUrl ?? 'http://127.0.0.1:7860'
+
+  const syncHubImage = () => {
+    const active = form.hubImageBackend.value
+    for (const node of form.querySelectorAll('[data-hub-img]')) {
+      node.hidden = node.dataset.hubImg !== active
+    }
+  }
+  form.hubImageBackend.onchange = syncHubImage
+  syncHubImage()
+  const openMediaDetail = async (...args) => {
+    const mediaDialog = $('media-dialog')
+    mediaDialog.addEventListener('close', async () => {
+      if (!$('settings-dialog')?.open) return
+      try {
+        const [mediaView, voiceInfo, providersResp] = await Promise.all([
+          api('/api/media/settings'),
+          api('/api/media/voices').catch(() => ({ sources: [] })),
+          api('/api/providers').catch(() => ({ providers: [] })),
+        ])
+        fillModelHub(form, { mediaView, voiceInfo, providers: providersResp?.providers ?? providers })
+      } catch {}
+    }, { once: true })
+    await mediaUi.openSettings(...args)
+  }
+  $('hub-open-image').onclick = () => openMediaDetail('image', { panel: 'image' })
+
+  // 4. STT
+  form.hubSttSource.value = media.sttSource ?? ''
+  form.hubSttLanguage.value = media.sttLanguage ?? ''
+  form.hubSttUrl.value = media.sttUrl ?? ''
+  form.hubSttLocalModel.value = media.sttLocalModel ?? ''
+  setOptions(form.hubSttProvider, openaiProviders, media.sttProvider ?? '', openaiProviders.length ? t`选一个供应商` : t`先在「供应商」里添加`)
+  form.hubSttModel.value = media.sttModel ?? ''
+  const syncHubStt = () => {
+    const src = form.hubSttSource.value
+    for (const node of form.querySelectorAll('[data-hub-stt]')) {
+      node.hidden = node.dataset.hubStt !== src
+    }
+  }
+  form.hubSttSource.onchange = syncHubStt
+  syncHubStt()
+  const hubSttStatus = $('hub-stt-local-status')
+  const hubSttStart = $('hub-stt-local-start')
+  const refreshHubSttLocal = async () => {
+    try {
+      const s = await api(`/api/media/stt/local-status?url=${encodeURIComponent(form.hubSttUrl.value.trim())}`)
+      if (s.running) {
+        hubSttStatus.textContent = s.model ? t`本机服务运行中（${s.model}）` : t`本机服务运行中`
+        hubSttStart.hidden = true
+      } else if (s.available) {
+        hubSttStatus.textContent = t`本机服务未启动（首次语音识别时也会自动拉起）`
+        hubSttStart.hidden = false
+      } else {
+        hubSttStatus.textContent = ''
+        hubSttStart.hidden = true
+      }
+    } catch {
+      hubSttStatus.textContent = ''
+      hubSttStart.hidden = true
+    }
+  }
+  hubSttStart.onclick = async () => {
+    hubSttStart.disabled = true
+    hubSttStatus.textContent = t`正在启动本机服务…`
+    try {
+      await api('/api/media/stt/local-start', { method: 'POST', body: { url: form.hubSttUrl.value.trim() } })
+      toast(t`本机语音识别服务已就绪`)
+      await refreshHubSttLocal()
+    } catch (error) {
+      toast(error.message)
+      await refreshHubSttLocal()
+    } finally {
+      hubSttStart.disabled = false
+    }
+  }
+  refreshHubSttLocal()
+  $('hub-open-stt').onclick = () => openMediaDetail('stt')
+
+  // 5. TTS & Default Voice
+  const voiceSelect = form.hubDefaultVoice
+  const currentVoice = media.defaultVoice ?? ''
+  voiceSelect.replaceChildren(el('option', { value: '', text: t`未指定（使用桥接或浏览器默认）` }))
+  for (const src of voiceInfo?.sources ?? []) {
+    const voices = src.voices ?? []
+    if (hasVoiceCategories(src.id)) voiceSelect.append(...voiceOptionGroups(el, voices, currentVoice, src.label))
+    else for (const voice of voices) voiceSelect.append(el('option', { value: voice.ref, text: src.label + ' · ' + voice.label }))
+  }
+  if (currentVoice && ![...voiceSelect.options].some(opt => opt.value === currentVoice))
+    voiceSelect.append(el('option', { value: currentVoice, text: currentVoice }))
+  voiceSelect.value = currentVoice
+  setOptions(form.hubTtsProvider, openaiProviders, media.ttsProvider ?? '', openaiProviders.length ? t`不用` : t`先在「供应商」里添加`)
+  form.hubTtsModel.value = media.ttsModel ?? 'gpt-4o-mini-tts'
+  for (const [sel, val, def] of [
+    [form.hubMinimaxModel, media.minimaxModel, 'speech-2.8-hd'],
+    [form.hubFishModel, media.fishModel, 'drama-3'],
+    [form.hubMossModel, media.mossModel, 'moss-tts-1.5-flash'],
+  ]) {
+    if (val && ![...sel.options].some(o => o.value === val)) sel.append(el('option', { value: val, text: val }))
+    sel.value = val || def
+  }
+  setOptions(form.hubGeminiTtsProvider, googleProviders, media.geminiTtsProvider ?? '', googleProviders.length ? t`不用` : t`先在「供应商」里添加`)
+  form.hubGeminiTtsModel.value = media.geminiTtsModel ?? 'gemini-2.5-flash-preview-tts'
+  const syncHubTts = () => {
+    const src = String(form.hubDefaultVoice.value ?? '').split(':')[0]
+    for (const node of form.querySelectorAll('[data-hub-tts]')) {
+      node.hidden = node.dataset.hubTts !== src
+    }
+  }
+  form.hubDefaultVoice.onchange = syncHubTts
+  syncHubTts()
+  $('hub-open-voice').onclick = () => openMediaDetail(null, { panel: 'voice' })
+
+  // 6. Continuous Voice Conversation Mode
+  form.hubVoiceConversationMode.value = media.voiceConversationMode === 'realtime' ? 'realtime' : 'cascade'
+  setOptions(form.hubRealtimeProvider, [['voice:qianwen-payg', t`千问 AI 平台（按量付费）`], ...openaiProviders], media.realtimeProvider ?? '', t`选一个供应商`)
+  form.hubRealtimeModel.value = media.realtimeModel || 'qwen-audio-3.0-realtime-plus'
+  form.hubRealtimeVoice.value = media.realtimeVoice ?? ''
+  const syncHubRealtime = () => {
+    const isRealtime = form.hubVoiceConversationMode.value === 'realtime'
+    for (const node of form.querySelectorAll('[data-hub-rt]')) node.hidden = !isRealtime
+  }
+  form.hubVoiceConversationMode.onchange = syncHubRealtime
+  syncHubRealtime()
+}
+
+const modelHubMediaPatch = form => ({
+  helperModel: form.hubHelperModel.value,
+  imageBackend: form.hubImageBackend.value,
+  imageProvider: form.hubImageProvider.value,
+  imageModel: form.hubImageModel.value.trim(),
+  qwenImageProvider: form.hubQwenImageProvider.value,
+  qwenImageModel: form.hubQwenImageModel.value.trim(),
+  geminiImageProvider: form.hubGeminiImageProvider.value,
+  geminiImageModel: form.hubGeminiImageModel.value.trim(),
+  naiModel: form.hubNaiModel.value,
+  comfyMode: form.hubComfyMode.value,
+  comfyModel: form.hubComfyModel.value.trim(),
+  sdUrl: form.hubSdUrl.value.trim(),
+  sttSource: form.hubSttSource.value,
+  sttLanguage: form.hubSttLanguage.value,
+  sttUrl: form.hubSttUrl.value.trim(),
+  sttLocalModel: form.hubSttLocalModel.value.trim(),
+  sttProvider: form.hubSttProvider.value,
+  sttModel: form.hubSttModel.value.trim(),
+  defaultVoice: form.hubDefaultVoice.value,
+  ttsProvider: form.hubTtsProvider.value,
+  ttsModel: form.hubTtsModel.value.trim(),
+  minimaxModel: form.hubMinimaxModel.value,
+  fishModel: form.hubFishModel.value,
+  mossModel: form.hubMossModel.value,
+  geminiTtsProvider: form.hubGeminiTtsProvider.value,
+  geminiTtsModel: form.hubGeminiTtsModel.value.trim(),
+  voiceConversationMode: form.hubVoiceConversationMode.value,
+  realtimeProvider: form.hubRealtimeProvider.value,
+  realtimeModel: form.hubRealtimeModel.value.trim(),
+  realtimeVoice: form.hubRealtimeVoice.value.trim(),
+})
+
 const saveSettings = guard(async () => {
   const form = $('settings-form')
+  const mode = form.replyPaceMode.value
+  if (mode === 'fixed' && !form.replyPaceLength.reportValidity()) return
+  if (form.language.required && !form.language.reportValidity()) return
   const num = name => Number(form[name].value) || 0
-  ;[ui.settings] = await Promise.all([
+  const length = Math.min(8000, Math.max(1, Math.round(num('replyPaceLength')) || 150))
+  if (form.hubMemoryModel) form.memoryModel.value = form.hubMemoryModel.value
+  const [savedSettings, savedMedia] = await Promise.all([
     api('/api/settings', {
       method: 'PUT',
       body: {
         model: form.model.value,
         thinking: form.thinking.value,
         effort: form.effort.value,
+        modelEffortPatch: pendingModelEfforts,
         showReasoning: form.showReasoning.checked,
-        language: form.language.value.trim() || zh`简体中文`,
+        language: writingLanguage(form) || zh`简体中文`,
         scanDepth: Math.max(1, num('scanDepth')),
         reinjectAfter: num('reinjectAfter'),
         stateRefreshEvery: num('stateRefreshEvery'),
         dynamicStrip: form.dynamicStrip.value,
         worldRecursion: form.worldRecursion.value,
         autoFillUpdate: form.autoFillUpdate.checked,
-        autoFillChoices: form.autoFillChoices.checked,
+        autoFillChoices: form.autoFillChoices.value === 'preset' ? 'preset' : form.autoFillChoices.value === 'on',
         autoContinue: form.autoContinue.checked,
         statePresent: form.statePresent.checked,
         replyToTop: form.replyToTop.checked,
         compaction: compactionOf(form, num),
         memory: memorySettingsOf(form, num),
+        localEmbedding: localEmbeddingOf(form),
         replyLength: Math.max(0, num('replyLength')),
+        defaultReplyPace: mode ? { mode, scene: form.replyPaceScene.value, length } : null,
         listen: form.listen.value === 'lan' ? 'lan' : 'local',
         cdnLibraries: form.cdnLibraries.checked,
         uiLanguage: form.uiLanguage.value,
         ...(form.proxyMode.disabled ? {} : { proxy: form.proxyMode.value === 'manual' ? form.proxyUrl.value.trim() : form.proxyMode.value }),
       },
     }),
+    form.hubHelperModel ? api('/api/media/settings', { method: 'PUT', body: modelHubMediaPatch(form) }) : Promise.resolve(null),
     // 工坊's switches in 隐私与网络, kept with the workshop.
     ui.workshopSettings?.agreed
       ? api('/api/workshop/settings', { method: 'PUT', body: { checkAtStart: form.workshopCheckAtStart.checked, show15: form.workshopShow15.checked, report: form.workshopReport.checked } }).then(saved => { ui.workshopSettings = saved })
       : null,
   ])
+  ui.settings = savedSettings
+  pendingModelEfforts = { chat: {}, helper: {} }
+  if (savedMedia?.media) mediaUi.applySettings(savedMedia.media, savedMedia.ownBackends)
   fillProxy(form, ui.settings.proxy, await api('/api/network').catch(() => null))
   allowLibraries(ui.settings.cdnLibraries !== false)
   renderMemoryPill()
   // 默认（…） in the chat's model picker follows the default just saved.
-  if (ui.settings.model !== undefined) ui.defaultModel = ui.settings.model || null
+  if (ui.settings.model !== undefined) ui.defaultModel = modelEffortRef(ui.settings.model) || null
   // The models' thresholds follow the 上下文压缩 numbers just saved (the 压缩 pill's meter reads them).
   await loadModels()
   if (ui.chat) renderChat()
@@ -9449,24 +10340,30 @@ const cardPermissions = initCardPermissions({ el, permissions: scriptPermissions
 
 // Filled in once the visual novel is set up (below); the media code may call it before.
 const vnHooks = { picturesChanged: () => {} }
+const replyPaceUi = createReplyPaceControl({
+  api, el, guard, toast, getChat: () => ui.chat,
+  getDefaultPace: () => ui.settings?.defaultReplyPace,
+  onChange: replyPace => { ui.chat = { ...ui.chat, replyPace } },
+  button: $('reply-pace-open'), label: $('reply-pace-label'), panel: $('reply-pace-panel'),
+})
+
 const mediaUi = initMedia({
-  popMenu,
-  api,
+  popMenu, api, stream,
   el,
   toast,
   guard,
   getChat: () => ui.chat,
+  getActors: () => actorsUi?.getActors() ?? [],
+  openActorCard: (actorId, options) => actorsUi?.openById(actorId, options),
+  getReadingPlan: nodeId => learning.readingPlan(nodeId),
+  getReadingLanguages: () => ({ ...learning.readingLanguages(), writing: ui.settings?.language }),
+  readingControl: chatId => learning.readingControl(chatId),
   getModels: () => ui.models,
   openProviders: () => providersUi.open(),
   saveFile,
   pickDraw: drawChoice.pick,
   // 选图: 图库 as a picker (web/gallery.js), loaded when first used.
-  pickPicture: async ({ cardId }) => {
-    const { openGallery: open } = await import('/gallery.js').catch(() => {
-      throw Object.assign(new Error(t`图库要重启后台服务后才能用：关掉所有窗口等一分钟，再从桌面图标打开。`), { status: 404 })
-    })
-    return open({ api, el, toast, guard, download: downloadPath, viewPicture: (...args) => mediaUi.viewPicture(...args) }, { cardId, pick: true })
-  },
+  pickPicture: ({ cardId }) => showGallery({ cardId, pick: true }),
   openGallery: () => openGallery(),
   // A reply's picture in the works shows in the visual novel's corner, where the reply itself is out of sight.
   onPictures: () => vnHooks.picturesChanged(),
@@ -9481,10 +10378,44 @@ const mediaUi = initMedia({
   onCgs: (cardId, groups, artStyles) => vnHooks.cgsChanged?.(cardId, groups, artStyles),
 })
 
+const learning = initLearning({
+  api, stream, el, toast, input: $('input'), getChat: () => ui.chat,
+  onLanguageChange: renderChatWritingLanguage,
+  updateTranscript: update => {
+    const box = $('transcript')
+    const stayAtEnd = !ui.readFrom && follow.on && atBottom(box)
+    update()
+    if (stayAtEnd) box.scrollTop = box.scrollHeight
+  },
+  play: source => mediaUi.readOriginal(source),
+  pauseVn: () => vnUi.pauseForLearning(),
+  jump: async (note, locate, revisionOf) => {
+    if (ui.chat?.id !== note.chatId) {
+      if (!ui.cards.some(card => card.id === note.cardId)) return null
+      if (ui.cardId !== note.cardId) {
+        await showCard(note.cardId, false)
+        if (ui.cardId !== note.cardId) return null
+      }
+      if (ui.chat?.id !== note.chatId) {
+        if (!ui.chats.some(chat => chat.id === note.chatId)) return null
+        await showChat(note.chatId)
+      }
+    }
+    const chat = ui.chat
+    const node = chat?.path.find(item => item.id === note.nodeId)
+    if (chat?.id !== note.chatId || !node || await revisionOf(node.raw ?? node.text) !== note.revision || ui.chat !== chat) return null
+    if (note.view === 'vn') return vnUi.findLearningSource(note, locate)
+    vnUi.leaveForLearning()
+    const article = $('transcript').querySelector(`.msg[data-id="${CSS.escape(node.id)}"]`)
+    const root = article?.querySelectorAll('.msg-body .story')[note.block]
+    const range = root && locate(root, note)
+    return range ? { root, range } : null
+  },
+})
 const historyUi = initHistory({ el, getChat: () => ui.chat, settleScroll, unfold })
 const vnUi = initVn({
-  api, el, toast, guard, renderStory, perf,
-  openGuide: () => openGuide(),
+  api, el, toast, guard, renderStory, perf, learning,
+  openGuide: () => toggleGuide(),
   // 剧本's ending screen: 继续写下去 (the plot taken off), 回到岔路口 (the route map), 开新对话.
   plotAct: async body => setChat(await api(`/api/chats/${ui.chat.id}/plot`, { method: 'PUT', body })),
   openPlotMap: options => openPlotMap(options),
@@ -9501,6 +10432,7 @@ const vnUi = initVn({
   // CG 的「导出」: a file of this server saved (into Downloads on the phone).
   download: (path, name, mime) => downloadPath(path, name, mime),
   getChat: () => ui.chat,
+  getActors: () => actorsUi?.getActors() ?? [],
   isGenerating: () => ui.generating,
   live: () => (ui.chat ? ui.busy.get(ui.chat.id) ?? null : null),
   display: (chat, node, latest = true) => replyDisplay(chat, node, latest),
@@ -9509,6 +10441,12 @@ const vnUi = initVn({
   hudSpec: (chat, node) => {
     const kept = ui.cardDetails.get(chat.cardId)?.statusBar
     const spec = kept ? withNewcomers(kept, node.state ?? {}) : autoStatusSpec(node.state ?? {})
+    if (chat.coc7 && cocUI) return { ...spec, fields: [
+      { path: '$coc7.hp', label: t`生命`, show: 'meter', min: 0, max: chat.coc7.initial.hp },
+      { path: '$coc7.san', label: t`理智`, show: 'number' },
+      { path: '$coc7.luck', label: t`幸运`, show: 'number' },
+      ...(spec?.fields ?? []),
+    ] }
     // The rules' life goes first, unless a variable the card shows anyway is what it is.
     if (!rulesRunning()) return spec
     const sheet = sheetAt(node)
@@ -9525,6 +10463,7 @@ const vnUi = initVn({
     return own.length ? { ...spec, fields: [...own, ...(spec?.fields ?? [])] } : spec
   },
   hudValues: (reply, next = null) => {
+    if (ui.chat?.coc7 && cocUI) return { ...reply.state, $coc7: cocUI.coCResources(ui.chat, reply) }
     if (!rulesRunning()) return reply.state ?? null
     const sheet = sheetShown(reply, next)
     return { ...reply.state, $game: { ...sheet, ailing: rules.play.ailLine(sheet), branded: rules.play.brandLine(sheet) } }
@@ -9536,8 +10475,10 @@ const vnUi = initVn({
   voiceVolume: () => mediaUi.voiceVolume(),
   setVoiceVolume: value => mediaUi.setVoiceVolume(value),
   rulesRunning: () => Boolean(rulesRunning()),
+  openInvestigator,
   // 回看: what a turn did and came to, beside the player's words.
   turnResults: node => {
+    if (node?.cocResult && cocUI) return [cocUI.coCRollRecord(node.cocResult)]
     if (!rules.play || !node) return []
     const at = ui.chat?.path.findIndex(item => item.id === node.id) ?? -1
     const before = at >= 0 ? rules.play.sheetFor({ path: ui.chat.path.slice(0, at) }, rules.book) : null
@@ -9564,6 +10505,10 @@ const vnUi = initVn({
   send: text => sendChoice(text),
   fill: text => fillInput(text, choiceWriters()),
   pendingGate: () => {
+    if (coCCheckAtTip(ui.chat) && cocUI) {
+      const gate = cocUI.coCGate(ui.chat, ui.chat.path.at(-1))
+      return { ...gate, kind: 'coc7', run: handleCoC, dice: () => coCDice(ui.chat, ui.chat.path.at(-1)) }
+    }
     const gate = pendingGate()
     if (!gate) return null
     prepareFoes(ui.chat)
@@ -9598,10 +10543,13 @@ const vnUi = initVn({
     setChat(view)
   },
   readBeat: (nodeId, text, done, speaker) => mediaUi.readBeat(nodeId, text, done, speaker),
+  voiceConversationActive: () => voiceConversation.active(),
+  closeVoiceConversation: () => voiceConversation.close(),
   fillQuick: (box, kind) => mediaUi.fillQuick(box, kind),
   stopReading: () => mediaUi.stopReading(),
   toggleReading: () => mediaUi.toggleReading(),
   mediaFlags: () => mediaUi.flags(),
+  setMediaFlag: (key, on) => mediaUi.setAutoFlag(key, on),
   openMedia: section => mediaUi.openSettings(section),
   pictureWork: chatId => mediaUi.pictureWork(chatId),
   drawMoment: (node, moment, at) => mediaUi.drawMoment(node, moment, at),
@@ -9624,6 +10572,7 @@ const vnUi = initVn({
   bookPictures: cardId => novelVnUi.bookPictures(cardId),
 })
 vnHooks.picturesChanged = vnUi.picturesChanged
+$('quick-media')?.addEventListener('click', () => vnUi.toggleQuick())
 vnHooks.cgsChanged = vnUi.cgsChanged
 vnHooks.wearChanged = vnUi.wearChanged
 
@@ -9800,6 +10749,24 @@ const workshopUi = initWorkshop({
   },
 })
 
+const originalBooksUi = initOriginalBooks({
+  api,
+  el,
+  getChat: () => ui.chat,
+  openRelationships: options => booksUi.open(options),
+  onStart: guard(async ({ cardId, chatId }) => {
+    const seq = nextNavSeq()
+    await refreshCards()
+    if (!isNavCurrent(seq)) return
+    await showCard(cardId, false, null, seq)
+    if (isNavCurrent(seq) && ui.chat?.id !== chatId) await showChat(chatId, { seq })
+  }),
+})
+$('chat-preset')?.before(el('button', {
+  id: 'original-progress-btn', type: 'button', class: 'pill', hidden: true,
+  text: t`原作进度`, onclick: () => originalBooksUi.openProgress(),
+}))
+
 const forgeUi = initForge({
   api,
   el,
@@ -9808,20 +10775,30 @@ const forgeUi = initForge({
   exportPack: card => openCardPack(card),
   guard,
   openProviders: () => providersUi.open(),
+  openOriginal: onStarted => originalBooksUi.openLibrary({ onStarted }),
+  createOpeningPage: originalBooksUi.createOpeningPage,
   openToolPrompts: group => openToolPrompts(group),
   pickDraw: drawChoice.pick,
+  createVoicePicker: options => mediaUi.createVoicePicker(options),
+  createAiVoiceControl: options => mediaUi.createAiVoiceControl(options),
+  castVoiceName: ref => mediaUi.castVoiceName(ref),
+  previewCastVoice: (button, ref, language) => mediaUi.previewCastVoice(button, ref, language),
   async onCardSaved(id) {
     avatarVersions.set(id, Date.now())
     ui.cardDetails.delete(id)
     await refreshCards()
     await selectCard(id)
   },
-  async startChatWith(id) {
+  async startChatWith(id, cast = null) {
     await refreshCards()
     await selectCard(id)
-    await newChat()
+    await newChat(cast)
   },
   makeVisualNovel,
+  openRules: id => {
+    const card = ui.cards.find(item => item.id === id)
+    if (card) return openCardRules(card)
+  },
   // 门面 → 备齐门面图: 立绘, 表情 and the plan's places drawn for the saved card; what the bar and the cover show is read again.
   prepareArt: async (id, places, options) => {
     const drawn = await vnUi.prepareArt(id, places, options)
@@ -9830,6 +10807,13 @@ const forgeUi = initForge({
     return drawn
   },
   openTrial: (cardId, options) => openTrial(cardId, options),
+  getBooks: () => ui.books,
+  onBooksChanged: async () => {
+    ui.books = await api('/api/worldbooks')
+    await refreshCards()
+  },
+  onActorsChanged: () => actorsUi.refresh().catch(() => {}),
+  onCreateActor: (kind, onSaved) => actorsUi?.openEditor({ kind }, { onSaved }),
 })
 
 const providersUi = initProviders({
@@ -9842,7 +10826,12 @@ const providersUi = initProviders({
     await loadModels()
     if ($('settings-dialog').open) {
       ui.settings = await api('/api/settings')
-      $('settings-model').replaceChildren(...modelOptions(ui.defaultModel))
+      const form = $('settings-form')
+      const selected = form.model.value
+      form.model.replaceChildren(...modelOptions(selected || ui.defaultModel))
+      if (!ui.models.some(model => model.id === selected)) form.model.value = ui.defaultModel ?? ui.models[0]?.id ?? ''
+      form.model.onchange?.()
+      populateHelperModel(form, form.hubHelperModel.value)
       const { providers } = await api('/api/providers').catch(() => ({ providers: null }))
       if (providers) settingsProviders.splice(0, Infinity, ...providers)
       settingsMenu?.refresh()
@@ -9883,6 +10872,7 @@ const presetsUi = initPresets({
 const booksUi = initBooks({
   api, el, toast, guard, saveFile,
   openTalk: talkUi.open,
+  openOriginal: originalBooksUi.openLibrary,
   getChat: () => ui.chat,
   getCards: () => ui.cards,
   getScanDepth: () => ui.settings?.scanDepth ?? 4,
@@ -9904,9 +10894,91 @@ const booksUi = initBooks({
   }),
 })
 
+const actorsUi = initActors({
+  api, el, toast, guard, popMenu, setChat, refreshChats, saveDownload: phoneDownload(),
+  pickDraw: drawChoice.pick,
+  getChat: () => ui.chat,
+  getBooks: () => ui.books,
+  getVoiceSources: () => mediaUi.voiceSources?.() ?? [],
+  createVoicePicker: opts => mediaUi.createVoicePicker(opts),
+  openVoiceSettings: () => mediaUi.openSettings(null, { panel: 'voice' }),
+  onChatChanged: async updated => {
+    await refreshChats()
+    if (ui.chat?.id === updated?.id) setChat({ ...ui.chat, ...updated })
+  },
+  onActorChatStarted: async chat => {
+    ui.cardId = DIRECT_CARD
+    mediaUi.setCard(DIRECT_CARD)
+    renderCards()
+    await refreshChats()
+    setChat(chat)
+    $('input')?.focus()
+  },
+  openCardEdit: cardId => cardEditUi.open(cardId),
+  openCard: async id => {
+    await showCard(id, true)
+  },
+  openChat: async id => {
+    await showChat(id)
+  },
+  openBookManager: select => openBookManager(select),
+  onBooksChanged: async () => {
+    ;[ui.books] = await Promise.all([api('/api/worldbooks'), refreshCards()])
+  },
+  onCardUpdated: async id => {
+    ui.cardDetails.delete(id)
+    await refreshCards()
+  },
+})
+
+const butlerUi = initButler({
+  api, el, toast, guard,
+  isRightOpen: () => isRightOpen(),
+  setRightOpen: open => {
+    if (isRightOpen() !== Boolean(open)) togglePane('right')
+  },
+  getContextSnapshot: () => ({
+    cardId: ui.cardId || '',
+    chatId: ui.chat?.id || '',
+    activeTab: $('actor-panel') && !$('actor-panel').hidden ? 'actors' : 'stories',
+    actorId: actorsUi.getActivePcId?.() || '',
+  }),
+  onInvalidated: async invalidated => {
+    if (invalidated.includes('settings')) {
+      ui.settings = await api('/api/settings').catch(() => ui.settings)
+      renderChat()
+    }
+    if (invalidated.includes('actors')) {
+      await actorsUi.refresh().catch(() => {})
+    }
+    if (invalidated.includes('cards')) {
+      await refreshCards().catch(() => {})
+    }
+    if (invalidated.includes('worldbooks')) {
+      ui.books = await api('/api/worldbooks').catch(() => ui.books)
+      await refreshCards().catch(() => {})
+    }
+  },
+  onOpenUi: target => {
+    if (target === 'settings') $('open-settings')?.click()
+    else if (target === 'presets') $('open-presets')?.click()
+    else if (target === 'usage') $('open-usage')?.click()
+    else if (target === 'forge') $('forge-open')?.click()
+    else if (target === 'books') $('open-books')?.click()
+    else if (target === 'actors') actorsUi.setTab?.('actors')
+    else if (target === 'cards') actorsUi.setTab?.('stories')
+    else if (target === 'group_chat') {
+      actorsUi.setTab?.('actors')
+      actorsUi.openGroupChat?.()
+    }
+  },
+})
+
 // 修改角色卡 (the card list's ⋯): the card's fields, its picture and its own book, and 对话修改.
 const cardEditUi = initCardEdit({
   api, el, toast, guard, saveFile, saveDownload: phoneDownload(),
+  getBooks: () => ui.books,
+  openBookMounts: openCardBookMounts,
   openPlots: card => managePlots(card.id),
   openCheck: id => openCardCheck(id),
   pickDraw: drawChoice.pick,
@@ -9983,9 +11055,13 @@ const SEARCH_BY = {
   get anthropic() { return t`Anthropic 的网页搜索，每次搜索另收费` },
   get openai() { return t`OpenAI 的网页搜索，每次搜索另收费` },
   get openrouter() { return t`OpenRouter 的联网插件，每轮约另收 0.02 美元` },
+  get google() { return t`Google 搜索` },
+  get 'local-codex'() { return t`Codex 官方网页搜索` },
+  get 'local-antigravity'() { return t`Antigravity 官方网页搜索` },
+  get 'token-plan'() { return t`千问 Token Plan 的网页搜索，消耗套餐 Credits` },
 }
 
-const searchKindOf = chat => (chat ? ui.models.find(m => m.id === (chat.model || ui.defaultModel))?.search ?? null : null)
+const searchKindOf = chat => (chat ? ui.models.find(m => m.id === modelEffortRef(chat.model || ui.defaultModel))?.search ?? null : null)
 
 function renderSearchButton() {
   renderHelpButton()
@@ -9996,10 +11072,9 @@ function renderSearchButton() {
   const kind = searchKindOf(chat)
   const on = Boolean(chat.webSearch && kind)
   button.setAttribute('aria-pressed', String(on))
-  button.classList.toggle('unavailable', !kind)
   button.disabled = ui.generating
   button.title = !kind
-    ? t`联网搜索：这个模型用不了（Anthropic 接口的 Claude、OpenAI Responses 接口和 OpenRouter 的模型可以）`
+    ? t`联网搜索：点击查看当前模型连接是否可用`
     : on
       ? t`联网搜索已打开：需要现实世界的信息时，模型会先搜网页（${SEARCH_BY[kind]}）。点一下关掉`
       : t`联网搜索：打开后，需要现实世界的信息时模型会先搜网页（${SEARCH_BY[kind]}）`
@@ -10007,17 +11082,18 @@ function renderSearchButton() {
 
 const toggleSearch = guard(async () => {
   const chat = ui.chat
-  const kind = searchKindOf(chat)
   if (!chat || ui.generating) return
-  if (!kind) return toast(t`这个模型用不了联网搜索：Anthropic 接口的 Claude、OpenAI Responses 接口和 OpenRouter 的模型可以。`)
+  const enable = !(chat.webSearch && searchKindOf(chat))
   // A search goes out from the provider: what a file says may go along with it.
   if (!chat.webSearch && chat.cardId === DIRECT_CARD && (await toolsUi?.catch(() => null))?.folders().length
     && !confirm(t`这段对话能用文件。联网搜索的词由供应商直接发出去，文件里的内容可能跟着出去，这一步拦不住。还是要打开联网搜索？`)) return
-  const view = await api(`/api/chats/${chat.id}`, { method: 'PUT', body: { webSearch: !chat.webSearch } })
+  const view = await api(`/api/chats/${chat.id}`, { method: 'PUT', body: { webSearch: enable } })
   if (ui.chat?.id !== chat.id) return
   ui.chat = { ...ui.chat, webSearch: view.webSearch }
   renderSearchButton()
-  toast(view.webSearch ? t`这个对话打开了联网搜索：${SEARCH_BY[kind]}。开关之后的第一轮会重新写一次缓存。` : t`这个对话关掉了联网搜索。`)
+  if (enable && !view.webSearch) return toast(t`当前模型连接没有可用的联网搜索接口。已关闭本对话的联网搜索。`)
+  const source = SEARCH_BY[searchKindOf(ui.chat)] ?? t`当前模型连接的网页搜索`
+  toast(view.webSearch ? t`这个对话打开了联网搜索：${source}。开关之后的第一轮会重新写一次缓存。` : t`这个对话关掉了联网搜索。`)
 })
 
 // 应用帮助 (直连对话): the assistant answers questions about CicaTavern from its help docs and, when they do not say,
@@ -10150,13 +11226,109 @@ function lookupList(lookups) {
 
 // 语音输入 (web/dictation.js, loaded on the first press): what is said goes into the box, never sent by itself.
 let dictation = null
+const voiceConversation = createVoiceConversation({
+  button: $('voice-conversation'),
+  status: $('voice-status'),
+  bar: $('voice-bar'),
+  modeButton: $('voice-mode-switch'),
+  toast,
+  settings: () => {
+    const media = mediaUi.settings()
+    if (!media) return null
+    const language = learning.speechLanguage()
+    const plan = learning.readingLanguages()
+    return {
+      sttSource: media.sttSource,
+      voiceConversationMode: media.voiceConversationMode,
+      realtimeProvider: media.realtimeProvider,
+      realtimeModel: media.realtimeModel,
+      realtimeVoice: media.realtimeVoice,
+      pendingHero: queueOf(ui.chat).some(op => op.op === 'hero'),
+      realtimeDialogueLanguage: plan?.dialogue,
+      realtimeNarrationLanguage: plan?.narration === 'dialogue' ? plan.dialogue : plan?.narration,
+      names: [ui.chat?.names?.char, ui.chat?.names?.user].filter(Boolean),
+      overrides: language === undefined ? null : { sttLanguage: language },
+    }
+  },
+  openSettings: section => section === 'model' ? openSettings('model') : mediaUi.openSettings(section),
+  getScope: () => ui.chat ? `${ui.chat.id}:${ui.branchFrom?.parentId ?? tipId()}` : null,
+  getChatId: () => ui.chat?.id ?? '',
+  getTipId: () => ui.chat ? tipId() : null,
+  onTurnSaved: ({ chat, chatId, parentId, nodeId }) => {
+    if (!stillOpen(chatId) || chat?.id !== chatId || chat.path?.at(-1)?.id !== nodeId) return
+    if (ui.branchFrom?.parentId === parentId) ui.branchFrom = null
+    setChat(chat, { seq: navSeq })
+    refreshChats().catch(error => toast(error.message, 6000))
+  },
+  onBranchChanged: chatId => {
+    const seq = navSeq
+    const current = ui.chat
+    if (!stillOpen(chatId)) return
+    api(`/api/chats/${chatId}`).then(view => {
+      if (ui.chat === current && isNavCurrent(seq) && !ui.generating) setChat(view, { seq })
+    }).catch(error => toast(error.message, 6000))
+  },
+  getNarrationMode: () => ui.chat?.voiceNarrationMode ?? 'legacy',
+  playNarrator: (text, stillCurrent) => mediaUi.playNarrator(text, stillCurrent, mediaUi.settings()?.realtimeVoice),
+  busy: () => ui.generating || Boolean(document.querySelector('dialog[open]')),
+  getReading: mediaUi.reading,
+  holdReading: mediaUi.holdReading,
+  stopReading: mediaUi.stopReading,
+  replaySlowly: (text, stillCurrent) => mediaUi.replaySlowly(text, ui.branchFrom?.parentId, stillCurrent),
+  send,
+  beforeStart: () => dictation?.cancel(),
+  onActive: active => { $('dictate').disabled = active },
+  onSwitchMode: guard(async next => {
+    const wasActive = voiceConversation.active()
+    const chatId = ui.chat?.id
+    if (voiceConversation.realtime()) {
+      if (!await voiceConversation.finishRealtime()) return
+    } else if (wasActive) voiceConversation.close()
+    const saved = await api('/api/media/settings', { method: 'PUT', body: { voiceConversationMode: next } })
+    mediaUi.applySettings(saved.media, saved.ownBackends)
+    renderDictateButton()
+    if (wasActive && stillOpen(chatId) && !voiceConversation.active()) await voiceConversation.toggle()
+  }),
+})
+
+const narrationControl = $('voice-narration')
+const savingNarration = new Set()
+function renderNarrationControl() {
+  narrationControl.disabled = !ui.chat || savingNarration.has(ui.chat.id)
+  const mode = ui.chat?.voiceNarrationMode ?? 'legacy'
+  for (const radio of narrationControl.querySelectorAll('input')) radio.checked = radio.value === mode
+}
+narrationControl.addEventListener('change', guard(async event => {
+  const id = ui.chat?.id
+  const radio = event.target
+  if (!id || !radio.checked || savingNarration.has(id)) return
+  savingNarration.add(id)
+  narrationControl.disabled = true
+  try {
+    const saved = await api(`/api/chats/${id}/voice-narration`, { method: 'PUT', body: { mode: radio.value } })
+    if (ui.chat?.id === id) {
+      ui.chat.voiceNarrationMode = saved.voiceNarrationMode
+      voiceConversation.sync()
+    }
+  } finally {
+    savingNarration.delete(id)
+    renderNarrationControl()
+  }
+}))
 
 /** The microphone beside the box: with a chat open, unless 语音输入 is set to 不用. */
 function renderDictateButton() {
-  $('dictate').hidden = !ui.chat || mediaUi.settings()?.sttSource === 'off'
+  const m = mediaUi.settings()
+  const sttOff = m?.sttSource === 'off'
+  const isRealtime = m?.voiceConversationMode === 'realtime'
+  $('dictate').hidden = !ui.chat || sttOff
+  $('voice-conversation').hidden = !ui.chat || (sttOff && !isRealtime)
+  renderNarrationControl()
+  voiceConversation.sync()
 }
 
 const pressDictate = guard(async () => {
+  if (voiceConversation.active()) return
   if (!dictation) {
     const { createDictation } = await import('/dictation.js').catch(() => {
       throw Object.assign(new Error(t`语音输入要重启后台服务后才能用：关掉所有窗口等一分钟，再从桌面图标打开。`), { status: 404 })
@@ -10167,11 +11339,13 @@ const pressDictate = guard(async () => {
       button: $('dictate'),
       composer: $('composer'),
       settings: () => mediaUi.settings(),
+      language: learning.speechLanguage,
       names: () => [ui.chat?.names?.char, ui.chat?.names?.user].filter(Boolean),
       openSettings: section => mediaUi.openSettings(section),
+      onInsert: learning.assistant.setTranscript,
     })
   }
-  dictation.press()
+  if (!voiceConversation.active()) dictation.press()
 })
 
 /** What a reply searched for and the pages it drew on, folded under it. */
@@ -10313,12 +11487,14 @@ function closeDrawers() {
  * each width, so it is read from there: a drawer is position: fixed.
  */
 const PANES = ['left', 'right']
-const isDrawer = side => getComputedStyle($(side)).position === 'fixed'
-const paneFolded = side => document.documentElement.hasAttribute(`data-fold-${side}`)
+function isDrawer(side) { return getComputedStyle($(side)).position === 'fixed' }
+function paneFolded(side) { return document.documentElement.hasAttribute(`data-fold-${side}`) }
+function isRightOpen() { return isDrawer('right') ? document.querySelector('.app').classList.contains('show-right') : !paneFolded('right') }
 
 function showPanes() {
   const app = document.querySelector('.app')
   for (const side of PANES) $(`toggle-${side}`).setAttribute('aria-expanded', String(isDrawer(side) ? app.classList.contains(`show-${side}`) : !paneFolded(side)))
+  butlerUi.sync?.()
 }
 
 function togglePane(side) {
@@ -10449,14 +11625,14 @@ function bind() {
     })
   }
   const cardSearch = searchBox(el, {
-    placeholder: t`搜索角色卡：名字、标签、分组`,
-    label: t`搜索角色卡`,
+    placeholder: t`搜索故事：名字、标签、分组`,
+    label: t`搜索故事`,
     onInput: value => {
       cardQuery = value
       renderCards()
     },
   })
-  const favoritesButton = el('button', { type: 'button', class: 'fav-filter', title: t`只看收藏的角色卡`, 'aria-label': t`只看收藏的角色卡` })
+  const favoritesButton = el('button', { type: 'button', class: 'fav-filter', title: t`只看收藏的故事`, 'aria-label': t`只看收藏的故事` })
   const showFavorites = () => {
     favoritesButton.setAttribute('aria-pressed', String(favoritesOnly))
     favoritesButton.textContent = favoritesOnly ? '★' : '☆'
@@ -10509,7 +11685,9 @@ function bind() {
     opening: async (index, text, context = {}) => {
       if (!ui.chat || ui.generating) throw new Error(t`正在生成，稍后再试`)
       const chatId = ui.chat.id
-      const view = await api(`/api/chats/${chatId}/opening`, { method: 'POST', body: typeof text === 'string' ? { text, by: writersBody(context) } : { index } })
+      const view = await switchChatOpening(chatId, index, text, context)
+      if (!view) return
+      if (Number.isInteger(index)) coverDrawn.picks.set(chatId, index)
       if (stillOpen(chatId)) setChat(view)
     },
     ids: () => ({ presetId: ui.chat?.presetId ?? null, cardId: ui.chat?.cardId ?? null }),
@@ -10605,6 +11783,9 @@ function bind() {
   $('open-usage').addEventListener('click', openUsage)
   $('open-presets').addEventListener('click', () => presetsUi.open())
   $('open-books').addEventListener('click', openBookManager)
+  $('story-console-btn')?.addEventListener('click', () => ui.chat && actorsUi.openStoryConsole(ui.chat.id))
+  $('settle-chat')?.addEventListener('click', () => actorsUi.openSettle())
+  actorsUi.refresh().catch(() => {})
   $('open-gallery').addEventListener('click', () => openGallery())
   $('forge-open').addEventListener('click', () => forgeUi.open())
   // 工坊 (web/workshop.js): the button under 创作角色卡, and 从工坊找 in the preset, worldbook, regex and style windows.
@@ -10688,7 +11869,7 @@ function bind() {
   $('search-toggle').addEventListener('click', toggleSearch)
   $('help-toggle').addEventListener('click', toggleHelp)
   $('tools-open').addEventListener('click', openTools)
-  $('guide-open').addEventListener('click', openGuide)
+  $('guide-open').addEventListener('click', toggleGuide)
   $('chat-plot').addEventListener('click', usePlot)
   $('chat-group').addEventListener('click', toggleGroupChat)
   // 群聊显示: a face opens that one's 表情包; a sticker sent with no picture, at its mood.
@@ -10763,6 +11944,9 @@ async function boot() {
   if (status?.edition) document.documentElement.dataset.edition = status.edition
   // data-feature-lan="false" and the like hide what this edition cannot do (style.css).
   ui.features = status?.features ?? {}
+  const appName = ui.features.appName ?? 'CicaTavern'
+  document.querySelector('.brand-name').textContent = appName
+  document.title = appName
   for (const [key, value] of Object.entries(ui.features)) {
     if (typeof value === 'boolean') document.documentElement.dataset[`feature${key[0].toUpperCase()}${key.slice(1)}`] = String(value)
   }
@@ -10796,9 +11980,6 @@ async function boot() {
     subscriptionPage = await import('/subscription.js').catch(() => null)
     document.querySelector('.brand-sub').textContent = t`开发版`
   }
-  const appName = ui.features.appName ?? 'CicaTavern'
-  document.querySelector('.brand-name').textContent = appName
-  document.title = appName
   if (status) {
     document.querySelector('.brand').title = `${appName} v${status.version}`
     ui.rateLimit = status.rateLimit
@@ -10817,8 +11998,8 @@ async function boot() {
   const [chats] = await Promise.all([api('/api/chats').catch(() => []), refreshCards()])
   // Start where the story last went on (selectCard opens that card's latest chat); archived cards wait until
   // asked for. With no chat anywhere yet, on the top card of the list as it shows.
-  const open = new Set([...ui.cards.filter(card => !card.archived).map(card => card.id), ...(ui.features?.direct ? [DIRECT_CARD] : [])])
-  const first = chats.find(chat => open.has(chat.cardId))?.cardId ?? $('card-list').querySelector('li[data-id]')?.dataset.id ?? (ui.cards.length ? ui.cards[0].id : ui.features?.direct ? DIRECT_CARD : null)
+  const open = new Set(ui.cards.filter(card => !card.archived).map(card => card.id))
+  const first = chats.find(chat => open.has(chat.cardId))?.cardId ?? $('card-list').querySelector('li[data-id]')?.dataset.id ?? (ui.cards.length ? ui.cards[0].id : null)
   if (first) await selectCard(first, { held: takeHeldOpening() })
   else renderChat()
   sayTurnStopped()

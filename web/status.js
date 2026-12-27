@@ -2,7 +2,7 @@
 // HTML, no frames): the built-in preset's time box and choices, and the status
 // bar (web/shared/status.js decides what goes in it).
 import { t } from '/i18n.js'
-import { onPage, paletteColors, phoneApps, sameName, scopedSkinCss, skinClass, skyOf, statusGroups, statusPages } from '/shared/status.js'
+import { onPage, paletteColors, phoneApps, sameName, scopedSkinCss, skinBgClass, skinBgCss, skinClass, skyOf, statusGroups, statusPages } from '/shared/status.js'
 
 const COLLAPSED = 'statusBarCollapsed'
 
@@ -54,6 +54,7 @@ export function paint(box, colors) {
 
 // 定制外观: a sheet for each look on the page, loaded once and shared by every bar that wears it.
 const skinSheets = new Map()
+const skinBgSheets = new Map()
 
 // 外观的图 (web/shared/status.js LOOK_TOKEN): only the card's own, each a file of its look (or, in SillyTavern, set in
 // the frame's own styles instead).
@@ -78,6 +79,20 @@ export function wear(box, skin, pictures = null) {
     skinSheets.set(key, sheet)
   }
   box.classList.add('skinned', scope)
+  // Custom background override applies strictly to status bars (never opening cover or other panels).
+  if (skin.bg && box.classList.contains('status-bar')) {
+    const bgScope = skinBgClass(scope, skin.bg)
+    if (bgScope) {
+      if (!skinBgSheets.get(bgScope)?.isConnected) {
+        const sheet = document.createElement('style')
+        sheet.dataset.skinBg = bgScope
+        sheet.textContent = skinBgCss(skin.bg, bgScope, skin.css)
+        document.head.append(sheet)
+        skinBgSheets.set(bgScope, sheet)
+      }
+      box.classList.add(bgScope)
+    }
+  }
 }
 
 // 动效: what drifts over a bar, or over a card's 开场页 (rain, snow, petals…). Each piece gets its place and pace from

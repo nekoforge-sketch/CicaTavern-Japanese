@@ -20,7 +20,7 @@ import { createHash, randomInt } from 'node:crypto'
 import { copyFile, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { inflateRawSync } from 'node:zlib'
 import path from 'node:path'
-import { DIRECT_HOSTS, complete, fetchBytes, geminiSafety, googleRequest, isProviderRef, postJson, providerError, providerRequest, refLabel, resolveRef, unreadReply, withCode } from './providers.mjs'
+import { DIRECT_HOSTS, complete, fetchBytes, geminiSafety, googleRequest, isProviderRef, postJson, providerError, providerRequest, refLabel, resolveRef, textProviders, unreadReply, withCode } from './providers.mjs'
 import { placeDraftRequest, parsePlaceDraft, placesInBooks } from './places.mjs'
 import { chatMaterial, cleanFrame, cleanLora, cleanRoster, cleanStrength, countTags, draftMaterial, flattenFrame, frameFormat, isFramePrompt, isRosterId, leadOf, naiCharacters, parseFrame, parseRosterChat, parseRosterDraft, parseWardrobeDraft, rosterBrief, rosterChatRequest, rosterDraftRequest, withSomeone, wardrobeDraftRequest } from './roster.mjs'
 import { httpError, newId } from './store.mjs'
@@ -29,6 +29,9 @@ import { blockRequest } from './blockwords.mjs'
 import { toolNote, withToolNote } from './context.mjs'
 import { FISH_MODELS } from './voice/cloud.mjs'
 import { KEYED, cleanVoiceKey, cleanVoiceList, createVoices } from './voice/index.mjs'
+import { recommendVoices, verifiedVoicePicks, voicePickCandidates, voicePickScope, voicePickTargets } from './voice/auto-pick.mjs'
+import { participatingActorIds } from './chats.mjs'
+import { structuredWorldbookCharacters } from './card-cast.mjs'
 import { DEFAULT_LISTEN, cleanListen, createListen, readAudio } from './voice/listen.mjs'
 import { msg } from './i18n.mjs'
 import { HISTORY_DEFAULT, cleanKeep, madeAt } from './draw-history.mjs'
@@ -91,6 +94,9 @@ export const DEFAULT_MEDIA = Object.freeze({
   geminiImageProvider: '', // a provider with Google's key: Gemini's own image models (generateContent)
   geminiImageModel: 'gemini-2.5-flash-image',
   geminiReference: true, // cast members in the frame with a reference picture: sent along, so the faces stay
+  qwenImageProvider: '', // a provider on Qwen / Token Plan / DashScope (multimodal-generation)
+  qwenImageModel: 'qwen-image-3.0-pro',
+  qwenReference: true,
   sdUrl: 'http://127.0.0.1:7860', // Stable Diffusion WebUI / Forge, started with --api
   sdSteps: 28,
   sdCfg: 6,
@@ -105,6 +111,10 @@ export const DEFAULT_MEDIA = Object.freeze({
   naiNegative: 'lowres, artistic error, scan artifacts, worst quality, bad quality, jpeg artifacts, multiple views, very displeasing, too many watermarks, negative space, blank page',
   ttsUrl: 'http://127.0.0.1:8765', // external voice service (voice/bridge.mjs)
   ttsProvider: '', // provider id whose /audio/speech reads (voices openai:<id>:<voice>)
+  voiceConversationMode: 'cascade',
+  realtimeProvider: '',
+  realtimeModel: 'qwen-audio-3.0-realtime-plus',
+  realtimeVoice: '',
   ttsModel: 'gpt-4o-mini-tts',
   ttsVoices: Object.freeze([]), // [{ id, name }]; none listed = the model's usual voices
   fishModel: 'drama-3',
@@ -114,13 +124,26 @@ export const DEFAULT_MEDIA = Object.freeze({
   minimaxVoices: Object.freeze([]), // none listed = MiniMax's system voices
   mossModel: 'moss-tts-1.5-flash',
   mossVoices: Object.freeze([]), // none listed = some voices of the MOSS Create library
-  qwenTtsProvider: '', // a provider on Alibaba Cloud Bailian (the 通义千问 template): Qwen-Audio-TTS (voices qwen:<id>)
+  qwenModel: 'qwen3-tts-flash',
+  qwenVoices: Object.freeze([]),
+  qianwenModel: 'qwen-audio-3.0-tts-plus',
+  qianwenRegion: 'tokenplan',
+  qianwenVoices: Object.freeze([]),
+  elevenlabsModel: 'eleven_multilingual_v2',
+  elevenlabsVoices: Object.freeze([]),
+  deepgramModel: 'aura-2',
+  deepgramVoices: Object.freeze([]),
+  qwenTtsProvider: '', // a provider on Alibaba Cloud Bailian (the 通义千问 template): Qwen-Audio-TTS (voices qwen-bailian:<id>)
   qwenTtsModel: 'qwen-audio-3.1-tts-plus',
   qwenTtsVoices: Object.freeze([]), // none listed = the qwen-audio-3.1 system voices
   geminiTtsProvider: '', // a provider with Google's key: Gemini's speech models (voices gemini:<name>)
   geminiTtsModel: 'gemini-2.5-flash-preview-tts',
   geminiTtsVoices: Object.freeze([]), // none listed = Gemini's prebuilt voices
+  vertexTtsProvider: '', // a Google Cloud / Vertex AI provider (aiplatform.googleapis.com, voices vertex:<name>)
+  vertexTtsModel: 'gemini-3.8-flash-lite-tts',
+  vertexTtsVoices: Object.freeze([]),
   defaultVoice: '', // 默认对白音色: read with for a card that has no dialogue voice of its own; '' = the bridge's current one, else the browser's
+  npcVoices: Object.freeze([]), // 路人音色池: [{ id, label, voice }], shared across cards unless overridden
   defaultVoiceAsked: Object.freeze([]), // the sources already asked about it (the page's offer after 朗读来源 is set up): each is asked once
   localModels: Object.freeze({}), // the model picked for each of this install's own image backends (createMedia ownBackends), by id
   ...DEFAULT_LISTEN, // 语音输入: where a recording is turned into text (voice/listen.mjs)
@@ -168,7 +191,7 @@ export { IMAGE_PRESET_KEYS, imagePresetOf }
 // style / styleNegative: the card's look; NovelAI puts them on every picture of the card, ComfyUI and SD WebUI
 // the style (styleFirst) and the negative after their own, the others get the style in the prompt (portraits and 立绘 too).
 // promptRules: this card's 写提示词的额外要求, after every card's (media.promptRules).
-export const DEFAULT_CARD_MEDIA = Object.freeze({ voice: '', narratorVoice: '', style: '', styleNegative: '', promptRules: '', lora: '', loraTrigger: '', loraStrength: 0.8, loras: [], roster: [] })
+export const DEFAULT_CARD_MEDIA = Object.freeze({ voice: '', narratorVoice: '', npcVoices: null, style: '', styleNegative: '', promptRules: '', lora: '', loraTrigger: '', loraStrength: 0.8, loras: [], roster: [] })
 // 画风 LoRA a card may stack. More bleed into each other: each needs a lower strength.
 export const MAX_STYLE_LORAS = 4
 export const IMAGE_COUNT_MAX = 4
@@ -189,7 +212,7 @@ const PIXELS = {
   // All within Opus's free size (at most 1024×1024 pixels).
   novelai: { square: '1024x1024', portrait: '832x1216', landscape: '1216x832' },
 }
-export const IMAGE_BACKENDS = ['openai', 'gemini', 'comfy', 'sdwebui', 'novelai']
+export const IMAGE_BACKENDS = ['openai', 'qwen', 'gemini', 'comfy', 'sdwebui', 'novelai']
 const MODEL_NAME = /^[\w.:/@+-]{1,120}$/
 export const NAI_MODELS = ['nai-diffusion-5-full', 'nai-diffusion-5-curated', 'nai-diffusion-4-5-full', 'nai-diffusion-4-5-curated']
 
@@ -213,6 +236,7 @@ export function withDrawChoice(media, choice = {}, backends = IMAGE_BACKENDS) {
   }
   if (!MODEL_NAME.test(name)) throw httpError(400, msg`模型名不对：${name.slice(0, 60)}`)
   if (using === 'gemini') return { ...next, geminiImageModel: name.replace(/^models\//, '') }
+  if (using === 'qwen') return { ...next, qwenImageModel: name }
   if (using === 'openai') return { ...next, imageModel: name }
   if (!IMAGE_BACKENDS.includes(using)) return { ...next, localModels: { ...media.localModels, [using]: name } }
   return next
@@ -339,14 +363,21 @@ export function cleanMedia(input, previous = DEFAULT_MEDIA, defaults = DEFAULT_M
     }
   }
   text('geminiImageProvider', 40)
+  text('qwenImageProvider', 40)
+  if (typeof source.qwenImageModel === 'string') {
+    const model = source.qwenImageModel.trim()
+    if (model && !MODEL_NAME.test(model)) throw httpError(400, msg`模型名不对：${model.slice(0, 60)}`)
+    value.qwenImageModel = model || DEFAULT_MEDIA.qwenImageModel
+  }
   text('geminiTtsProvider', 40)
+  text('vertexTtsProvider', 40)
   text('qwenTtsProvider', 40)
   if (typeof source.qwenTtsModel === 'string') {
     const model = source.qwenTtsModel.trim()
     if (model && !/^qwen-audio-[\w.-]{1,60}$/.test(model)) throw httpError(400, msg`通义千问朗读模型名不对（例如 qwen-audio-3.1-tts-plus）`)
     value.qwenTtsModel = model || DEFAULT_MEDIA.qwenTtsModel
   }
-  for (const key of ['geminiImageModel', 'geminiTtsModel']) {
+  for (const key of ['geminiImageModel', 'geminiTtsModel', 'vertexTtsModel']) {
     if (typeof source[key] !== 'string') continue
     const model = source[key].trim().replace(/^models\//, '')
     if (model && !MODEL_NAME.test(model)) throw httpError(400, msg`Gemini 模型名不对（例如 ${DEFAULT_MEDIA[key]}）`)
@@ -408,6 +439,14 @@ export function cleanMedia(input, previous = DEFAULT_MEDIA, defaults = DEFAULT_M
   if (typeof source.comfyNegative === 'string') value.comfyNegative = source.comfyNegative.trim().slice(0, 1500)
   if (typeof source.comfyWorkflowTag === 'string' && /^(?:[0-9a-f]{12})?$/.test(source.comfyWorkflowTag)) value.comfyWorkflowTag = source.comfyWorkflowTag
   text('ttsProvider', 40)
+  if (['cascade', 'realtime'].includes(source.voiceConversationMode)) value.voiceConversationMode = source.voiceConversationMode
+  text('realtimeProvider', 40)
+  text('realtimeVoice', 120)
+  if (typeof source.realtimeModel === 'string') {
+    const model = source.realtimeModel.trim()
+    if (model && !MODEL_NAME.test(model)) throw httpError(400, msg`实时语音模型名无效`)
+    value.realtimeModel = model || DEFAULT_MEDIA.realtimeModel
+  }
   if (typeof source.ttsModel === 'string') {
     const model = source.ttsModel.trim()
     if (model && !/^[\w.:/@+-]{1,120}$/.test(model)) throw httpError(400, msg`朗读模型名不对（例如 gpt-4o-mini-tts）`)
@@ -426,15 +465,38 @@ export function cleanMedia(input, previous = DEFAULT_MEDIA, defaults = DEFAULT_M
     if (!/^moss-tts-[\w.-]{1,40}$/.test(source.mossModel)) throw httpError(400, msg`MOSS 朗读模型名不对（例如 moss-tts-1.5-flash）`)
     value.mossModel = source.mossModel
   }
+  if (typeof source.qwenModel === 'string') {
+    if (!MODEL_NAME.test(source.qwenModel)) throw httpError(400, msg`千问朗读模型名不对`)
+    value.qwenModel = source.qwenModel
+  }
+  for (const field of ['qianwenModel', 'qianwenPaygModel', 'qianwenPlanModel']) {
+    if (typeof source[field] !== 'string' || !source[field]) continue
+    if (!MODEL_NAME.test(source[field])) throw httpError(400, msg`千问 AI 平台朗读模型名不对`)
+    value[field] = source[field]
+  }
+  for (const field of ['elevenlabsCatalogModels', 'qianwenPaygCatalogModels', 'vertexCatalogModels']) {
+    if (Array.isArray(source[field])) value[field] = [...new Set(source[field].filter(id => typeof id === 'string' && MODEL_NAME.test(id)))].slice(0, 100)
+  }
+  if (source.qianwenRegion === 'tokenplan' || source.qianwenRegion === 'payg') value.qianwenRegion = source.qianwenRegion
+  if (typeof source.elevenlabsModel === 'string') {
+    if (!MODEL_NAME.test(source.elevenlabsModel)) throw httpError(400, msg`ElevenLabs 模型名不对`)
+    value.elevenlabsModel = source.elevenlabsModel
+  }
+  if (typeof source.deepgramModel === 'string') {
+    if (!MODEL_NAME.test(source.deepgramModel)) throw httpError(400, msg`Deepgram 模型名不对`)
+    value.deepgramModel = source.deepgramModel
+  }
   if (source.picturePlace === 'inline' || source.picturePlace === 'end') value.picturePlace = source.picturePlace
   if (typeof source.imagePresetUsed === 'string') value.imagePresetUsed = /^[a-z0-9]{4,16}$/.test(source.imagePresetUsed) ? source.imagePresetUsed : ''
   value.drawHistory = cleanKeep(source.drawHistory, cleanKeep(value.drawHistory))
   text('defaultVoice', 250)
+  if (Array.isArray(source.npcVoices)) value.npcVoices = cleanNpcVoices(source.npcVoices)
   if (Array.isArray(source.defaultVoiceAsked)) value.defaultVoiceAsked = [...new Set(source.defaultVoiceAsked.filter(id => typeof id === 'string').map(id => id.slice(0, 20)))].slice(0, 12)
-  for (const key of ['ttsVoices', 'fishVoices', 'minimaxVoices', 'mossVoices', 'qwenTtsVoices', 'geminiTtsVoices']) {
-    if (typeof source[key] === 'string' || Array.isArray(source[key])) value[key] = cleanVoiceList(source[key], { fish: key === 'fishVoices' })
+  for (const key of ['ttsVoices', 'fishVoices', 'minimaxVoices', 'mossVoices', 'qwenVoices', 'qwenTtsVoices', 'qianwenVoices', 'qianwenPaygVoices', 'qianwenPlanVoices', 'elevenlabsVoices', 'deepgramVoices', 'geminiTtsVoices', 'vertexTtsVoices']) {
+    if (typeof source[key] === 'string' || Array.isArray(source[key])) value[key] = cleanVoiceList(source[key], { fish: key === 'fishVoices', minimax: key === 'minimaxVoices',
+      source: key === 'vertexTtsVoices' ? 'vertex' : key.replace(/Voices$/, ''), previous: previous[key] ?? [] })
   }
-  for (const key of ['imageReference', 'autoRead', 'autoImage', 'naiReference', 'naiRefStyle', 'geminiReference']) if (typeof source[key] === 'boolean') value[key] = source[key]
+  for (const key of ['imageReference', 'autoRead', 'autoImage', 'naiReference', 'naiRefStyle', 'geminiReference', 'qwenReference']) if (typeof source[key] === 'boolean') value[key] = source[key]
   if (Array.isArray(source.imagePresets)) value.imagePresets = cleanImagePresets(source.imagePresets, defaults, backends)
   else value.imagePresets = cleanImagePresets(Array.isArray(value.imagePresets) ? value.imagePresets : [], defaults, backends)
   value.styleLibrary = cleanStyleLibrary(Array.isArray(source.styleLibrary) ? source.styleLibrary : value.styleLibrary)
@@ -473,10 +535,34 @@ function cleanImagePresets(list, defaults, backends) {
   return out
 }
 
+function cleanNpcVoices(list) {
+  if (!Array.isArray(list)) return []
+  const out = []
+  const seen = new Set()
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue
+    const label = typeof item.label === 'string' ? item.label.trim().slice(0, 80) : ''
+    const voice = typeof item.voice === 'string' ? item.voice.trim().slice(0, 250) : ''
+    if (!label && !voice) continue
+    const id = (typeof item.id === 'string' && item.id.trim().slice(0, 40)) || `npc_${out.length + 1}`
+    if (seen.has(id)) continue
+    seen.add(id)
+    out.push({ id, label: label || msg`路人音色`, voice })
+    if (out.length >= 30) break
+  }
+  return out
+}
+
 export function cleanCardMedia(input, previous = DEFAULT_CARD_MEDIA) {
   const value = { ...DEFAULT_CARD_MEDIA, ...previous }
   // openai:<provider id>:<voice> runs long: SiliconFlow's CosyVoice voices carry their model.
   for (const key of ['voice', 'narratorVoice']) if (typeof input?.[key] === 'string') value[key] = input[key].trim().slice(0, 250)
+  if (input?.npcVoices === null) value.npcVoices = null
+  else if (Array.isArray(input?.npcVoices)) value.npcVoices = cleanNpcVoices(input.npcVoices)
+  if (input?.actorVoiceOverrides && typeof input.actorVoiceOverrides === 'object' && !Array.isArray(input.actorVoiceOverrides)) {
+    value.actorVoiceOverrides = Object.fromEntries(Object.entries(input.actorVoiceOverrides)
+      .filter(([id, voice]) => /^[\w-]{1,64}$/.test(id) && !Object.hasOwn(Object.prototype, id) && typeof voice === 'string' && voice.trim() && voice.length <= 250))
+  }
   if (typeof input?.style === 'string') value.style = input.style.trim().slice(0, 600)
   if (typeof input?.styleNegative === 'string') value.styleNegative = input.styleNegative.trim().slice(0, 600)
   if (typeof input?.promptRules === 'string') value.promptRules = cleanRules(input.promptRules, RULES_MAX.card)
@@ -1785,11 +1871,11 @@ export function createMedia(store, { proxy = null, askInContext = null, novelai 
   }
 
   /** Helper model: the configured one, else the chat's own model when that is a provider. */
-  async function helperTarget(chat, media) {
+  async function helperTarget(chat, media, missingMessage = '') {
     const fallback = (await store.getSettings()).model
     const ref = media.helperModel || (isProviderRef(chat.model) ? chat.model : '') || (isProviderRef(fallback) ? fallback : '')
-    if (!ref) throw httpError(400, msg`还没选写画面提示词的辅助模型：在「配图与朗读」里选一个供应商的模型`)
-    return resolveRef(ref, await store.getProviders())
+    if (!ref) throw httpError(400, missingMessage || msg`还没选写画面提示词的辅助模型：在「配图与朗读」里选一个供应商的模型`)
+    return resolveRef(ref, await textProviders(store))
   }
 
   /** @param moment - `reply` is the part to picture (画 CG), so a prompt written in the chat's own context is told it too. */
@@ -2057,6 +2143,69 @@ export function createMedia(store, { proxy = null, askInContext = null, novelai 
   }
 
   /**
+   * Qwen / Token Plan / DashScope native image generation (qwen-image-3.0-pro etc.)
+   * via /api/v1/services/aigc/multimodal-generation/generation on the host origin.
+   */
+  async function qwenImage(media, prompt, cardId, signal, cast = null, { scenery = false } = {}) {
+    const providers = await store.getProviders()
+    const provider =
+      providers.find(p => p.id === media.qwenImageProvider) ||
+      providers.find(p => /(dashscope(-intl)?\.aliyuncs\.com|token-plan\.maas\.qianwenaiapi\.com)/i.test(p.baseURL))
+    if (!provider) throw httpError(400, msg`还没选千问生图的供应商：在「配图与朗读」里选`)
+    if (provider.api === 'anthropic-messages') throw httpError(400, msg`${provider.name} 是 Anthropic 接口，没有生图接口`)
+    const model = media.qwenImageModel || DEFAULT_MEDIA.qwenImageModel
+    const reference =
+      media.qwenReference && !scenery && cardId
+        ? (cast?.lead && (await refFor(cardId, cast.lead))) || ((await avatarFits(cardId, cast)) ? await avatarOf(cardId) : null)
+        : null
+    const origin = new URL(provider.baseURL).origin
+    const dashProvider = { ...provider, baseURL: origin }
+    const size = imageSize('openai', media.imageShape).replace('x', '*')
+    const refDataUrl = reference
+      ? `data:image/${extOf('', reference) === 'jpg' ? 'jpeg' : extOf('', reference)};base64,${reference.toString('base64')}`
+      : null
+    const ask = content =>
+      providerRequest(dashProvider, '/api/v1/services/aigc/multimodal-generation/generation', {
+        body: {
+          model,
+          input: { messages: [{ role: 'user', content }] },
+          parameters: { size },
+        },
+        signal,
+        proxy: proxyNow(),
+      })
+    let response
+    let note = ''
+    try {
+      if (refDataUrl) {
+        try {
+          response = await ask([{ image: refDataUrl }, { text: prompt }])
+        } catch (error) {
+          if (signal?.aborted || ![400, 404, 422].includes(error.providerStatus)) throw error
+          response = await ask([{ text: prompt }])
+          note = msg`${model} 用不了参考图（${String(error.message).slice(0, 80)}），这张没带参考图。可以在「配图与朗读」里给参考图单独选一个能改图的模型（grok2api 的 Web 账号是 grok-imagine-image-edit）。`
+        }
+      } else {
+        response = await ask([{ text: prompt }])
+      }
+    } catch (error) {
+      if (error.status || signal?.aborted) throw error
+      throw httpError(502, imageError(provider, error))
+    }
+    let json
+    try {
+      json = JSON.parse(response.buffer.toString('utf8'))
+    } catch {
+      throw httpError(502, msg`${provider.name} 返回的不是图片结果`)
+    }
+    const parts = json.output?.choices?.[0]?.message?.content
+    const imgUrl = Array.isArray(parts) ? parts.find(p => typeof p?.image === 'string' && p.image)?.image : ''
+    if (imgUrl) return { buffer: await linkedImage(provider, imgUrl, signal), note }
+    const said = Array.isArray(parts) ? parts.map(p => p?.text).filter(Boolean).join(' ').trim().slice(0, 160) : ''
+    throw httpError(502, msg`${provider.name} · ${model} 没有返回图片${said ? msg`：${said}` : msg`：选一个能出图的模型（名字里带 image 的）`}`)
+  }
+
+  /**
    * Gemini's own image models (Nano Banana: generateContent answering with an
    * image). Cast members in the frame who have a reference picture go along
    * first (up to three), each named, so their faces stay the same.
@@ -2229,9 +2378,12 @@ export function createMedia(store, { proxy = null, askInContext = null, novelai 
         const history = JSON.parse((await fetchBytes(`${base}/history/${id}`, { signal })).buffer.toString('utf8'))
         const entry = history[id]
         if (!entry) {
-          if (++polls % 4 === 0) {
-            waiting = await comfyPending(base, id, signal)
-            if (waiting) deadline = Math.min(started + comfyWait.queue, Date.now() + comfyWait.run)
+          // A slow poll can exhaust the deadline before the next scheduled queue check.
+          if (++polls % 4 === 0 || Date.now() + comfyWait.poll >= deadline) {
+            const pending = await comfyPending(base, id, signal)
+            if (pending) deadline = Math.min(started + comfyWait.queue, Date.now() + comfyWait.run)
+            else if (waiting) deadline = Date.now() + comfyWait.run
+            waiting = pending
           }
           continue
         }
@@ -2605,11 +2757,77 @@ export function createMedia(store, { proxy = null, askInContext = null, novelai 
     return { ...value, roster }
   }
 
+  const withCard = (id, fn) => (store.withCard ? store.withCard(id, fn) : fn())
+
+  // Extra actors participate in particular chats. Their per-story voice stays separate
+  // from the permanent roster, so selecting a voice cannot add an actor to another chat.
+  async function voiceCast(card, chat, withProfiles = false) {
+    if (chat && chat.cardId !== card.id) throw httpError(400, '当前对话与故事卡不匹配。')
+    const roster = card.media?.roster ?? []
+    const active = new Set(participatingActorIds(chat))
+    const actorIds = [...active, ...roster.map(row => row.actorId).filter(Boolean)]
+    const actors = actorIds.length ? await store.actors.getMany(actorIds) : []
+    const byId = new Map(actors.map(actor => [actor.id, actor]))
+    const extras = actors.filter(actor => active.has(actor.id) && actor.kind !== 'pc' && actor.id !== chat?.playerActorId)
+    const lore = withProfiles ? structuredWorldbookCharacters(card) : new Map()
+    const rows = new Map()
+    const add = (key, entry, actor) => {
+      const name = entry?.name ?? actor.name
+      const detail = withProfiles ? [actor?.speechStyle, actor?.summary, actor?.personality, entry?.tone,
+        lore.get(name)?.snippets[0], actor?.appearance, entry?.looks, entry?.kind === 'girl' ? '女性' : entry?.kind === 'boy' ? '男性' : ''] : []
+      const inherited = actor && card.media?.actorVoiceOverrides?.[actor.id]
+      rows.set(key, { name, entry, profile: detail.filter(Boolean).map(part => String(part).slice(0, 180)).join('；').slice(0, 560),
+        assigned: entry?.player || entry?.whole || actor?.kind === 'pc' || entry?.voice || actor?.voice || inherited })
+    }
+    const names = new Set(roster.map(row => row.name))
+    for (const entry of roster) {
+      const matches = entry.actorId ? [] : extras.filter(actor => actor.name === entry.name)
+      add(entry.id, entry, byId.get(entry.actorId) || (matches.length === 1 ? matches[0] : null))
+    }
+    for (const actor of extras) {
+      if (!names.has(actor.name) && !roster.some(row => row.actorId === actor.id)) add(actor.id, null, actor)
+    }
+    return rows
+  }
+
+  async function fillCardVoices(cardId, body) {
+    const pool = Object.hasOwn(body, 'fillMissingNpcVoices')
+    if (pool && Object.hasOwn(body, 'fillMissingRosterVoices')) throw httpError(400, '请分别填写人物或路人音色池。')
+    const items = pool ? body.fillMissingNpcVoices : body.fillMissingRosterVoices
+    const requested = await verifiedVoicePicks(items, voices.list, body.voicePickScope)
+    const labels = pool && new Map(items.map(row => [row.key, row.name]))
+    const applied = await withCard(cardId, async () => {
+      const card = await store.getCard(cardId)
+      const chat = body.chatId ? await store.getChat(body.chatId) : null
+      if (chat && chat.cardId !== cardId) throw httpError(400, '当前对话与故事卡不匹配。')
+      const rows = pool ? new Map((card.media?.npcVoices ?? []).map(entry => [entry.id, { entry,
+        assigned: !!entry.voice || entry.label !== labels.get(entry.id) }])) : await voiceCast(card, chat)
+      const keys = []
+      for (const [key, voice] of requested) {
+        const row = rows.get(key)
+        if (!row || row.assigned) continue
+        if (row.entry) row.entry.voice = voice
+        else {
+          card.media ??= {}
+          card.media.actorVoiceOverrides = { ...card.media.actorVoiceOverrides, [key]: voice }
+        }
+        keys.push(key)
+      }
+      if (keys.length) await store.saveCard(card)
+      return keys
+    })
+    return { ...(await cardMediaView(cardId)), voicePickApplied: applied }
+  }
+
   /** Save the form; pictures of members no longer on the roster go too. */
   async function saveCardMedia(cardId, body) {
-    const card = await store.getCard(cardId)
-    card.media = cleanCardMedia(body, card.media)
-    await store.saveCard(card)
+    if (Object.hasOwn(body ?? {}, 'fillMissingRosterVoices') || Object.hasOwn(body ?? {}, 'fillMissingNpcVoices')) return fillCardVoices(cardId, body)
+    const card = await withCard(cardId, async () => {
+      const current = await store.getCard(cardId)
+      current.media = cleanCardMedia(body, current.media)
+      await store.saveCard(current)
+      return current
+    })
     const keep = new Set(card.media.roster.map(entry => `${entry.id}.png`))
     let files = []
     try {
@@ -2623,16 +2841,20 @@ export function createMedia(store, { proxy = null, askInContext = null, novelai 
     await history?.drop(cardId, slot => {
       const [, member, outfit] = /^(?:roster|sprite|face|outfit):([\w-]+)(?::([\w-]+))?/.exec(slot) ?? []
       if (!member) return false
-      return !ids.has(member) || (slot.startsWith('outfit:') && !card.media.roster.find(entry => entry.id === member)?.wardrobe?.some(item => item.id === outfit))
+      return !ids.has(member) || (slot.startsWith('outfit:') && slot.split(':').length === 3 && !card.media.roster.find(entry => entry.id === member)?.wardrobe?.some(item => item.id === outfit))
     })
     return cardMediaView(cardId)
   }
 
   /** Copy a card's picture and voice settings, cast and reference pictures onto another card (a new version of it). */
   async function inheritCardMedia(fromId, toId) {
-    const [from, to] = await Promise.all([store.getCard(fromId), store.getCard(toId)])
-    to.media = cleanCardMedia(from.media ?? {})
-    await store.saveCard(to)
+    const from = await store.getCard(fromId)
+    const to = await withCard(toId, async () => {
+      const target = await store.getCard(toId)
+      target.media = cleanCardMedia(from.media ?? {})
+      await store.saveCard(target)
+      return target
+    })
     let files = []
     try {
       files = await readdir(rosterDir(fromId))
@@ -2832,6 +3054,10 @@ export function createMedia(store, { proxy = null, askInContext = null, novelai 
       })
       return { buffer, note, backend: label }
     }
+    if (media.imageBackend === 'qwen') {
+      const { buffer, note } = await qwenImage(media, flat, cardId, signal, cast, { scenery })
+      return { buffer, note, backend: media.qwenImageModel || DEFAULT_MEDIA.qwenImageModel }
+    }
     if (media.imageBackend === 'gemini') return { buffer: await geminiImage(media, flat, cardId, signal, cast, { scenery }), note: '', backend: media.geminiImageModel }
     if (media.imageBackend === 'sdwebui') return { buffer: await sdwebuiImage(media, flat, cardId, signal, cast, { scenery }), note: '', backend: 'SD WebUI' }
     const { buffer, note } = await openaiImage(media, flat, cardId, signal, cast)
@@ -2879,16 +3105,24 @@ export function createMedia(store, { proxy = null, askInContext = null, novelai 
    * → { buffer, backend, note }
    */
   /** @param choice - { backend, model } for this one (做成视觉小说 asks first), else as the settings say. */
-  async function drawSprite(cardId, entryId, signal, choice = {}) {
+  async function drawSprite(cardId, entryId, signal, choice = {}, { outfit, base } = {}) {
     const { roster, style } = await looksOf(cleanCardMedia((await store.getCard(cardId)).media))
-    const entry = roster.find(item => item.id === entryId)
-    if (!entry) throw httpError(404, msg`名单里没有这个角色`)
-    if (!entry.looks) throw httpError(400, msg`先在「配图与朗读 → 角色名册」里写${entry.name}的长相，再画立绘`)
+    const member = roster.find(item => item.id === entryId)
+    if (!member) throw httpError(404, msg`名单里没有这个角色`)
+    const reference = outfit ? base ?? await refFor(cardId, member) : null
+    if (!member.looks && !reference) throw httpError(400, msg`先在「配图与朗读 → 角色名册」里写${member.name}的长相，再画立绘`)
+    const entry = outfit ? { ...member, outfit, ...(reference ? { picture: reference } : {}) } : member
     const media = await settingsFor(choice)
     const tags = media.promptStyle === 'tags'
+    const change = outfit && reference && !tags
+      ? 'Use the reference for identity only. Keep the same face, hair, build and art style. Replace the clothing in the reference with the requested outfit. Use a neutral expression.'
+      : ''
+    const pose = tags && !entry.whole ? 'standing' : ''
+    const clothing = spriteOutfit(entry.outfit)
+    const action = [outfit && !tags ? 'wearing ' + clothing : clothing, pose].filter(Boolean).join(', ')
     const framing = entry.whole ? (tags ? WHOLE_SCENE : WHOLE_SCENE_NATURAL) : tags ? SPRITE_SCENE : SPRITE_SCENE_NATURAL
-    const cast = { scene: [style, framing].filter(Boolean).join(', '), characters: [{ entry, action: [spriteOutfit(entry.outfit), tags && !entry.whole ? 'standing' : ''].filter(Boolean).join(', '), position: '' }], solo: entry, lead: entry }
-    const plain = { ...media, comfyPurpose: 'sprite', imageShape: 'portrait', naiNegative: [media.naiNegative, SPRITE_NEGATIVE].filter(Boolean).join(', '), sdNegative: [media.sdNegative, SPRITE_NEGATIVE].filter(Boolean).join(', ') }
+    const cast = { scene: [style, framing, change].filter(Boolean).join(', '), characters: [{ entry, action, position: '' }], solo: entry, lead: entry }
+    const plain = { ...media, comfyPurpose: 'sprite', ...(outfit && reference ? { imageReference: true, geminiReference: true, naiReference: true } : {}), imageShape: 'portrait', naiNegative: [media.naiNegative, SPRITE_NEGATIVE].filter(Boolean).join(', '), sdNegative: [media.sdNegative, SPRITE_NEGATIVE].filter(Boolean).join(', ') }
     return render(plain, cardId, cast, cast, '', signal, { negative: SPRITE_NEGATIVE })
   }
 
@@ -2981,12 +3215,13 @@ export function createMedia(store, { proxy = null, askInContext = null, novelai 
    * face is to change. SD WebUI and a ComfyUI workflow without a reference
    * picture draw it anew from the looks. → { buffer, backend, note }
    */
-  async function drawExpression(cardId, entryId, expression, base, signal, choice = {}) {
+  async function drawExpression(cardId, entryId, expression, base, signal, choice = {}, outfit) {
     const look = EXPRESSION_LOOK[expression]
     if (!look) throw httpError(404, msg`没有这种表情`)
     const { roster, style } = await looksOf(cleanCardMedia((await store.getCard(cardId)).media))
-    const entry = roster.find(item => item.id === entryId)
-    if (!entry) throw httpError(404, msg`名单里没有这个角色`)
+    const member = roster.find(item => item.id === entryId)
+    if (!member) throw httpError(404, msg`名单里没有这个角色`)
+    const entry = outfit ? { ...member, outfit } : member
     const picture = base ?? (await rosterRef(cardId, entryId))
     if (!picture) throw httpError(400, msg`先给${entry.name}画或上传立绘，再画表情`)
     const media = await settingsFor(choice)
@@ -3191,14 +3426,41 @@ export function createMedia(store, { proxy = null, askInContext = null, novelai 
     const media = await settingsFor(choice)
     const { entry, from, model } = await avatarSubject(card, media, signal)
     const { style } = await looksOf(cleanCardMedia(card.media))
-    const cast = { scene: [style, AVATAR_SCENE].filter(Boolean).join(', '), characters: [{ entry, action: [entry.outfit, 'looking at viewer'].filter(Boolean).join(', '), position: '' }], solo: entry, lead: entry }
-    const plain = { ...media, imageShape: 'square', naiReference: false, imageReference: false, geminiReference: false, naiNegative: [media.naiNegative, AVATAR_NEGATIVE].filter(Boolean).join(', '), sdNegative: [media.sdNegative, AVATAR_NEGATIVE].filter(Boolean).join(', ') }
-    const { buffer, backend, note } = await render(plain, cardId, cast, cast, '', signal, { references: 'cast', negative: AVATAR_NEGATIVE })
-    const type = extOf('', buffer) === 'jpg' ? 'jpeg' : extOf('', buffer)
+    const { buffer, image, backend, note } = await renderAvatar({ media, entry, style, cardId }, signal)
     const how = from === 'draft' ? msg`名册里没有${card.name}的长相，这次由 ${model} 从卡里读出来画。` : from === 'description' ? msg`名册里没有${card.name}的长相，这次照着描述画；在「角色名册」里写好长相会更准。` : ''
     // Kept in 抽图历史 until taken (PUT /api/cards/:id/avatar with `history`), so drawing again loses nothing.
     const kept = await history?.push(cardId, 'avatar', { buffer, backend, source: 'drawn' })
-    return { image: `data:image/${type};base64,${buffer.toString('base64')}`, backend, from, note: [note, how].filter(Boolean).join(' '), ...(kept ? { history: kept.file } : {}) }
+    return { image, backend, from, note: [note, how].filter(Boolean).join(' '), ...(kept ? { history: kept.file } : {}) }
+  }
+
+  // The same square portrait pipeline for story cards and standalone profiles.
+  async function renderAvatar({ media, entry, style, cardId = null, direction = '' }, signal) {
+    const scene = [style, AVATAR_SCENE, direction].filter(Boolean).join(', ')
+    const action = [entry.outfit, 'looking at viewer'].filter(Boolean).join(', ')
+    const cast = { scene, characters: [{ entry, action, position: '' }], solo: entry, lead: entry }
+    const plain = { ...media, imageShape: 'square', naiReference: false, imageReference: false, geminiReference: false, naiNegative: [media.naiNegative, AVATAR_NEGATIVE].filter(Boolean).join(', '), sdNegative: [media.sdNegative, AVATAR_NEGATIVE].filter(Boolean).join(', ') }
+    const { buffer, backend, note } = await render(plain, cardId, cast, cast, '', signal, { references: cardId ? 'cast' : 'none', negative: AVATAR_NEGATIVE })
+    const ext = extOf('', buffer)
+    const type = ext === 'jpg' ? 'jpeg' : ext
+    return { buffer, image: `data:image/${type};base64,${buffer.toString('base64')}`, backend, note }
+  }
+
+  async function drawActorAvatar(profile, description, signal, choice = {}) {
+    const field = (value, limit) => typeof value === 'string' ? value.trim().slice(0, limit) : ''
+    const name = field(profile?.name, 40)
+    const looks = [
+      field(profile?.appearance, 320),
+      field(profile?.summary, 100),
+      field(profile?.personality, 60),
+      field(profile?.background, 100),
+    ].filter(Boolean).join(', ')
+    const direction = field(description, 400)
+    if (!looks && !name && !direction) throw httpError(400, msg`先填写人物设定或头像要求`)
+    const [entry] = cleanRoster([{ name: name || '角色', kind: 'other', looks: looks || name }])
+    const media = await settingsFor(choice)
+    const { style } = await looksOf(cleanCardMedia())
+    const { image, backend, note } = await renderAvatar({ media, entry, style, direction }, signal)
+    return { image, backend, note }
   }
 
   /**
@@ -3347,15 +3609,112 @@ export function createMedia(store, { proxy = null, askInContext = null, novelai 
   }
 
   /** 从账户读取音色 with the form's list and key; nothing is saved. */
-  async function accountVoices({ source, media: draft, keys = {} }, signal) {
-    return voices.accountVoices({ source, draft: await voiceDraft(draft, keys) }, signal)
+  async function accountVoices({ source, media: draft, keys, includeSystem = false, refreshCatalog = false }, signal) {
+    if (refreshCatalog === true) {
+      if (draft !== undefined || keys !== undefined) throw httpError(400, msg`请使用已保存的渠道设置同步官方目录。`)
+      return voices.accountVoices({ source, refreshCatalog: true }, signal)
+    }
+    return voices.accountVoices({ source, draft: await voiceDraft(draft, keys ?? {}), includeSystem }, signal)
+  }
+
+  async function voiceModels({ source, media: draft, keys = {} }, signal) {
+    return voices.voiceModels({ source, draft: await voiceDraft(draft, keys) }, signal)
+  }
+
+  /** 克隆音色: upload audio to the selected cloud provider and return { source, voice, ref }. */
+  async function cloneVoice({ source, name, voiceId, refText, audio, audioType, consentAudio, consentType, media: draft, keys = {} }, signal) {
+    return voices.cloneVoice({ source, name, voiceId, refText, audio, audioType, consentAudio, consentType, draft: await voiceDraft(draft, keys) }, signal)
+  }
+
+  /** Match existing voices on demand. Only the numbered recommendations are returned; saving remains with the caller. */
+  async function autoPickVoices(body, signal, loadDraft, onBatch) {
+    const scope = voicePickScope(body)
+    const requested = voicePickTargets(body.targets)
+    const [source] = (await voices.list(scope.source)).sources
+    const candidates = voicePickCandidates(source, scope)
+    const chat = body.chatId ? await store.getChat(body.chatId) : null
+    const draft = scope.kind === 'cast' && body.draftId ? await loadDraft(body.draftId) : null
+    let targets = requested
+    const skipped = []
+    if (scope.kind === 'cast' && (draft || body.cardId || chat?.cardId)) {
+      let rows
+      if (draft) {
+        const people = new Map((draft.plan?.characters ?? []).map(person => [person.id || person.name, person]))
+        rows = new Map((draft.npcVoiceRows ?? []).map(row => {
+          const p = people.get(row.key) ?? {}
+          const personality = typeof p.personality === 'string' ? p.personality : [p.personality?.base].concat(p.personality?.main ?? []).filter(Boolean).join('、')
+          const profile = [p.voice, p.speech, p.gender, p.age, p.identity, p.role, personality, p.looks_tags].filter(Boolean).join('；')
+          return [row.key, { name: row.name, assigned: row.voice || row.keepDefault, profile }]
+        }))
+      } else {
+        const card = await store.getCard(body.cardId || chat.cardId)
+        rows = await voiceCast(card, chat, true)
+      }
+      targets = requested.flatMap(target => {
+        const row = rows.get(target.key)
+        if (!row || row.assigned) {
+          skipped.push({ key: target.key, reason: '人物已有音色、已选用默认音色，或已离开名册。' })
+          return []
+        }
+        return [{ ...target, name: row.name, profile: [row.profile, target.profile].filter(Boolean).join('；').slice(0, 560) }]
+      })
+    }
+    let helper, words
+    const ask = async (request, batch) => {
+      if (!helper) {
+        helper = await helperTarget(chat || draft || {}, await settings(), '请选择用于 AI 选音的文字辅助模型或默认对话模型。')
+        if (isGoogle(helper.provider)) {
+          const host = new URL(helper.provider.baseURL).hostname
+          if (!/^(?:[a-z0-9-]+-)?aiplatform\.googleapis\.com$|^aiplatform\.(?:us|eu)\.rep\.googleapis\.com$/.test(host)) {
+            throw httpError(400, 'Google 文字辅助模型请选择 Google Cloud Agent Platform 渠道。')
+          }
+        }
+        words = await store.getBlockWords()
+      }
+      if (onBatch) {
+        const model = helper.provider.models?.find(entry => entry.id === helper.modelId)
+        onBatch({ ...batch, model: helper.ref, label: [helper.provider.name, model?.label || helper.modelId].filter(Boolean).join(' · ') })
+      }
+      try {
+        return await complete(helper.provider, helper.modelId, blockRequest(request, words), { proxy: proxyNow() })
+      } catch (error) {
+        if (error.status || signal?.aborted) throw error
+        throw httpError(502, providerError(helper.provider, error))
+      }
+    }
+    const result = await recommendVoices(scope, targets, candidates, ask, signal)
+    return { ...result, unmatched: [...result.unmatched, ...skipped] }
+  }
+
+  /** Ask the helper model to pick the best-matching NPC pool voice for an unrostered speaker. */
+  async function pickNpcVoice({ chatId = '', speaker = '', context = '', pool = [] }, signal) {
+    const valid = cleanNpcVoices(pool).filter(item => item.voice && item.label)
+    if (!valid.length || !speaker) return { id: '', voice: '' }
+    try {
+      const media = await settings()
+      const chat = chatId ? await store.getChat(chatId).catch(() => null) : null
+      const { provider, modelId } = await helperTarget(chat ?? {}, media)
+      const list = valid.map((item, i) => `${i + 1}. ${item.label}`).join('\n')
+      const messages = [
+        { role: 'system', content: '你是配音导演。根据说话人名字和台词上下文，从可选路人音色池里选出最贴合的一条。只输出对应的数字编号（例如 1），不要任何解释。' },
+        { role: 'user', content: `说话人：${String(speaker).slice(0, 60)}\n上下文：${String(context).slice(0, 500)}\n\n可选音色池：\n${list}` },
+      ]
+      const result = await complete(provider, modelId, { messages, maxTokens: 20, temperature: 0, signal }, { proxy: proxyNow() })
+      const m = /\d+/.exec(String(result?.text ?? ''))
+      const idx = m ? Number(m[0]) - 1 : -1
+      const picked = idx >= 0 && idx < valid.length ? valid[idx] : null
+      return picked ? { id: picked.id, voice: picked.voice } : { id: '', voice: '' }
+    } catch {
+      return { id: '', voice: '' }
+    }
   }
 
   /** 语音输入: one recording as text, with the saved settings or the form's (试一试). Nothing is kept. */
   async function transcribe({ audio, type, names, media: draft }, signal) {
     const media = draft && typeof draft === 'object' ? cleanSettings(draft, await settings()) : await settings()
+    if (features?.isolatedPreview && media.sttSource === 'local') throw httpError(403, msg`隔离试用版已停用设备同步和本机转写服务。`)
     return listen.transcribe({ media, audio: readAudio(audio, type), names: Array.isArray(names) ? names : [] }, signal)
   }
 
-  return { drawOutfit, draftWardrobe, cardMediaOf: card => cleanCardMedia(card?.media), drawDecor, drawOptionPicture, drawFoe, drawSkill, defaults, settings, cleanSettings, ownBackends: ownBackendViews, naiStatus, setNaiToken, setNaiUrl, naiCheck, imageKeyStatus, setImageKey, urlProvider, cardMediaView, saveCardMedia, inheritCardMedia, draftRoster, draftRosterFromChat, draftPlaces, drawPortrait, drawCardArt, drawAvatar, drawScenery, drawBackdrop, drawSprite, drawExpression, drawSticker, drawsFromPicture, editsPicture, editEyes, settingsFor, labelExpressions, readRosterRef, saveRosterRef, removeRosterRef, writeImagePrompt, generateImage, putImage, readImage, removeImage, removeChatMedia, copyChatMedia, loras, voices: voices.list, personaList: voices.personaList, ttsKeyStatus: voices.ttsKeyStatus, setTtsKey: voices.setTtsKey, voiceKeys: voices.keyStatus, setVoiceKey: voices.setKey, speak, previewVoice, accountVoices, transcribe, loadWorkflow, saveWorkflow, describeWorkflow, purposeWorkflows, comfyModels, tagWorkflow, useWorkflowTag, stampPresets, pruneWorkflows }
+  return { drawOutfit, draftWardrobe, cardMediaOf: card => cleanCardMedia(card?.media), drawDecor, drawOptionPicture, drawFoe, drawSkill, defaults, settings, cleanSettings, ownBackends: ownBackendViews, naiStatus, setNaiToken, setNaiUrl, naiCheck, imageKeyStatus, setImageKey, urlProvider, cardMediaView, saveCardMedia, inheritCardMedia, draftRoster, draftRosterFromChat, draftPlaces, drawPortrait, drawCardArt, drawAvatar, drawActorAvatar, drawScenery, drawBackdrop, drawSprite, drawExpression, drawSticker, drawsFromPicture, editsPicture, editEyes, settingsFor, labelExpressions, readRosterRef, saveRosterRef, removeRosterRef, writeImagePrompt, generateImage, putImage, readImage, removeImage, removeChatMedia, copyChatMedia, loras, voices: voices.list, personaList: voices.personaList, ttsKeyStatus: voices.ttsKeyStatus, setTtsKey: voices.setTtsKey, voiceKeys: voices.keyStatus, setVoiceKey: voices.setKey, realtimePaygKey: voices.realtimePaygKey, speak, previewVoice, accountVoices, voiceModels, cloneVoice, autoPickVoices, pickNpcVoice, transcribe, loadWorkflow, saveWorkflow, describeWorkflow, purposeWorkflows, comfyModels, tagWorkflow, useWorkflowTag, stampPresets, pruneWorkflows }
 }

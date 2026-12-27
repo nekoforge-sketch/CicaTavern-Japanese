@@ -27,7 +27,7 @@ import { imageKind } from './appearance.mjs'
 import { cleanCardMedia } from './media.mjs'
 import { cleanScripts, marked } from './regex.mjs'
 import { withoutMarks } from '../web/shared/regex.js'
-import { isRosterId } from './roster.mjs'
+import { isRosterId, ROSTER_MAX } from './roster.mjs'
 import { MAX_SKILL_PICTURES } from '../web/shared/game/sheet.js'
 import { MAX_CG_VIDEO_BYTES, cgKind, groupStyles, readCgs } from './card-cgs.mjs'
 import { STYLE_ID, stylesOf } from '../web/shared/art-styles.js'
@@ -36,11 +36,12 @@ import { readStickers } from './stickers.mjs'
 import { readCardImages } from './card-images.mjs'
 import { IMAGE_FILE, MAX_IMAGE_BYTES, cleanImageIndex } from '../web/shared/card-images.js'
 import { cleanPack } from '../web/shared/stickers.js'
-import { httpError, readJsonFile, writeJson } from './store.mjs'
+import { httpError, newId, readJsonFile, writeJson } from './store.mjs'
 import { msg } from './i18n.mjs'
 import { crcOf, zipParts } from './update/zip.mjs'
 import { EXPRESSIONS } from '../web/shared/stage.js'
 import { cleanLive } from '../web/shared/sprite-live.js'
+import { cleanOutfitName, outfitKey } from '../web/shared/outfits.js'
 import { zipData, zipEntries } from '../web/shared/zip.js'
 import { isDiskFile, zipProblem, zipSource } from './workshop/zip-source.mjs'
 
@@ -78,7 +79,8 @@ const sizeOf = file => stat(file).then(info => (info.isFile() ? info.size : 0), 
 function stylesBeside(manifest, parts) {
   const out = new Set()
   const faces = [manifest.expressions, manifest.outfits].flatMap(all => Object.values(record(all)).flatMap(own => Object.values(record(own))))
-  for (const picture of parts.has('sprites') ? [...Object.values(record(manifest.sprites)), ...faces] : []) {
+  const variants = faces.flatMap(item => [item, item?.sprite, ...Object.values(record(item?.expressions))])
+  for (const picture of parts.has('sprites') ? [...Object.values(record(manifest.sprites)), ...variants] : []) {
     for (const [id, styled] of Object.entries(stylesOf(picture))) if (styled.file !== picture.file) out.add(id)
   }
   for (const group of parts.has('cgs') && Array.isArray(manifest.cgs) ? manifest.cgs : []) {
@@ -90,6 +92,23 @@ function stylesBeside(manifest, parts) {
 /** A set's scripts whatever their ids: two sets with the same scripts are the same set. */
 // What the scripts do, not where they came from: the same set from an earlier version of the card is attached, not doubled.
 const scriptsKey = scripts => JSON.stringify(withoutMarks(cleanScripts(scripts)).map(({ id: _id, ...script }) => script))
+
+function outfitMeta(key, set) {
+  const name = cleanOutfitName(set?.name)
+  if (!name || !key || key === 'default' || outfitKey(name) !== key || !/^[a-f0-9]{12}$/.test(set.id)) return null
+  const alias = outfitKey(set.alias)
+  return { id: set.id, name, ...(alias && alias !== key && alias !== 'default' ? { alias } : {}) }
+}
+
+async function takeFaces(faces, take, existing = {}) {
+  const kept = { ...existing }
+  for (const [name, face] of Object.entries(record(faces))) {
+    if (!EXPRESSIONS.includes(name) || name === 'neutral') continue
+    const saved = await take(face, kept[name])
+    if (saved) kept[name] = saved
+  }
+  return kept
+}
 
 /** The parts asked for that exist as parts, sprites with their roster. */
 export function cleanParts(include) {
@@ -132,22 +151,22 @@ export function createCardPacks(store, { rulebooks, regex, look = null, cgs = nu
     const sprites = {}
     const expressions = {}
     const outfits = {}
-    const spriteFiles = []
-    let spriteCount = 0
+    const spriteFiles = new Map()
+    const spriteNames = new Set()
     // A picture with the 立绘微动 extra pictures it has (plans/31), each a file beside it, and the same picture in the
     // card's other styles (plans/37).
     const takeOne = async value => {
       if (!FILE.test(value?.file ?? '')) return null
-      const file = await picture(`sprites/${value.file}`, at(cardId, 'sprites', value.file))
+      const file = spriteFiles.get(value.file) ?? await picture(`sprites/${value.file}`, at(cardId, 'sprites', value.file))
       if (!file) return null
-      spriteFiles.push(file)
-      spriteCount++
+      spriteNames.add(value.file)
+      spriteFiles.set(value.file, file)
       const { live: _live, styles: _styles, ...rest } = value
       const live = {}
       for (const [kind, name] of Object.entries(cleanLive(value.live) ?? {})) {
-        const extra = await picture(`sprites/${name}`, at(cardId, 'sprites', name))
+        const extra = spriteFiles.get(name) ?? await picture(`sprites/${name}`, at(cardId, 'sprites', name))
         if (!extra) continue
-        spriteFiles.push(extra)
+        spriteFiles.set(name, extra)
         live[kind] = name
       }
       return Object.keys(live).length ? { ...rest, live } : rest
@@ -168,23 +187,32 @@ export function createCardPacks(store, { rulebooks, regex, look = null, cgs = nu
     }
     for (const [id, faces] of Object.entries(record(kept?.expressions))) {
       if (!ids.has(id)) continue
-      const own = {}
-      for (const [name, face] of Object.entries(record(faces))) {
-        const taken = EXPRESSIONS.includes(name) && name !== 'neutral' ? await take(face) : null
-        if (taken) own[name] = taken
-      }
+      const own = await takeFaces(faces, take)
       if (Object.keys(own).length) expressions[id] = own
+    }
+    for (const [id, wardrobe] of Object.entries(record(kept?.outfits))) {
+      if (!ids.has(id)) continue
+      const sets = {}
+      for (const [key, set] of Object.entries(record(wardrobe))) {
+        const meta = outfitMeta(key, set)
+        if (!meta) continue
+        const sprite = await take(set.sprite)
+        sets[key] = { ...meta, ...(sprite ? { sprite } : {}), expressions: await takeFaces(set.expressions, take) }
+      }
+      if (Object.keys(sets).length) outfits[id] = sets
     }
     // 衣柜: a 立绘 per outfit still in it.
     for (const entry of media.roster) {
-      const own = {}
+      const own = outfits[entry.id] ?? {}
       for (const item of entry.wardrobe ?? []) {
         const taken = await take(record(record(kept?.outfits)[entry.id])[item.id])
         if (taken) own[item.id] = taken
       }
       if (Object.keys(own).length) outfits[entry.id] = own
     }
-    if (spriteFiles.length) found.sprites = { count: spriteCount, files: spriteFiles, sprites, expressions, outfits }
+    if (spriteFiles.size || Object.keys(outfits).length) {
+      found.sprites = { count: spriteNames.size, files: [...spriteFiles.values()], sprites, expressions, outfits }
+    }
 
     const listed = (await readJsonFile(at(cardId, 'scenes.json'), null))?.scenes
     const scenes = []
@@ -452,11 +480,23 @@ export function createCardPacks(store, { rulebooks, regex, look = null, cgs = nu
     const settings = parts.has('settings') ? Object.fromEntries(SETTINGS.filter(key => record(manifest.settings)[key] !== undefined).map(key => [key, manifest.settings[key]])) : {}
     let roster = before.roster
     if (parts.has('roster') && Array.isArray(manifest.roster)) {
-      // Without the settings part, a pack's cast says nothing of LoRAs and voices, whatever its file holds.
-      const packed = cleanCardMedia({ roster: manifest.roster }).roster.map(entry => (parts.has('settings') ? entry : { ...entry, ...Object.fromEntries(ENTRY_SETTINGS.map(key => [key, before.roster.find(old => old.id === entry.id)?.[key] ?? (key === 'loraStrength' ? 0.8 : '')])) }))
-      const taken = new Set(packed.flatMap(entry => [entry.id, entry.name]))
-      roster = [...packed, ...before.roster.filter(entry => !taken.has(entry.id) && !taken.has(entry.name))]
-      arrived.roster = packed.length
+      const packed = cleanCardMedia({ roster: manifest.roster }).roster
+      const actorIds = new Set((await store.actors.list()).map(actor => actor.id))
+      const updatedIds = new Set(packed.map(entry => entry.id))
+      const packedNames = new Set(packed.map(entry => entry.name))
+      const kept = before.roster.filter(entry => !updatedIds.has(entry.id) && (entry.actorId || entry.sourceKey || !packedNames.has(entry.name)))
+      const protectedRows = kept.filter(entry => entry.actorId || entry.sourceKey)
+      const existingRows = packed.filter(entry => before.roster.some(old => old.id === entry.id))
+      const newRows = packed.filter(entry => !existingRows.includes(entry))
+      const selected = [...existingRows, ...newRows].slice(0, ROSTER_MAX - protectedRows.length)
+      const incoming = selected.map(({ actorId, ...entry }) => {
+        const old = before.roster.find(row => row.id === entry.id)
+        const link = old ? old.actorId : actorIds.has(actorId) ? actorId : ''
+        const settings = parts.has('settings') ? {} : Object.fromEntries(ENTRY_SETTINGS.map(key => [key, old?.[key] ?? (key === 'loraStrength' ? 0.8 : '')]))
+        return { ...entry, ...settings, ...(old?.sourceKey ? { sourceKey: old.sourceKey, player: old.player } : {}), ...(link ? { actorId: link } : {}) }
+      })
+      roster = [...incoming, ...protectedRows, ...kept.filter(entry => !protectedRows.includes(entry))]
+      arrived.roster = incoming.length
     }
     if (arrived.roster || Object.keys(settings).length) {
       card.media = cleanCardMedia({ ...settings, roster }, before)
@@ -478,6 +518,7 @@ export function createCardPacks(store, { rulebooks, regex, look = null, cgs = nu
       const sprites = { ...record(kept.sprites) }
       const expressions = { ...record(kept.expressions) }
       const outfits = { ...record(kept.outfits) }
+      let restoredOutfits = false
       // How many records show each file (by its name in small letters: Windows and Mac tell no others apart). A pack
       // names its files as it likes: one of a name another record shows (a 画风包 with the card's own file names) is
       // saved under a new one, never over that record's picture.
@@ -529,13 +570,25 @@ export function createCardPacks(store, { rulebooks, regex, look = null, cgs = nu
       }
       for (const [id, faces] of Object.entries(record(manifest.expressions))) {
         if (!ids.has(id)) continue
-        const own = { ...record(expressions[id]) }
-        for (const [name, face] of Object.entries(record(faces))) {
-          if (!EXPRESSIONS.includes(name) || name === 'neutral') continue
-          const saved = await take(face, own[name])
-          if (saved) own[name] = saved
-        }
+        const own = await takeFaces(faces, take, record(expressions[id]))
         if (Object.keys(own).length) expressions[id] = own
+      }
+      for (const [id, wardrobe] of Object.entries(record(manifest.outfits))) {
+        if (!ids.has(id)) continue
+        const sets = { ...record(outfits[id]) }
+        for (const [key, set] of Object.entries(record(wardrobe))) {
+          const meta = outfitMeta(key, set)
+          if (!meta) continue
+          const previous = Object.hasOwn(sets, key) ? sets[key] : null
+          const usedIds = new Set(Object.entries(sets).filter(([other]) => other !== key).map(([, outfit]) => outfit?.id))
+          if (previous?.id) meta.id = previous.id
+          while (usedIds.has(meta.id)) meta.id = newId().slice(0, 12)
+          const sprite = await take(set.sprite, previous?.sprite) ?? previous?.sprite
+          const faces = await takeFaces(set.expressions, take, record(previous?.expressions))
+          sets[key] = { ...meta, ...(sprite ? { sprite } : {}), expressions: faces }
+          restoredOutfits = true
+        }
+        if (Object.keys(sets).length) outfits[id] = sets
       }
       for (const entry of cleanCardMedia(card.media).roster) {
         const own = { ...record(outfits[entry.id]) }
@@ -545,7 +598,9 @@ export function createCardPacks(store, { rulebooks, regex, look = null, cgs = nu
         }
         if (Object.keys(own).length) outfits[entry.id] = own
       }
-      if (arrived.sprites) await writeJson(at(cardId, 'sprites.json'), { sprites, expressions, ...(Object.keys(outfits).length ? { outfits } : {}) })
+      if (arrived.sprites || restoredOutfits) await writeJson(at(cardId, 'sprites.json'), {
+        ...kept, sprites, expressions, outfits,
+      })
     }
 
     if (parts.has('scenes') && Array.isArray(manifest.scenes)) {
@@ -652,7 +707,7 @@ export function createCardPacks(store, { rulebooks, regex, look = null, cgs = nu
       await rulebooks.change(cardId, current => {
         const { foes: packed, ...rest } = manifest.rules
         const foes = Object.fromEntries(Object.entries(record(packed)).map(([name, foe]) => [name, { ...record(foe), ...(current.foes[name]?.file ? { file: current.foes[name].file } : {}) }]))
-        return { ...rest, foes: { ...current.foes, ...foes } }
+        return { ...rest, ...(current.coc7Start && !rest.coc7Start ? { coc7Start: current.coc7Start } : {}), ...(current.coc7Combat && !rest.coc7Combat ? { coc7Combat: current.coc7Combat } : {}), foes: { ...current.foes, ...foes } }
       })
       arrived.rules = true
     }

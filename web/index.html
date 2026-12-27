@@ -147,7 +147,7 @@
       <header class="brand">
         <img class="brand-mark" src="/icon.png" alt="" width="38" height="38">
         <span class="brand-line"><span class="brand-name">CicaTavern</span><button type="button" class="brand-version" id="whatsnew-open" title="这一版更新了什么" hidden></button></span>
-        <span class="brand-sub">用自己的 API 游玩角色卡</span>
+        <span class="brand-sub">用自己的 API 游玩互动故事</span>
         <button type="button" class="pane-fold" id="fold-left" title="收起左栏" aria-label="收起左栏" aria-controls="left">
           <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m12 5-5 5 5 5" /></svg>
         </button>
@@ -159,34 +159,74 @@
         <span>创意工坊</span>
       </button>
       <div class="pane-actions">
-      <label class="import" title="SillyTavern 角色卡（PNG/JSON）、世界书或预设（JSON），也可以直接把文件拖进窗口">
-        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3v10m0 0-4-4m4 4 4-4M4 16h12" /></svg>
-        <span class="wide-label">导入角色卡、世界书或预设</span>
-        <span class="short-label">导入</span>
-        <input type="file" id="import-input" accept=".png,.json,.zip,.cicapack,.charx,.txt,.md,.epub,image/png,application/json,application/zip,text/plain,application/epub+zip" multiple hidden>
-      </label>
-      <button class="import forge-open" id="forge-open" type="button" title="和创作向导聊一聊，把一个模糊的想法慢慢聊成一张完整的角色卡">
-        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 16c3.5-.6 6.3-2.4 8.4-5.4L16 5l-1-1-5.6 3.6C6.4 9.7 4.6 12.5 4 16Z" /><path d="M8.5 11.5 4 16" /></svg>
-        <span>创作角色卡</span>
-      </button>
+        <button class="import butler-entry" id="butler-open" type="button" title="全局 AI 管家：解答系统疑问、诊断当前配置、预览并代改设定" aria-label="AI 管家" aria-controls="butler-drawer" aria-expanded="false">
+          <span>✦ AI 管家 · 系统答疑与修改</span>
+        </button>
+        <div class="pane-actions-row">
+          <button class="import forge-open" id="forge-open" type="button" title="和创作向导聊一聊，把一个模糊的想法慢慢聊成一个完整的故事">
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 16c3.5-.6 6.3-2.4 8.4-5.4L16 5l-1-1-5.6 3.6C6.4 9.7 4.6 12.5 4 16Z" /><path d="M8.5 11.5 4 16" /></svg>
+            <span>创建故事</span>
+          </button>
+          <label class="import" title="导入角色卡、世界书或预设，也可以拖入故事包和原作文件（PNG、JSON、ZIP、TXT、MD、EPUB）">
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3v10m0 0-4-4m4 4 4-4M4 16h12" /></svg>
+            <span class="wide-label">导入故事、世界书或预设</span>
+            <span class="short-label">导入</span>
+            <input type="file" id="import-input" accept=".png,.json,.zip,.cicapack,.charx,.txt,.md,.epub,image/png,application/json,application/zip,text/plain,application/epub+zip" multiple hidden>
+          </label>
+        </div>
       <button class="import novel-vn-start" id="novel-vn-open" type="button" title="导入一部小说（txt、md、epub），在视觉小说模式里一章一章地读：说话的人有立绘和配音，关键的一幕画成 CG">
         <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 5.5C8.3 4.3 6 3.8 3.5 4v11c2.5-.2 4.8.3 6.5 1.5 1.7-1.2 4-1.7 6.5-1.5V4c-2.5-.2-4.8.3-6.5 1.5Z" /><path d="M10 5.5v11" /></svg>
         <span>读小说</span>
       </button>
       </div>
-      <div class="section-title row">
-        <span>角色卡</span>
-        <span class="row-actions">
-          <button class="btn small ghost" id="open-gallery" type="button" title="所有卡和对话里的图：配图、CG、背景、立绘，选好后批量导出或删除">图库</button>
-          <button class="btn small ghost" id="open-books" type="button" title="导入的世界书：改名、导出、挂到哪些卡上，逐条或成批编辑条目">世界书</button>
+      <div class="section-title row sidebar-tabs">
+        <span class="sidebar-tab-group">
+          <button class="sidebar-tab active" id="tab-stories" type="button">故事</button>
+          <button class="sidebar-tab" id="tab-actors" type="button">人物</button>
+          <button class="sidebar-tab" id="open-books" type="button" title="导入的世界书：改名、导出、挂到哪些卡上，逐条或成批编辑条目">世界书</button>
+          <button class="sidebar-tab" id="open-gallery" type="button" title="所有卡和对话里的图：配图、CG、背景、立绘，选好后批量导出">图库</button>
         </span>
       </div>
       <ul class="card-list" id="card-list"></ul>
-      <div class="list-split" id="list-split" role="separator" aria-orientation="horizontal" aria-label="角色卡和对话列表的高度" title="上下拖动调整角色卡和对话列表的高度，双击恢复默认" tabindex="0"><i></i></div>
+      <div class="actor-panel" id="actor-panel" hidden>
+        <label class="list-search actor-search-box" id="actor-filter-bar">
+          <span class="list-search-icon" aria-hidden="true">
+            <svg viewBox="0 0 20 20"><circle cx="9" cy="9" r="6" /><path d="m13.5 13.5 3.5 3.5" /></svg>
+          </span>
+          <input type="search" id="actor-search" placeholder="搜索人物：名字、别名、分组" aria-label="搜索人物">
+        </label>
+        <div class="actor-toolbar">
+          <div class="actor-filters" id="actor-role-filters">
+            <button type="button" class="actor-filter active" data-role="all">全部</button>
+            <button type="button" class="actor-filter" data-role="npc">NPC</button>
+            <button type="button" class="actor-filter" data-role="pc">我的角色</button>
+          </div>
+          <div class="actor-toolbar-actions">
+            <button type="button" class="btn small" id="actor-organize-btn" title="多选人物批量分配或移出分组">分组</button>
+            <button type="button" class="btn small" id="group-chat-btn" title="挑选多位人物与世界书自由群聊">群聊</button>
+            <button type="button" class="btn small" id="actor-import-btn">导入人物卡</button>
+            <button type="button" class="btn small primary" id="new-actor-btn">+ 新建</button>
+            <input type="file" id="actor-import-file" accept=".tavernactor" hidden>
+          </div>
+        </div>
+        <div class="actor-batch-bar" id="actor-batch-bar" hidden>
+          <div class="actor-batch-head">
+            <span class="actor-batch-count" id="actor-batch-count">已选 0 位</span>
+            <button type="button" class="btn small ghost" id="actor-batch-done-btn">完成</button>
+          </div>
+          <input type="text" id="actor-batch-group-input" class="actor-batch-input" placeholder="输入或选择分组名" aria-label="目标分组名">
+          <div class="actor-batch-actions">
+            <button type="button" class="btn small primary" id="actor-batch-apply-btn">移入分组</button>
+            <button type="button" class="btn small" id="actor-batch-clear-btn" title="从所属分组移出（设为未分组）">移出分组</button>
+          </div>
+        </div>
+        <ul class="actor-list" id="actor-list"></ul>
+      </div>
+      <div class="list-split" id="list-split" role="separator" aria-orientation="horizontal" aria-label="故事和对话列表的高度" title="上下拖动调整故事和对话列表的高度，双击恢复默认" tabindex="0"><i></i></div>
       <div class="section-title row">
         <span>对话</span>
         <span class="row-actions">
-          <label class="btn small ghost" id="import-story-label" title="导入剧情存档（.json，在这张角色卡下接着写）、对话包（.tavernchat，整段对话连同配图，自动放到同名角色卡下）或 SillyTavern 的对话记录（.jsonl，每一轮都导进来，放在这张角色卡下）；可以一次选多个" aria-disabled="true">
+          <label class="btn small ghost" id="import-story-label" title="导入剧情存档（.json，在这个故事下接着写）、对话包（.tavernchat，整段对话连同配图，自动放到同名故事下）或 SillyTavern 的对话记录（.jsonl，每一轮都导进来，放在这个故事下）；可以一次选多个" aria-disabled="true">
             导入存档<input type="file" id="import-story" accept=".json,.jsonl,.tavernchat,application/json,application/octet-stream" multiple hidden disabled>
           </label>
           <button class="btn small" id="new-chat" disabled>新对话</button>
@@ -204,22 +244,24 @@
 
     <main class="stage">
       <div class="topbar">
-        <button class="btn ghost icon pane-toggle left" id="toggle-left" title="角色卡与对话" aria-label="角色卡与对话" aria-controls="left" aria-expanded="false">
+        <button class="btn ghost icon pane-toggle left" id="toggle-left" title="故事与对话" aria-label="故事与对话" aria-controls="left" aria-expanded="false">
           <svg class="drawer-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 5h14M3 10h14M3 15h14" /></svg>
           <svg class="dock-icon" viewBox="0 0 20 20" aria-hidden="true"><rect x="3" y="4" width="14" height="12" rx="2" /><path d="M8 4v12" /></svg>
         </button>
-        <div class="topbar-title" id="chat-title">选择一张角色卡开始</div>
-        <!-- On a phone, a row of their own (scrolling sideways when they do not fit) and the 全屏 button after it;
-             wider, both wrappers step aside (display: contents). -->
+        <div class="topbar-title" id="chat-title">选择一个故事开始</div>
+        <!-- The desktop tool strip scrolls within the middle pane if needed. Phones use a separate row. -->
         <div class="topbar-row" id="topbar-row" hidden>
           <div class="topbar-pills">
             <button class="pill" id="chat-preset" title="这个对话用的预设" hidden></button>
             <select class="pill model-select" id="chat-model" title="这个对话用的模型（缓存按模型区分，切换后下一轮会重新写入缓存）" hidden></select>
-            <button class="pill" id="memory-book" title="长期记忆（Beta）：记忆簿" hidden>记忆<span class="ctx-use" id="memory-count" hidden></span></button>
             <button class="pill" id="chat-plot" title="剧本：让故事按写好的路线走" hidden>剧本</button>
             <button class="pill" id="chat-group" title="群聊显示：每个人说的话画成带头像的气泡，旁白照常" aria-pressed="false" hidden>群聊</button>
             <select class="pill think-select" id="chat-thinking" title="这个对话的回复思考多少。默认跟随设置和供应商；选了别的只管这个对话，下一轮起生效" hidden></select>
-            <button class="pill" id="compact-chat" title="把前面的剧情压缩成一份存档，之后在新的上下文里接着写" hidden>压缩<span class="wide-only">上下文</span><span class="ctx-use" id="context-meter" hidden></span></button>
+            <button class="pill topbar-action" id="compact-chat" title="把前面的剧情压缩成一份存档，之后在新的上下文里接着写" hidden><svg class="topbar-action-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 3h14M3 17h14m-7-13v5M7.5 7l2.5 2.5L12.5 7M10 16v-5m-2.5 2.5L10 11l2.5 2.5" /></svg>压缩<span class="wide-only">上下文</span><span class="ctx-use" id="context-meter" hidden></span></button>
+            <button class="pill topbar-action" id="memory-book" title="长期记忆（Beta）：记忆簿" hidden><svg class="topbar-action-icon" viewBox="0 0 20 20" aria-hidden="true"><rect x="5" y="3" width="11" height="14" rx="2" /><path d="M3.5 6h3m-3 4h3m-3 4h3M9 7h4m-4 3h4" /></svg>记忆<span class="ctx-use" id="memory-count" hidden></span></button>
+            <button class="pill topbar-action" id="quick-media" title="朗读与配图快捷设置（音色、路人池、画风与画幅）"><svg class="topbar-action-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M4 12v-2a6 6 0 0 1 12 0v2" /><rect x="3.5" y="10.5" width="3.5" height="5" rx="1" /><rect x="13" y="10.5" width="3.5" height="5" rx="1" /></svg>朗读 · 配图 ▾</button>
+            <button class="pill topbar-action" id="settle-chat" title="总结本场冒险经历与属性变化，写回参演人物卡和玩家卡" hidden><svg class="topbar-action-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M4 17V3m0 1c3-2 5 2 8 1l3-1v8l-3 1c-3 1-5-3-8-1" /></svg>冒险结算</button>
+            <button class="pill topbar-action" id="story-console-btn" title="查看本局设定、进行状况与在场人物（可中途增删改）" hidden><svg class="topbar-action-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 5h4m4 0h6M3 10h8m4 0h2M3 15h3m4 0h7" /><circle cx="9" cy="5" r="2" /><circle cx="13" cy="10" r="2" /><circle cx="8" cy="15" r="2" /></svg>本局设定</button>
           </div>
           <button class="btn ghost icon topbar-full" id="topbar-full" title="全屏：收起顶栏，正文多占一些地方；点上面的小箭头再拉出来" aria-label="全屏" aria-pressed="false">
             <svg class="enter" viewBox="0 0 20 20" aria-hidden="true"><path d="M4 8V4h4M16 8V4h-4M4 12v4h4M16 12v4h-4" /></svg>
@@ -227,13 +269,13 @@
           </button>
         </div>
         <div class="quota" id="quota" hidden></div>
-        <button class="vn-switch" id="vn-toggle" title="视觉小说模式：背景、立绘、一句一句地读（这张卡记住）" aria-pressed="false" hidden>
-          <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="2.5" y="3.5" width="15" height="13" rx="2.5" /><path d="M2.5 12h15M5.5 14.3h6" /></svg>
-          <span class="vn-switch-label">视觉小说</span>
-          <span class="vn-switch-track" aria-hidden="true"><span></span></span>
-        </button>
         <button class="btn ghost icon" id="history-open" title="回看历史（Ctrl+K）" aria-label="回看历史" aria-controls="history" aria-expanded="false" hidden>
           <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3.5 10a6.5 6.5 0 1 0 1.9-4.6M3.5 3.5v3h3" /><path d="M10 6.5V10l2.5 1.6" /></svg>
+        </button>
+        <button class="vn-switch" id="vn-toggle" aria-labelledby="vn-switch-label" aria-pressed="false" hidden disabled>
+          <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="2.5" y="3.5" width="15" height="13" rx="2.5" /><path d="M2.5 12h15M5.5 14.3h6" /></svg>
+          <span id="vn-switch-label" hidden>视觉小说</span>
+          <span class="vn-switch-track" aria-hidden="true"><span></span></span>
         </button>
         <button class="btn ghost icon pane-toggle right" id="toggle-right" title="状态面板" aria-label="状态面板" aria-controls="right" aria-expanded="false">
           <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="3" y="4" width="14" height="12" rx="2" /><path d="M12 4v12" /></svg>
@@ -247,8 +289,8 @@
       <div class="reader">
         <div class="transcript" id="transcript">
           <div class="empty" id="empty">
-            <p class="empty-title">导入一张角色卡，然后开一段新对话。</p>
-            <p class="muted">角色卡、预设和常驻世界书只在开局时写入一次，之后每轮只追加新内容，所以缓存命中高、出字快。</p>
+            <p class="empty-title">导入或创建一个故事，然后开一段新对话。</p>
+            <p class="muted">故事设定、预设和常驻世界书只在开局时写入一次，之后每轮只追加新内容，所以缓存命中高、出字快。</p>
           </div>
         </div>
         <div class="read-edge left" id="read-left" role="separator" aria-orientation="vertical" aria-label="正文宽度" title="拖动调整正文宽度，双击恢复默认" tabindex="0"><i></i></div>
@@ -296,15 +338,25 @@
         <div class="branch-note" id="branch-note" hidden></div>
         <div class="branch-note draft-writers" id="draft-writers" hidden></div>
         <div class="direct-tip" id="direct-tip" hidden>
-          <span>目前还没有角色卡，建议导入或创建角色卡后进行游玩~</span>
+          <span>目前还没有故事，建议导入或创建故事后进行游玩~</span>
           <span class="direct-tip-actions">
-            <button type="button" class="btn small" id="direct-tip-forge">创作角色卡</button>
-            <button type="button" class="btn small" id="direct-tip-import">导入已有角色卡</button>
+            <button type="button" class="btn small" id="direct-tip-forge">创建故事</button>
+            <button type="button" class="btn small" id="direct-tip-import">导入已有故事</button>
             <button type="button" class="btn small ghost" id="direct-tip-close">关闭</button>
           </span>
         </div>
         <div class="ce-refs" id="direct-files" hidden></div>
         <div class="ce-ref-text" id="direct-file-text" hidden></div>
+        <div class="voice-bar" id="voice-bar" hidden>
+          <button type="button" class="voice-mode-pill" id="voice-mode-switch" title="切换语音对话模式（三段式 / 原生实时）"></button>
+          <fieldset class="voice-narration" id="voice-narration">
+            <legend>旁白模式</legend>
+            <label><input type="radio" name="voiceNarrationMode" value="legacy" checked><span>原版</span></label>
+            <label><input type="radio" name="voiceNarrationMode" value="dialogue"><span>只有对话</span></label>
+            <label><input type="radio" name="voiceNarrationMode" value="smart"><span>智能旁白</span></label>
+          </fieldset>
+          <div class="voice-status" id="voice-status" role="status" hidden></div>
+        </div>
         <div class="quick-area" id="quick-area" hidden>
           <div class="quick-area-body" id="quick-area-body"><div class="quick-area-inner" id="quick-area-inner">
             <div class="qr-bar" id="qr-bar" role="toolbar" aria-label="快捷回复" hidden></div>
@@ -330,6 +382,9 @@
             <svg class="mic-icon" viewBox="0 0 20 20" aria-hidden="true"><rect x="7.4" y="2.8" width="5.2" height="9.2" rx="2.6" /><path d="M4.6 9.6a5.4 5.4 0 0 0 10.8 0M10 15v2.4" /></svg>
             <svg class="mic-stop" viewBox="0 0 20 20" aria-hidden="true"><rect x="6" y="6" width="8" height="8" rx="1.5" /></svg>
           </button>
+          <button type="button" class="quick-btn headset-btn" id="voice-conversation" title="语音对话：持续开麦，说完自动发送" aria-label="语音对话" aria-pressed="false" hidden>
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 12V9a7 7 0 1 1 14 0v4c0 2.8-2.1 4.4-4.5 4.4H11" /><rect x="3" y="9" width="3.4" height="5.2" rx="1.4" /><rect x="13.6" y="9" width="3.4" height="5.2" rx="1.4" /></svg>
+          </button>
           <button type="button" class="send stop" id="stop" title="停止生成" aria-label="停止生成" hidden>
             <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="6" y="6" width="8" height="8" rx="1.5" /></svg>
           </button>
@@ -341,6 +396,11 @@
           <button type="button" class="btn ghost small" id="direct-attach" title="附文本文件给模型读：txt、md、json 这类文件，或者一张卡、一本世界书。Word 和 PDF 先另存成 txt" hidden>附文件</button>
           <input type="file" id="direct-file" multiple hidden>
           <span class="muted small" id="composer-hint">Enter 发送，Shift+Enter 换行</span>
+          <button type="button" class="btn ghost small reply-pace-button" id="reply-pace-open" title="回复节奏" aria-label="回复节奏" aria-expanded="false" aria-controls="reply-pace-panel" hidden>
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 5h12M4 10h9M4 15h6" /></svg>
+            <span id="reply-pace-label">回复节奏</span>
+          </button>
+          <div class="reply-pace-panel" id="reply-pace-panel" role="group" aria-label="回复节奏" hidden></div>
           <button type="button" class="btn ghost small guide-open" id="guide-open" title="剧情向导：在幕后聊这段故事、出方案引导剧情，说的话不进故事" aria-expanded="false" hidden>
             <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="7.2" /><path d="M12.9 7.1 11.2 11.2 7.1 12.9 8.8 8.8Z" /></svg>剧情向导
           </button>
@@ -349,38 +409,70 @@
     </main>
 
     <aside class="pane right" id="right">
-      <div class="pane-top">
+      <div class="pane-top right-pane-top">
+        <span class="sidebar-tab-group right-tab-group" role="tablist">
+          <button class="sidebar-tab active" id="right-tab-state" type="button" role="tab" aria-selected="true" aria-controls="right-state-pane">状态</button>
+          <button class="sidebar-tab" id="right-tab-butler" type="button" role="tab" aria-selected="false" aria-controls="butler-drawer">✦ AI 管家</button>
+        </span>
         <button type="button" class="pane-fold" id="fold-right" title="收起右栏" aria-label="收起右栏" aria-controls="right">
           <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m8 5 5 5-5 5" /></svg>
         </button>
       </div>
-      <section class="panel">
-        <div class="panel-head">
-          <span>状态</span>
-          <span class="panel-tools">
-            <button class="btn small ghost" id="state-mode" hidden></button>
-            <button class="btn small" id="edit-state" disabled>编辑</button>
-          </span>
-        </div>
-        <pre class="state" id="state-view">—</pre>
-        <div class="state-bar" id="state-bar" hidden></div>
-        <label class="state-only" id="state-only" title="右栏开着时，回复下面那份一样的状态栏收起来；收起右栏后回复下面照常显示。只记在这台设备上" hidden><input type="checkbox" id="state-only-check"> 回复下面不再重复显示状态栏</label>
-        <div class="state-editor" id="state-editor" hidden>
-          <textarea id="state-input" rows="10" spellcheck="false"></textarea>
-          <div class="row end">
-            <button class="btn small" id="cancel-state">取消</button>
-            <button class="btn small primary" id="save-state">保存</button>
+      <div class="right-state-pane" id="right-state-pane">
+        <section class="panel">
+          <div class="panel-head">
+            <span>状态</span>
+            <span class="panel-tools">
+              <button class="btn small ghost" id="state-mode" hidden></button>
+              <button class="btn small" id="edit-state" disabled>编辑</button>
+            </span>
           </div>
+          <pre class="state" id="state-view">—</pre>
+          <div class="state-bar" id="state-bar" hidden></div>
+          <label class="state-only" id="state-only" title="右栏开着时，回复下面那份一样的状态栏收起来；收起右栏后回复下面照常显示。只记在这台设备上" hidden><input type="checkbox" id="state-only-check"> 回复下面不再重复显示状态栏</label>
+          <div class="state-editor" id="state-editor" hidden>
+            <textarea id="state-input" rows="10" spellcheck="false"></textarea>
+            <div class="row end">
+              <button class="btn small" id="cancel-state">取消</button>
+              <button class="btn small primary" id="save-state">保存</button>
+            </div>
+          </div>
+        </section>
+        <section class="panel">
+          <div class="panel-head"><span>上一轮</span></div>
+          <dl class="usage" id="usage"><dt>—</dt></dl>
+        </section>
+        <section class="panel">
+          <div class="panel-head"><span>故事设定</span></div>
+          <div id="card-info" class="card-info muted">—</div>
+        </section>
+      </div>
+      <div class="butler-pane" id="butler-drawer" aria-label="AI 管家" hidden>
+        <header class="butler-head">
+          <div class="butler-head-main">
+            <div class="butler-title-row">
+              <span class="butler-status-pill" id="butler-status-pill">在线就绪</span>
+            </div>
+            <p class="butler-sub">解答系统疑问 · 诊断配置 · 预览代改</p>
+          </div>
+          <div class="butler-head-actions">
+            <button type="button" class="btn small ghost" id="butler-reset" title="清空当前管家对话，重新开始">新会话</button>
+          </div>
+        </header>
+        <div class="butler-quick" id="butler-quick">
+          <button type="button" class="chip butler-chip" data-prompt="检查当前设置并给我一份工作区诊断报告">检查当前设置</button>
+          <button type="button" class="chip butler-chip" data-prompt="人物与故事怎么配合？私聊、群聊和冒险结算怎么用？">人物与故事怎么配合？</button>
+          <button type="button" class="chip butler-chip" data-prompt="帮我整理人物分组">整理人物分组</button>
+          <button type="button" class="chip butler-chip" data-prompt="帮我把每轮回复正文字数调整为 300 到 600 字">调整每轮字数</button>
         </div>
-      </section>
-      <section class="panel">
-        <div class="panel-head"><span>上一轮</span></div>
-        <dl class="usage" id="usage"><dt>—</dt></dl>
-      </section>
-      <section class="panel">
-        <div class="panel-head"><span>角色卡</span></div>
-        <div id="card-info" class="card-info muted">—</div>
-      </section>
+        <div class="butler-messages" id="butler-messages" role="log" aria-live="polite"></div>
+        <form class="butler-composer" id="butler-form">
+          <textarea id="butler-input" rows="2" placeholder="问管家系统用法，或让管家帮你改字数、建人物、分群组、写世界书…"></textarea>
+          <div class="butler-composer-foot">
+            <button type="submit" class="btn primary small" id="butler-send">发送</button>
+          </div>
+        </form>
+      </div>
     </aside>
   </div>
 
@@ -397,38 +489,256 @@
     </form>
   </dialog>
 
+  <dialog id="creation-dialog" class="dialog creation-dialog" aria-label="开局问卷"></dialog>
+
   <dialog id="settings-dialog" class="dialog wide">
     <form method="dialog" id="settings-form">
       <!-- Pages of the settings menu (web/menu.js; app.js lays out the menu). -->
       <div data-section="model">
-        <label>默认模型（新对话和没单独选模型的对话用它）
-          <span class="select-with-action">
-            <select name="model" id="settings-model"></select>
-            <button type="button" class="btn small" id="open-providers" title="接入外部 API：DeepSeek、OpenAI、Anthropic、OpenRouter、本机中转…">供应商</button>
-          </span>
-        </label>
-        <div class="grid">
-          <label>思考
-            <select name="thinking">
-              <option value="off">关闭（最快）</option>
-              <option value="adaptive">自适应</option>
-            </select>
-            <span class="hint">只管 Claude 模型（Anthropic 接口）。Opus 5.5、Fable 5.1 关不掉，选关闭也会思考。DeepSeek、GLM 和本地模型不看这里，要关思考，在供应商的「高级」里把「思考」选成关闭。</span>
+        <p class="hint model-hub-lead">全站所有模型与语音管线的统一入口。这里改了会同步更新「配图与朗读」「世界书与状态」里的对应设置；原有子入口仍保留。</p>
+
+        <section class="model-hub-group">
+          <h4 class="model-hub-title">对话模型<span>默认全局 &amp; 当前对话</span></h4>
+          <label>默认模型（新对话和没单独选模型的对话用它）
+            <span class="select-with-action">
+              <select name="model" id="settings-model"></select>
+              <button type="button" class="btn small" id="open-providers" title="接入外部 API：DeepSeek、OpenAI、Anthropic、OpenRouter、本机中转…">供应商</button>
+            </span>
           </label>
-          <label>努力程度
-            <select name="effort">
-              <option value="low">low</option>
-              <option value="medium">medium</option>
-              <option value="high">high</option>
-              <option value="xhigh">xhigh</option>
-              <option value="max">max（最慢最贵）</option>
-            </select>
-            <span class="hint">Anthropic 接口发 effort，OpenAI 接口发 reasoning effort。思考关着也照发，Claude 这时最高按 high 发。有的模型不看这一项；明确不认时自动去掉重发。</span>
-          </label>
-        </div>
-        <label class="check-row"><input type="checkbox" name="showReasoning"> 显示模型的思考过程</label>
-        <p class="hint">打开后，模型的思考过程折叠显示在回复上方，生成时可以展开看。GLM、DeepSeek、Kimi、OpenRouter、Claude（Anthropic 接口）本来就会发回来；Gemini 和 OpenAI（Responses 接口）只在要的时候给一份思考摘要，打开后会向它们要（有的中转不给）。只是显示，不会发回给模型，也不算进正文。模型没发思考过程时什么也不显示；努力程度是 low 时，有的模型（比如 GLM）遇到简单的回合会不思考。</p>
-        <p class="hint">随时生效。顶栏可以给每个对话单独选模型和思考，单独选的思考优先于这里和供应商的设置。</p>
+          <div id="settings-codex-effort" hidden></div>
+          <p class="hint" id="settings-local-text" hidden>Codex 和 Antigravity 使用官方客户端里已登录的账号。可在上方设为默认，也可在对话顶栏单独选择。</p>
+          <div id="settings-chat-model-row" class="model-hub-inline-note" hidden>
+            <span id="settings-chat-model-note" class="hint"></span>
+            <button type="button" class="btn small ghost" id="clear-chat-model" hidden>清除单独模型（跟随默认）</button>
+          </div>
+          <div class="grid" hidden>
+            <label>思考
+              <select name="thinking">
+                <option value="off">关闭（最快）</option>
+                <option value="adaptive">自适应</option>
+              </select>
+              <span class="hint">只管 Claude 模型（Anthropic 接口）。Opus 5.5、Fable 5.1 关不掉，选关闭也会思考。DeepSeek、GLM 和本地模型不看这里，要关思考，在供应商的「高级」里把「思考」选成关闭。</span>
+            </label>
+            <label>努力程度
+              <select name="effort">
+                <option value="low">low</option>
+                <option value="medium">medium</option>
+                <option value="high">high</option>
+                <option value="xhigh">xhigh</option>
+                <option value="max">max（最慢最贵）</option>
+              </select>
+              <span class="hint">Anthropic 接口发 effort，OpenAI 接口发 reasoning effort。思考关着也照发，Claude 这时最高按 high 发。有的模型不看这一项；明确不认时自动去掉重发。</span>
+            </label>
+          </div>
+          <label class="check-row"><input type="checkbox" name="showReasoning"> 显示模型的思考过程</label>
+          <p class="hint">打开后，模型的思考过程折叠显示在回复上方，生成时可以展开看。GLM、DeepSeek、Kimi、OpenRouter、Claude（Anthropic 接口）本来就会发回来；Gemini 和 OpenAI（Responses 接口）只在要的时候给一份思考摘要，打开后会向它们要（有的中转不给）。只是显示，不会发回给模型，也不算进正文。模型没发思考过程时什么也不显示；努力程度是 low 时，有的模型（比如 GLM）遇到简单的回合会不思考。</p>
+          <p class="hint">顶栏可以为当前对话单独选择模型和思考强度。</p>
+        </section>
+
+        <section class="model-hub-group">
+          <h4 class="model-hub-title">辅助与记忆模型<span>配图提示词 / 学习助手 / 翻译 / 记忆整理</span></h4>
+          <div class="grid">
+            <label>辅助模型
+              <select name="hubHelperModel" id="hub-helper-model"></select>
+              <span class="hint">用于 AI 选音、配图提示词、学习助手分析与翻译。留空则跟随当前对话模型。</span>
+            </label>
+            <label>长期记忆整理模型
+              <select name="hubMemoryModel" id="hub-memory-model">
+                <option value="helper">辅助模型：只看最近这几轮，省钱</option>
+                <option value="chat">对话模型：带着整段剧情看，记得更准</option>
+              </select>
+              <span class="hint">与「世界书与状态 → 长期记忆」中的整理模型同步。</span>
+            </label>
+          </div>
+          <div id="helper-codex-effort" hidden></div>
+        </section>
+
+        <section class="model-hub-group">
+          <div class="model-hub-head">
+            <h4 class="model-hub-title">生图模型<span>配图 / 立绘 / 头像</span></h4>
+            <button type="button" class="btn small ghost" id="hub-open-image">详细配图设置…</button>
+          </div>
+          <div class="grid">
+            <label>画图方式
+              <select name="hubImageBackend" id="hub-image-backend">
+                <option value="openai">图片接口（OpenAI 兼容）</option>
+                <option value="qwen">千问（Qwen-Image / Token Plan）</option>
+                <option value="gemini">Gemini</option>
+                <option value="novelai">NovelAI</option>
+                <option value="comfy">ComfyUI</option>
+                <option value="sdwebui">SD WebUI</option>
+              </select>
+            </label>
+            <label data-hub-img="openai">供应商
+              <select name="hubImageProvider" id="hub-image-provider"></select>
+            </label>
+            <label data-hub-img="openai">生图模型
+              <input name="hubImageModel" id="hub-image-model" spellcheck="false" placeholder="例如 gpt-image-1 / grok-imagine-image">
+            </label>
+            <label data-hub-img="qwen" hidden>千问供应商
+              <select name="hubQwenImageProvider" id="hub-qwen-image-provider"></select>
+            </label>
+            <label data-hub-img="qwen" hidden>千问生图模型
+              <input name="hubQwenImageModel" id="hub-qwen-image-model" spellcheck="false" placeholder="qwen-image-3.0-pro">
+            </label>
+            <label data-hub-img="gemini" hidden>Gemini 供应商
+              <select name="hubGeminiImageProvider" id="hub-gemini-image-provider"></select>
+            </label>
+            <label data-hub-img="gemini" hidden>Gemini 生图模型
+              <input name="hubGeminiImageModel" id="hub-gemini-image-model" spellcheck="false" placeholder="gemini-2.5-flash-image">
+            </label>
+            <label data-hub-img="novelai" hidden>NovelAI 模型
+              <select name="hubNaiModel" id="hub-nai-model">
+                <option value="nai-diffusion-5-full">nai-diffusion-5-full</option>
+                <option value="nai-diffusion-4-5-full">nai-diffusion-4-5-full</option>
+                <option value="nai-diffusion-4-5-curated">nai-diffusion-4-5-curated</option>
+                <option value="nai-diffusion-4-full">nai-diffusion-4-full</option>
+                <option value="nai-diffusion-3">nai-diffusion-3</option>
+              </select>
+            </label>
+            <label data-hub-img="comfy" hidden>ComfyUI 模式
+              <select name="hubComfyMode" id="hub-comfy-mode">
+                <option value="workflow">导入的工作流</option>
+                <option value="simple">简单模式</option>
+              </select>
+            </label>
+            <label data-hub-img="comfy" hidden>ComfyUI 模型文件名
+              <input name="hubComfyModel" id="hub-comfy-model" spellcheck="false" placeholder="checkpoint 或 diffusion 模型文件名">
+            </label>
+            <label data-hub-img="sdwebui" hidden>SD WebUI 地址
+              <input name="hubSdUrl" id="hub-sd-url" spellcheck="false" placeholder="http://127.0.0.1:7860">
+            </label>
+          </div>
+          <p class="hint">画幅、参考图、工作流与画风等详细参数在「详细配图设置…」里调整。</p>
+        </section>
+
+        <section class="model-hub-group">
+          <h4 class="model-hub-title">本地向量模型</h4>
+          <div class="grid">
+            <label for="hub-embedding-url">Ollama 服务地址
+              <input name="hubEmbeddingUrl" id="hub-embedding-url" spellcheck="false" placeholder="http://127.0.0.1:11434">
+            </label>
+            <label for="hub-embedding-model">向量模型
+              <input name="hubEmbeddingModel" id="hub-embedding-model" spellcheck="false" placeholder="qwen3-embedding:0.6b">
+            </label>
+          </div>
+          <p class="hint">用于关系世界书的原文语义搜索。换模型后，搜索需要该模型对应的索引。</p>
+          <div class="row">
+            <button type="button" class="btn small" id="hub-embedding-models">读取本机模型</button>
+            <button type="button" class="btn small" id="hub-embedding-test">测试连接</button>
+          </div>
+          <p class="hint" id="hub-embedding-status" role="status"></p>
+        </section>
+
+        <section class="model-hub-group">
+          <div class="model-hub-head">
+            <h4 class="model-hub-title">语音识别 STT<span>🎙️ 听写 &amp; 🎧 三段式语音输入</span></h4>
+            <button type="button" class="btn small ghost" id="hub-open-stt">详细语音输入…</button>
+          </div>
+          <div class="grid">
+            <label>识别来源
+              <select name="hubSttSource" id="hub-stt-source">
+                <option value="">还没选</option>
+                <option value="local">自己装的 whisper 服务（本机或局域网）</option>
+                <option value="provider">供应商的语音转写接口（云端）</option>
+                <option value="browser">浏览器自带的语音识别</option>
+                <option value="off">不用（关闭麦克风）</option>
+              </select>
+            </label>
+            <label>听写语言
+              <select name="hubSttLanguage" id="hub-stt-language">
+                <option value="">自动识别</option>
+                <option value="zh">中文</option>
+                <option value="en">English</option>
+                <option value="ja">日本語</option>
+                <option value="ko">한국어</option>
+              </select>
+            </label>
+            <label data-hub-stt="local" hidden>Whisper 服务地址
+              <input name="hubSttUrl" id="hub-stt-url" spellcheck="false" placeholder="http://127.0.0.1:18766/v1">
+            </label>
+            <label data-hub-stt="local" hidden>Whisper 模型
+              <input name="hubSttLocalModel" id="hub-stt-local-model" spellcheck="false" placeholder="small / large-v3-turbo">
+            </label>
+            <div data-hub-stt="local" class="select-with-action" hidden>
+              <button type="button" class="btn small" id="hub-stt-local-start" hidden>一键启动本机服务</button>
+              <span class="hint" id="hub-stt-local-status"></span>
+            </div>
+            <label data-hub-stt="provider" hidden>转写供应商
+              <select name="hubSttProvider" id="hub-stt-provider"></select>
+            </label>
+            <label data-hub-stt="provider" hidden>转写模型
+              <input name="hubSttModel" id="hub-stt-model" spellcheck="false" placeholder="留空按供应商自动选">
+            </label>
+          </div>
+        </section>
+
+        <section class="model-hub-group">
+          <div class="model-hub-head">
+            <h4 class="model-hub-title">语音合成 TTS<span>🔊 朗读 &amp; 默认对白音色</span></h4>
+            <button type="button" class="btn small ghost" id="hub-open-voice">详细朗读与音色…</button>
+          </div>
+          <div class="grid">
+            <label>默认对白音色
+              <select name="hubDefaultVoice" id="hub-default-voice"></select>
+            </label>
+            <label data-hub-tts="minimax" hidden>MiniMax 模型
+              <select name="hubMinimaxModel" id="hub-minimax-model">
+                <option value="speech-2.8-hd">speech-2.8-hd</option>
+                <option value="speech-2.8-turbo">speech-2.8-turbo</option>
+                <option value="speech-2.6-hd">speech-2.6-hd</option>
+              </select>
+            </label>
+            <label data-hub-tts="openai" hidden>供应商朗读接口（OpenAI 兼容）
+              <select name="hubTtsProvider" id="hub-tts-provider"></select>
+            </label>
+            <label data-hub-tts="openai" hidden>供应商朗读模型
+              <input name="hubTtsModel" id="hub-tts-model" spellcheck="false" placeholder="gpt-4o-mini-tts">
+            </label>
+            <label data-hub-tts="fish" hidden>Fish Audio 模型
+              <select name="hubFishModel" id="hub-fish-model">
+                <option value="drama-3">drama-3</option>
+                <option value="s2.1-pro">s2.1-pro</option>
+                <option value="s2.1-pro-free">s2.1-pro-free</option>
+                <option value="s2-pro">s2-pro</option>
+              </select>
+            </label>
+            <label data-hub-tts="moss" hidden>MOSS 模型
+              <select name="hubMossModel" id="hub-moss-model">
+                <option value="moss-tts-1.5-flash">moss-tts-1.5-flash</option>
+                <option value="moss-tts-1.0-pro">moss-tts-1.0-pro</option>
+              </select>
+            </label>
+            <label data-hub-tts="gemini" hidden>Gemini 朗读供应商
+              <select name="hubGeminiTtsProvider" id="hub-gemini-tts-provider"></select>
+            </label>
+            <label data-hub-tts="gemini" hidden>Gemini 朗读模型
+              <input name="hubGeminiTtsModel" id="hub-gemini-tts-model" spellcheck="false" placeholder="gemini-2.5-flash-preview-tts">
+            </label>
+          </div>
+        </section>
+
+        <section class="model-hub-group">
+          <h4 class="model-hub-title">连续语音对话模式<span>🎧 耳麦开关行为</span></h4>
+          <div class="grid">
+            <label>语音对话模式
+              <select name="hubVoiceConversationMode" id="hub-voice-conversation-mode">
+                <option value="cascade">三段式（角色扮演 &amp; 学习功能完整：STT + 对话 + TTS）</option>
+                <option value="realtime">原生实时（低延迟端到端音频对答：Qwen-Realtime 等）</option>
+              </select>
+            </label>
+            <label data-hub-rt hidden>实时输出音色
+              <input name="hubRealtimeVoice" id="hub-realtime-voice" spellcheck="false" placeholder="留空用模型默认音色，如 Cherry / alloy">
+            </label>
+            <label data-hub-rt hidden>实时语音供应商
+              <select name="hubRealtimeProvider" id="hub-realtime-provider"></select>
+            </label>
+            <label data-hub-rt hidden>实时语音模型
+              <input name="hubRealtimeModel" id="hub-realtime-model" spellcheck="false" placeholder="qwen-audio-3.0-realtime-plus">
+            </label>
+          </div>
+          <p class="hint" id="hub-voice-mode-hint">三种模式共用本局当前分支。原生实时会向所选供应商发送麦克风语音、角色设定、近期对话及相关分支记忆，已完成的语音对话会存入故事。智能旁白单独配音。</p>
+        </section>
       </div>
       <!-- 这张卡用的角色和文风: filled by app.js from the two lists (web/personas.js). -->
       <div data-section="picks">
@@ -437,10 +747,43 @@
       </div>
       <div data-section="style">
         <div class="grid">
-          <label>写作语言<input name="language"></label>
-          <label>每轮回复字数（0 为不限）<input name="replyLength" type="number" min="0" max="8000" step="100"></label>
+          <label>写作语言
+            <select name="writingLanguageChoice">
+              <option value="简体中文">简体中文</option>
+              <option value="繁體中文">繁體中文</option>
+              <option value="日语">日语</option>
+              <option value="英语">英语</option>
+              <option value="custom">自定义</option>
+            </select>
+          </label>
+          <label id="custom-writing-language" hidden>自定义写作语言<input name="language" maxlength="80"></label>
+          <label>全局回复节奏
+            <select name="replyPaceMode">
+              <option value="">沿用现有字数</option>
+              <option value="short">简短</option>
+              <option value="smart">智能</option>
+              <option value="fixed">固定字数</option>
+            </select>
+          </label>
+          <label id="reply-pace-global-legacy">每轮回复字数（0 为不限）<input name="replyLength" type="number" min="0" max="8000" step="1"></label>
+          <label id="reply-pace-global-scene" hidden>场景偏好
+            <select name="replyPaceScene">
+              <option value="auto">自动</option>
+              <option value="everyday">日常生活</option>
+              <option value="adventure">冒险</option>
+              <option value="mystery">悬疑调查</option>
+              <option value="practice">对话练习</option>
+            </select>
+          </label>
+          <label id="reply-pace-global-fixed" hidden>每轮目标字数<input name="replyPaceLength" type="number" min="1" max="8000" step="1"></label>
         </div>
-        <p class="hint">字数随时生效，不影响缓存；写作语言写进固定前缀，只对之后新开的对话生效。文风要求在「写作 → 文风」里。用基础预设或视觉小说预设、又在预设里填了「正文字数」范围时，以预设的范围为准，这里的字数不用。</p>
+        <p class="hint">回复节奏从下一轮生效。输入框下方可以覆盖本局节奏。沿用现有字数时，基础预设或视觉小说预设填写的「正文字数」范围优先。</p>
+        <p class="hint">写作语言只对之后新开的对话生效。文风在「写作 → 文风」里设置。</p>
+        <div class="row" id="current-writing-language" hidden>
+          <span class="hint" id="current-writing-language-summary"></span>
+          <button class="btn small" id="open-chat-language" type="button">调整本局语言</button>
+        </div>
+        <p class="hint">MiniMax 自动判断朗读语言时会参考这里的写作语言。可在「设置 → 朗读」为当前对话指定朗读语言。</p>
       </div>
       <div data-section="scan">
         <div class="grid">
@@ -467,8 +810,14 @@
         <label class="check-row"><input type="checkbox" name="statePresent"> 变量很多时，只发在场角色的变量</label>
         <p class="hint">角色很多、每人一组变量的卡，重发完整状态时把这几轮没出场的角色那几组省掉，只列出名字；谁出场了，下一轮补发他那一组。状态不长的卡不受影响。</p>
         <label class="check-row"><input type="checkbox" name="autoFillUpdate"> 模型漏写变量更新时自动补写</label>
-        <label class="check-row"><input type="checkbox" name="autoFillChoices"> 模型漏写行动选项时自动补写</label>
-        <p class="hint">用基础预设或视觉小说预设、开着「行动选项」时，回复结尾没写选项就马上补一次：只写这四项，正文不动，用写这条回复的模型和同样的上下文（命中缓存）。模型漏一次，后面几轮常跟着都不写，补上就能接上。</p>
+        <label>自动补写行动选项
+          <select name="autoFillChoices">
+            <option value="preset">跟随预设（闲聊时可以不写）</option>
+            <option value="on">每轮缺少选项时补齐</option>
+            <option value="off">只在我点按钮时补写</option>
+          </select>
+        </label>
+        <p class="hint">适用于已开启行动选项的基础和视觉小说预设。跟随预设时，闲聊和语言练习不会自动追加建议。每次自动补写会再请求一次模型，正文保持原样。</p>
         <label class="check-row"><input type="checkbox" name="autoContinue"> 回复写到输出上限时自动接着写</label>
         <p class="hint">模型写到单次输出的上限，回复断在中间时，从断开的地方接着写进同一条回复，最多两次，写完再算变量。每次多发一次请求。用供应商的模型时才有。</p>
       </div>
@@ -496,7 +845,7 @@
         <p class="hint">边玩边整理每次多一次模型调用。整理用的模型：「辅助模型」是「配图与朗读」里选的那个（没选时用对话模型），只把最近这几轮原文和记忆簿交给它，花得少，但它不知道更早的剧情，前因后果偶尔记偏；「对话模型」就是你正在聊天的模型，带着整段对话一起看（大部分按缓存价计费），能联系前后文，记得更准，故事越长每次花得越多。也可以直接指定一个模型，和辅助模型一样只看最近这几轮；记忆簿窗口里「现在整理」旁边也能换。第一次压缩之前整理出的条目只记不发：那时原文都还在上下文里。</p>
       </div>
       <div data-section="books">
-        <div id="book-options" class="book-options muted small">先选择一张角色卡</div>
+        <div id="book-options" class="book-options muted small">先选择一个故事</div>
         <p class="hint">挂上的世界书和卡里自带的一起生效：常驻条目进固定前缀，关键词条目按最近的对话触发。</p>
       </div>
       <div data-section="network">
@@ -710,12 +1059,12 @@
   <!-- 工坊 (workshop.js): filled in by script. -->
   <dialog id="workshop-dialog" class="dialog forge-dialog workshop-dialog" aria-label="工坊"></dialog>
   <!-- 创作角色卡 (forge.js): filled in by script. -->
-  <dialog id="forge-dialog" class="dialog forge-dialog" aria-label="创作角色卡"></dialog>
-  <!-- 修改角色卡 (web/card-edit.js), from the card list's ⋯ -->
-  <dialog id="card-edit-dialog" class="dialog forge-dialog card-edit-dialog" aria-label="修改角色卡"></dialog>
+  <dialog id="forge-dialog" class="dialog forge-dialog" aria-label="创建故事"></dialog>
+  <!-- 编辑故事 (web/card-edit.js), from the story list's ⋯ -->
+  <dialog id="card-edit-dialog" class="dialog forge-dialog card-edit-dialog" aria-label="编辑故事"></dialog>
   <dialog id="talk-dialog" class="dialog forge-dialog talk-dialog" aria-label="对话修改"></dialog>
-  <!-- 检查这张卡 (web/card-check.js), from the card list's ⋯ and 修改角色卡 -->
-  <dialog id="card-check-dialog" class="dialog forge-dialog card-check-dialog" aria-label="检查这张卡"></dialog>
+  <!-- 检查故事 (web/card-check.js), from the story list's ⋯ and 编辑故事 -->
+  <dialog id="card-check-dialog" class="dialog forge-dialog card-check-dialog" aria-label="检查故事"></dialog>
   <!-- 试玩体检 (web/trial.js), from the card list's ⋯ -->
   <dialog id="trial-dialog" class="dialog forge-dialog card-check-dialog" aria-label="试玩体检"></dialog>
 
@@ -750,8 +1099,8 @@
       <div class="library-tools">
         <input type="search" id="library-query" placeholder="搜索提示词、对话名" autocomplete="off" spellcheck="false">
         <div class="seg" role="group" aria-label="范围">
-          <button type="button" data-scope="card" aria-pressed="true">这张卡</button>
-          <button type="button" data-scope="all" aria-pressed="false">全部卡</button>
+          <button type="button" data-scope="card" aria-pressed="true">当前故事</button>
+          <button type="button" data-scope="all" aria-pressed="false">全部故事</button>
         </div>
       </div>
       <ul class="library-list" id="library-list"></ul>
@@ -842,7 +1191,7 @@
 
   <dialog id="start-dialog" class="dialog">
     <form method="dialog">
-      <p>目前这张卡还没有对话，是否开始一段新对话？</p>
+      <p>目前这个故事还没有对话，是否开始一段新对话？</p>
       <div class="row end">
         <button class="btn" value="no">否</button>
         <button class="btn primary" value="yes">是</button>

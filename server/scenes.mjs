@@ -16,6 +16,7 @@ import { copyFile, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promi
 import path from 'node:path'
 import { normalizePlace, placeKeys } from '../web/shared/vn.js'
 import { EXPRESSIONS } from '../web/shared/stage.js'
+import { cleanOutfitName, matchingOutfit, outfitAlias, outfitKey } from '../web/shared/outfits.js'
 import { LIVE_KINDS, cleanLive, liveFiles } from '../web/shared/sprite-live.js'
 import { baseStyle, stylesOf } from '../web/shared/art-styles.js'
 import { pictureFiles, readArtStyles, spriteFiles } from './art-styles.mjs'
@@ -27,6 +28,7 @@ import { msg } from './i18n.mjs'
 
 const MAX_BYTES = 12 * 1024 * 1024
 const MAX_SCENES = 200
+const MAX_OUTFITS = 100
 const FILE = /^[\w-]{1,64}\.(png|jpg|webp)$/
 const ENTRY = /^[\w-]{1,40}$/
 const TYPES = { jpg: 'image/jpeg', png: 'image/png', webp: 'image/webp' }
@@ -99,8 +101,17 @@ export function createScenes(store, { media, history = null }) {
   /** fn(scenes) → { scenes, result }: run alone for this card, the list saved after (whole, never half a file). */
   function change(cardId, fn) {
     const run = (locks.get(cardId) ?? Promise.resolve()).then(async () => {
-      const { scenes, result } = await fn(await read(cardId))
-      await writeJson(listFile(cardId), { scenes })
+      const before = await read(cardId)
+      const { scenes, result, afterSave } = await fn(before)
+      if (scenes !== before) await writeJson(listFile(cardId), { scenes })
+      if (afterSave) {
+        try {
+          await afterSave()
+        } catch (error) {
+          await writeJson(listFile(cardId), { scenes: before })
+          throw error
+        }
+      }
       return result
     })
     locks.set(cardId, run.catch(() => {}))
@@ -250,6 +261,20 @@ export function createScenes(store, { media, history = null }) {
     })
   }
 
+  /** Clear the selected background without removing the scene, its aliases or old pictures. */
+  function clearPicture(cardId, file) {
+    if (!FILE.test(file)) throw httpError(400, msg`文件名不对`)
+    return change(cardId, async list => {
+      if (!list.some(scene => scene.file === file)) return { scenes: list, result: false }
+      if (drawing.has(cardId)) throw httpError(409, msg`这张卡正在画「${drawing.get(cardId)}」，等它画完`)
+      return {
+        scenes: list.map(scene => scene.file === file ? { ...scene, file: '' } : scene),
+        afterSave: () => dropFile(cardId, file),
+        result: true,
+      }
+    })
+  }
+
   /** → { data, type }, or null. */
   async function readPicture(cardId, file) {
     if (!FILE.test(file)) return null
@@ -294,6 +319,21 @@ export function createScenes(store, { media, history = null }) {
     for (const entry of card.media?.roster ?? []) {
       const own = Object.fromEntries((entry.wardrobe ?? []).map(item => [item.id, value?.outfits?.[entry.id]?.[item.id]]).filter(([, drawn]) => picture(drawn)).map(([id, drawn]) => [id, kept(drawn)]))
       if (Object.keys(own).length) outfits[entry.id] = own
+    }
+    for (const [entryId, items] of Object.entries(value?.outfits ?? {})) {
+      if (!ids.has(entryId) || !items || typeof items !== 'object') continue
+      const sets = outfits[entryId] ?? Object.create(null)
+      for (const [key, set] of Object.entries(items)) {
+        const name = cleanOutfitName(set?.name)
+        if (!name || outfitKey(name) !== key || key === 'default' || !/^[a-f0-9]{12}$/.test(set.id)) continue
+        const faces = Object.fromEntries(Object.entries(set.expressions ?? {}).filter(([face, image]) => face !== 'neutral' && EXPRESSIONS.includes(face) && picture(image)).map(([face, image]) => [face, kept(image)]))
+        const alias = outfitKey(set.alias)
+        sets[key] = {
+          id: set.id, name, ...(alias && alias !== key && alias !== 'default' ? { alias } : {}),
+          ...(picture(set.sprite) ? { sprite: kept(set.sprite) } : {}), expressions: faces,
+        }
+      }
+      if (Object.keys(sets).length) outfits[entryId] = sets
     }
     return { sprites, expressions, outfits }
   }
@@ -483,6 +523,98 @@ export function createScenes(store, { media, history = null }) {
     return spriteView(cardId)
   }
 
+  function outfitName(value) {
+    const name = cleanOutfitName(value)
+    const key = outfitKey(name)
+    if (!key || key === 'default') throw httpError(400, msg`请输入具体的服装名称`)
+    return name
+  }
+
+  function findOutfit(all, entryId, id) {
+    const set = Object.values(all.outfits?.[entryId] ?? {}).find(item => item.id === id)
+    if (!set) throw httpError(404, msg`没有这套服装`)
+    return set
+  }
+
+  const outfitSlot = (entryId, set, expression) => ['outfit', entryId, set.id, expression].join(':')
+  const spriteBuffer = (cardId, picture) => picture ? readFile(path.join(spriteDir(cardId), picture.file)).catch(() => null) : null
+
+  /** Keep every set's base sprite and expressions in its own slots. */
+  async function putOutfitPicture(cardId, entryId, set, expression, buffer, extra, { ifMissing = false } = {}) {
+    await changeSprites(cardId, async all => {
+      const sets = (all.outfits ??= Object.create(null))[entryId] ??= Object.create(null)
+      const existing = matchingOutfit(sets, set.name)
+      const current = existing ?? { ...set, alias: outfitAlias(sets, set.name), expressions: {} }
+      const base = expression === 'neutral'
+      const holder = base ? current : current.expressions
+      const key = base ? 'sprite' : expression
+      if (holder[key] && ifMissing) return
+      if (!existing && Object.keys(sets).length >= MAX_OUTFITS) throw httpError(400, msg`这个角色最多保存 ${MAX_OUTFITS} 套服装`)
+      const slot = outfitSlot(entryId, current, expression)
+      const stem = base ? current.id : current.id + '-' + expression
+      const file = await writeImage(cardId, 'outfit-' + stem, buffer, spriteDir(cardId))
+      try {
+        await placePicture(cardId, holder, key, slot, file, extra, '')
+      } catch (error) {
+        await dropFile(cardId, file, spriteDir(cardId))
+        throw error
+      }
+      sets[outfitKey(current.name)] = current
+    })
+    return spriteView(cardId)
+  }
+
+  async function drawNamedOutfit(cardId, entryId, value, signal, choice, redraw = false) {
+    const entry = await memberOf(cardId, entryId)
+    const name = outfitName(value)
+    return alone(cardId, msg`${entry.name}·${name}`, async () => {
+      const all = await readSpriteFile(cardId)
+      const existing = matchingOutfit(all.outfits?.[entryId], name)
+      if (existing?.sprite && !redraw) return spriteView(cardId)
+      if (!existing && Object.keys(all.outfits?.[entryId] ?? {}).length >= MAX_OUTFITS) throw httpError(400, msg`这个角色最多保存 ${MAX_OUTFITS} 套服装`)
+      const set = existing ?? { id: newId().slice(0, 12), name }
+      const base = await spriteBuffer(cardId, existing?.sprite ?? all.sprites[entryId])
+      const picture = await media.drawSprite(cardId, entryId, signal, choice, { outfit: set.name, base })
+      signal?.throwIfAborted()
+      return { ...(await putOutfitPicture(cardId, entryId, set, 'neutral', picture.buffer, { backend: picture.backend, source: 'drawn' }, { ifMissing: !redraw })), ...(picture.note ? { note: picture.note } : {}) }
+    })
+  }
+
+  async function setNamedOutfit(cardId, entryId, value, image) {
+    await memberOf(cardId, entryId)
+    return putOutfitPicture(cardId, entryId, { id: newId().slice(0, 12), name: outfitName(value) }, 'neutral', decode(image), { backend: '', source: 'upload' })
+  }
+
+  async function drawOutfitExpression(cardId, entryId, outfitId, expression, signal, choice) {
+    const entry = await memberOf(cardId, entryId)
+    expressionName(expression)
+    return alone(cardId, msg`${entry.name}的表情`, async () => {
+      const set = findOutfit(await readSpriteFile(cardId), entryId, outfitId)
+      const base = await spriteBuffer(cardId, set.sprite)
+      if (!base) throw httpError(400, msg`先画或上传这套服装的平静立绘`)
+      const picture = await media.drawExpression(cardId, entryId, expression, base, signal, choice, set.name)
+      signal?.throwIfAborted()
+      return { ...(await putOutfitPicture(cardId, entryId, set, expression, picture.buffer, { backend: picture.backend, source: 'drawn' })), ...(picture.note ? { note: picture.note } : {}) }
+    })
+  }
+
+  async function setOutfitExpression(cardId, entryId, outfitId, expression, image) {
+    await memberOf(cardId, entryId)
+    const set = findOutfit(await readSpriteFile(cardId), entryId, outfitId)
+    return putOutfitPicture(cardId, entryId, set, expressionName(expression), decode(image), { backend: '', source: 'upload' })
+  }
+
+  async function removeOutfitExpression(cardId, entryId, outfitId, expression) {
+    await memberOf(cardId, entryId)
+    expressionName(expression)
+    await changeSprites(cardId, async all => {
+      const set = findOutfit(all, entryId, outfitId)
+      dropPicture(cardId, set.expressions[expression])
+      delete set.expressions[expression]
+    })
+    return spriteView(cardId)
+  }
+
   // ─── 表情差分: the same 立绘 with another face ──────────────────────────
 
   function expressionName(expression) {
@@ -506,7 +638,7 @@ export function createScenes(store, { media, history = null }) {
     expressionName(expression)
     return alone(cardId, msg`${entry.name}的表情`, async () => {
       const base = (await readSprites(cardId))[entryId]
-      const buffer = base ? await readFile(path.join(spriteDir(cardId), base.file)).catch(() => null) : null
+      const buffer = await spriteBuffer(cardId, base)
       const picture = await media.drawExpression(cardId, entryId, expression, buffer, signal, choice)
       return { ...(await putExpression(cardId, entryId, expression, picture.buffer, { backend: picture.backend, source: 'drawn' })), ...(picture.note ? { note: picture.note } : {}) }
     })
@@ -581,7 +713,7 @@ export function createScenes(store, { media, history = null }) {
    * 立绘 or expression, the scenes view for a scene.
    */
   async function restore(cardId, slot, buffer, entry = {}) {
-    const [kind, id, expression] = String(slot).split(':')
+    const [kind, id, expression, outfitExpression] = String(slot).split(':')
     const extra = { backend: entry.backend ?? '', source: entry.source || 'drawn', ...(entry.at ? { updatedAt: entry.at } : {}) }
     if (kind === 'sprite') {
       await memberOf(cardId, id)
@@ -592,6 +724,11 @@ export function createScenes(store, { media, history = null }) {
       return putExpression(cardId, id, expressionName(expression), buffer, extra)
     }
     if (kind === 'outfit') {
+      if (outfitExpression) {
+        await memberOf(cardId, id)
+        const set = findOutfit(await readSpriteFile(cardId), id, expression)
+        return putOutfitPicture(cardId, id, set, outfitExpression === 'neutral' ? 'neutral' : expressionName(outfitExpression), buffer, extra)
+      }
       await outfitOf(cardId, id, expression)
       return putOutfit(cardId, id, expression, buffer, extra)
     }
@@ -635,9 +772,10 @@ export function createScenes(store, { media, history = null }) {
   }
 
   return {
-    list: view, draw, add, update, setImage, remove, readPicture, inherit,
+    list: view, draw, add, update, setImage, remove, clearPicture, readPicture, inherit,
     sprites: spriteView, drawSprite, setSprite, removeSprite, readSprite, drawExpression, setExpression, removeExpression,
     drawOutfit, setOutfit, removeOutfit, dropGoneOutfits, setLive,
+    drawNamedOutfit, setNamedOutfit, drawOutfitExpression, setOutfitExpression, removeOutfitExpression,
     restore,
   }
 }

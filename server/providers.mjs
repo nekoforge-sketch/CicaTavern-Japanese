@@ -10,6 +10,8 @@
 import http from 'node:http'
 import https from 'node:https'
 import { modelInfo } from './models.mjs'
+import { availableEfforts, configuredRequest, effortFields } from './model-efforts.mjs'
+import { modelEffortRef } from '../web/shared/model-efforts.js'
 import { httpError } from './store.mjs'
 import { msg } from './i18n.mjs'
 import { estimateTokens } from './context.mjs'
@@ -149,7 +151,7 @@ export function normalizeProvider(input, previous = null, taken = new Set()) {
   const api = String(input.api ?? '')
   if (!APIS[api]) throw httpError(400, msg`不支持的接口类型`)
   const typedKey = cleanKey(input.apiKey)
-  const apiKeyEnv = String(input.apiKeyEnv ?? '').trim()
+  const apiKeyEnv = String(input.apiKeyEnv ?? previous?.apiKeyEnv ?? '').trim()
   if (apiKeyEnv && !ENV_NAME.test(apiKeyEnv)) throw httpError(400, msg`环境变量名只能用字母、数字和下划线`)
   const temperature = input.temperature === '' || input.temperature == null ? null : Number(input.temperature)
   if (temperature !== null && !(temperature >= 0 && temperature <= 2)) throw httpError(400, msg`温度要在 0 到 2 之间`)
@@ -350,7 +352,7 @@ export function draftProvider(input, previous = null) {
   if (!isObject(input)) throw httpError(400, '供应商配置必须是对象')
   const api = String(input.api ?? previous?.api ?? '')
   if (!APIS[api]) throw httpError(400, '不支持的接口类型')
-  const apiKeyEnv = String(input.apiKeyEnv ?? '').trim()
+  const apiKeyEnv = String(input.apiKeyEnv ?? previous?.apiKeyEnv ?? '').trim()
   const apiKey = cleanKey(input.apiKey) || previous?.apiKey || ''
   return {
     id: previous?.id ?? 'draft',
@@ -395,6 +397,13 @@ export function resolveRef(ref, providers) {
   return { provider, modelId, ref }
 }
 
+/** Include installed local text channels without adding them to saved API settings. */
+export async function textProviders(store) {
+  const [saved, local] = await Promise.all([store.getProviders(), store.localTextProviders?.() ?? []])
+  return [...saved, ...local.filter(channel => !saved.some(provider => provider.id === channel.id))]
+    .map(provider => ({ ...provider, effortSettings: () => store.getSettings() }))
+}
+
 /** Selector entries for every configured model. */
 export function providerChoices(providers) {
   return providers.flatMap(provider =>
@@ -409,6 +418,7 @@ export function providerChoices(providers) {
       // on the Anthropic API going by 设置's 思考; one that thinks whatever it is told.
       ...(provider.thinking === 'off' && (provider.api === 'google-generative' || Object.keys(thinkingOff(provider, model.id)).length) ? { thinkingOff: true } : {}),
       ...thinkingKind(provider, model.id),
+      reasoningEfforts: availableEfforts(provider, model.id),
     })),
   )
 }
@@ -431,17 +441,21 @@ function thinkingKind(provider, modelId) {
  * 联网: the web search a provider runs itself, as SillyTavern's 「Enable web search」 turns it on.
  * 'openrouter': OpenRouter's web plugin (the `:online` variant of the model, on any interface);
  * 'anthropic': Anthropic's web_search tool, for Claude models; 'openai': the Responses API's
- * web_search tool; 'google': Google Search on Gemini's own API. null: none we know of (plain Chat
- * Completions has no common field for it).
+ * web_search tool; 'token-plan': the same tool on Qianwen's Token Plan endpoint;
+ * 'google': Google Search on Gemini's native API.
  */
 export function webSearchKind(provider, modelId = '') {
-  let host = ''
+  if (provider.api === 'local-cli') return provider.search?.(modelEffortRef(provider.id + '/' + modelId).split('/')[1]) ?? null
+  let url
   try {
-    host = new URL(provider.baseURL).hostname
+    url = new URL(provider.baseURL)
   } catch {
     return null
   }
+  const host = url.hostname
   if (/(^|\.)openrouter\.ai$/i.test(host)) return 'openrouter'
+  if (url.protocol === 'https:' && host === 'token-plan.maas.qianwenaiapi.com' &&
+      (provider.api === 'openai-completions' || provider.api === 'openai-responses')) return 'token-plan'
   if (provider.api === 'anthropic-messages') return /claude/i.test(String(modelId)) ? 'anthropic' : null
   if (provider.api === 'openai-responses') return 'openai'
   if (provider.api === 'google-generative') return 'google'
@@ -452,7 +466,7 @@ export function webSearchKind(provider, modelId = '') {
 const SEARCHES_PER_REPLY = 5
 
 /** What a reply's searches leave: how many, what was asked, the pages it drew on (cited first). */
-function searchLog() {
+export function searchLog() {
   const log = { count: 0, queries: [], sources: [], cited: new Set() }
   const add = (url, title, cited = false) => {
     if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) return
@@ -668,11 +682,15 @@ function errorMessage(text) {
 
 async function failIfBad(res) {
   if (res.statusCode >= 200 && res.statusCode < 300) return
-  // Read already when it was looked at for a retry (a busy Vertex AI).
+  // Read already when it was looked at for a retry (a busy Vertex AI or rate-limited forge step).
   const text = res.bodyText ?? (await readText(res))
   const message = errorMessage(text).slice(0, 300)
   const error = new Error(`${res.statusCode} ${message || res.statusMessage || ''}`.trim())
   error.providerStatus = res.statusCode
+  const headerWait = retryAfterMs(res.headers?.['retry-after'])
+  const bodyWait = /"retryDelay"\s*:\s*"([\d.]+)s"/.exec(text)?.[1]
+  if (headerWait !== null || bodyWait) error.retryAfterMs = headerWait ?? Number(bodyWait) * 1000
+  if (res.statusCode === 429 && isPermanentQuota429(text)) error.quotaExhausted = true
   if (res.busyRetried) error.hint = msg`（已经自动重试了 ${res.busyRetried} 次：这个模型这会儿比较挤，过一会再试，或者先换个模型。）`
   // All of it, for a caller that reads more than the message (ComfyUI's node_errors).
   error.body = text
@@ -1032,7 +1050,8 @@ async function openaiResponses(provider, request, res) {
       responsesSearch(search, json.response?.output)
       end.said()
     } else if (json.type === 'response.failed' || json.type === 'error') {
-      throw new Error(json.response?.error?.message ?? json.message ?? json.error?.message ?? msg`生成失败`)
+      const error = json.response?.error ?? json.error ?? json
+      throw Object.assign(new Error(error.message ?? msg`生成失败`), { providerCode: error.code })
     } else if (json.type === 'response.created') {
       model = json.response?.model ?? model
     } else if (/^response\.reasoning/.test(json.type ?? '') || json.item?.type === 'reasoning') {
@@ -1236,6 +1255,7 @@ export const CHAT_THINKING = ['off', ...EFFORTS]
  * come last (requestBody). Neither the provider nor the settings change. → { provider, reasoning } for complete().
  */
 export function chatReasoning(provider, { thinking, effort } = {}, choice = '') {
+  if (provider.api === 'local-cli' && provider.id === 'local-codex') return { provider, reasoning: { effort: choice } }
   if (choice === 'off') return { provider: { ...provider, thinking: 'off' }, reasoning: { thinking: 'off', effort } }
   if (EFFORTS.includes(choice)) return { provider: { ...provider, thinking: '' }, reasoning: { thinking: 'adaptive', effort: choice } }
   return { provider, reasoning: { thinking, effort } }
@@ -1274,6 +1294,12 @@ export function reasoningFields(api, modelId, { thinking, effort } = {}) {
   return api === 'openai-responses' ? { reasoning: { effort: level } } : { reasoning_effort: level }
 }
 
+function usesQwenEffort(provider, modelId) {
+  if (!/^qwen3\.8-/i.test(modelId)) return false
+  const { hostname, protocol } = new URL(provider.baseURL)
+  return protocol === 'https:' && (hostname === 'token-plan.maas.qianwenaiapi.com' || /(^|\.)aliyuncs\.com$/i.test(hostname))
+}
+
 /**
  * How a provider is told not to think, for a provider set to 思考: 关闭. There is no common field: each service has
  * its own, and the servers people run themselves (llama.cpp, vLLM, SGLang) take it through the model's chat template,
@@ -1285,6 +1311,7 @@ export function thinkingOff(provider, modelId) {
   if (provider.api === 'openai-responses') return { reasoning: { effort: 'none' } }
   if (provider.api !== 'openai-completions') return {}
   if (isGoogle(provider)) return { reasoning_effort: 'none' }
+  if (usesQwenEffort(provider, modelId)) return { reasoning_effort: 'none' }
   const { hostname, port } = new URL(provider.baseURL)
   if (/(^|\.)(deepseek\.com|volces\.com|bigmodel\.cn|moonshot\.cn)$/i.test(hostname)) return { thinking: { type: 'disabled' } }
   if (/(^|\.)aliyuncs\.com$/i.test(hostname)) return { enable_thinking: false }
@@ -1363,7 +1390,7 @@ const geminiModel = modelId => String(modelId).replace(/^(?:models\/|publishers\
  * turns in a row joined, as it wants them taking turns), the thinking in its own words (`thoughts`: the
  * thinking asked to be shown; 'nolevel', a model that refused the level), its filters at their loosest.
  */
-function geminiBody(provider, modelId, { system, messages, maxTokens, effort, off = false, thoughts, search }) {
+function geminiBody(provider, modelId, { system, messages, maxTokens, effort, nativeEffort, off = false, thoughts, search }) {
   const contents = []
   for (const m of messages) {
     const role = m.role === 'assistant' ? 'model' : 'user'
@@ -1372,7 +1399,7 @@ function geminiBody(provider, modelId, { system, messages, maxTokens, effort, of
     if (last?.role === role) last.parts[0].text += `\n\n${said}`
     else contents.push({ role, parts: [{ text: said }] })
   }
-  const level = off ? geminiLeast(modelId) : effort && thoughts !== 'nolevel' ? (/gemini-2\./i.test(modelId) ? { thinkingBudget: GEMINI_BUDGETS[effort] } : { thinkingLevel: GEMINI_LEVELS[effort] }) : {}
+  const level = off ? geminiLeast(modelId) : effort && thoughts !== 'nolevel' ? (/gemini-2\./i.test(modelId) ? { thinkingBudget: GEMINI_BUDGETS[effort] } : { thinkingLevel: nativeEffort ? effort : GEMINI_LEVELS[effort] }) : {}
   const thinkingConfig = { ...(thoughts ? { includeThoughts: true } : {}), ...level }
   const generationConfig = {
     ...(maxTokens ? { maxOutputTokens: maxTokens } : {}),
@@ -1423,10 +1450,10 @@ function anthropicCalls(message) {
   return [...(message.content ? [{ type: 'text', text: message.content }] : []), ...message.calls.map(({ id, name, input }) => ({ type: 'tool_use', id, name, input }))]
 }
 
-function requestBody(provider, modelId, { system, messages, maxTokens: cap, reasoning, webSearch, tools }, { ttl = provider.cacheTtl, withReasoning = true, thoughts = null } = {}) {
+export function requestBody(provider, modelId, { system, messages, maxTokens: cap, reasoning, webSearch, tools }, { ttl = provider.cacheTtl, withReasoning = true, thoughts = null } = {}) {
   // A request may cap its own output (short helper calls); otherwise the provider's setting.
   const maxTokens = cap || provider.maxTokens
-  // 联网: OpenRouter searches for the `:online` variant; Anthropic and Responses get the search tool.
+  // 联网: OpenRouter searches for the `:online` variant; the other APIs get a search tool.
   const search = webSearch ? webSearchKind(provider, modelId) : null
   if (search === 'openrouter' && !/:online$/.test(modelId)) modelId = `${modelId}:online`
   // 传输方式 off: the whole answer in one piece (Gemini's native type asks by address instead, PROTOCOL).
@@ -1434,13 +1461,14 @@ function requestBody(provider, modelId, { system, messages, maxTokens: cap, reas
   if (provider.api === 'google-generative') {
     // 思考: 关闭 (the provider's, or a chat's own 关) in Gemini's words, and no effort beside it.
     const off = withReasoning && provider.thinking === 'off'
-    const effort = withReasoning && !off && GEMINI_LEVELS[reasoning?.effort] ? reasoning.effort : null
-    return geminiBody(provider, modelId, { system, messages, maxTokens, effort, off, thoughts: withReasoning ? thoughts : null, search })
+    const effort = withReasoning && !off ? reasoning?.effort : null
+    return geminiBody(provider, modelId, { system, messages, maxTokens, effort, nativeEffort: reasoning?.configured, off, thoughts: withReasoning ? thoughts : null, search })
   }
   // 思考: 关闭 on the provider takes the place of the thinking settings, the effort too: no thinking, nothing to weigh.
   const off = withReasoning ? thinkingOff(provider, modelId) : {}
   const stopped = Object.keys(off).length > 0
-  const fields = stopped ? off : withReasoning && reasoning ? reasoningFields(provider.api, modelId, reasoning) : {}
+  const fields = stopped ? off : withReasoning && reasoning
+    ? (reasoning.configured ? effortFields(provider, reasoning.effort) : reasoningFields(provider.api, modelId, reasoning)) : {}
   const common = {
     ...(provider.temperature !== null && provider.temperature !== undefined ? { temperature: provider.temperature } : {}),
     // The app's thinking settings (and the thinking asked for, `thoughts`); the provider's own extra parameters below win over them.
@@ -1481,19 +1509,23 @@ function requestBody(provider, modelId, { system, messages, maxTokens: cap, reas
     }
   }
   if (provider.api === 'openai-responses') {
+    const extra = provider.extraBody ?? {}
+    const tools = Array.isArray(extra.tools) ? extra.tools : []
+    const addSearch = (search === 'openai' || search === 'token-plan') && !tools.some(tool => tool?.type === 'web_search')
     return {
       model: modelId,
       ...(String(system ?? '').trim() ? { instructions: system } : {}),
       input: messages.map(m => ({ role: m.role, content: m.content })),
       stream,
       store: false,
-      ...(search === 'openai' ? { tools: [{ type: 'web_search' }] } : {}),
       ...(maxTokens ? { max_output_tokens: maxTokens } : {}),
       ...common,
-      ...(provider.extraBody ?? {}),
+      ...extra,
+      ...(addSearch ? { tools: [...tools, { type: 'web_search' }] } : {}),
     }
   }
-  return {
+  const extra = provider.extraBody ?? {}
+  const body = {
     // Vertex AI's OpenAI-compatible address wants google/<model>: a provider switched back from the native type keeps bare IDs.
     model: isVertex(provider) && !modelId.includes('/') ? `google/${modelId}` : modelId,
     messages: [...(String(system ?? '').trim() ? [{ role: 'system', content: system }] : []), ...openaiMessages(messages, `${provider.id}/${modelId}`, tools)],
@@ -1504,11 +1536,18 @@ function requestBody(provider, modelId, { system, messages, maxTokens: cap, reas
     ...(maxTokens ? { max_tokens: maxTokens } : {}),
     ...common,
     ...(onOpenRouter(provider) && /gemini/i.test(modelId) ? { safety_settings: GEMINI_SAFETY } : {}),
-    ...(provider.extraBody ?? {}),
+    ...extra,
     // Agent Platform's OpenAI-compatible address takes its safety settings in extra_body.google (beside what the
     // provider's own 额外参数 put there, which win).
-    ...(isVertex(provider) ? { extra_body: { ...provider.extraBody?.extra_body, google: { safety_settings: AGENT_PLATFORM_SAFETY, ...provider.extraBody?.extra_body?.google } } } : {}),
+    ...(isVertex(provider) ? { extra_body: { ...extra.extra_body, google: { safety_settings: AGENT_PLATFORM_SAFETY, ...extra.extra_body?.google } } } : {}),
   }
+  if (usesQwenEffort(provider, modelId)) {
+    // Qwen 3.8 treats an effort above none as a request to think.
+    if (body.enable_thinking === false) body.reasoning_effort = 'none'
+    if (body.reasoning_effort === 'none') delete body.thinking_budget
+    else if (body.thinking_budget !== undefined && !Object.hasOwn(extra, 'reasoning_effort')) delete body.reasoning_effort
+  }
+  return body
 }
 
 const PROTOCOL = {
@@ -1524,6 +1563,24 @@ const PROTOCOL = {
     },
     read: geminiGenerate,
   },
+}
+
+// A job has already reserved this output budget. Extra provider parameters may
+// lower it, but cannot raise or remove it after requestBody merges them.
+function boundedOutput(body, api, cap) {
+  if (!Number.isSafeInteger(cap) || cap < 1) return body
+  const bounded = value => Number.isFinite(Number(value)) && Number(value) > 0 ? Math.min(Math.floor(Number(value)), cap) : cap
+  if (api === 'google-generative') return {
+    ...body, generationConfig: { ...body.generationConfig, maxOutputTokens: bounded(body.generationConfig?.maxOutputTokens) },
+  }
+  const field = api === 'openai-responses' ? 'max_output_tokens' : 'max_tokens'
+  const result = { ...body, [field]: bounded(body[field]) }
+  // Newer Chat Completions APIs use max_completion_tokens. Never leave an
+  // alternate limit from extraBody above the same reserved budget.
+  for (const alternative of ['max_tokens', 'max_completion_tokens', 'max_output_tokens']) {
+    if (Object.hasOwn(result, alternative)) result[alternative] = bounded(result[alternative])
+  }
+  return result
 }
 
 // Model backends this install adds beside the API types above, by their `api` (none in public trees):
@@ -1546,6 +1603,17 @@ export const streams = provider => provider?.stream !== false
  * @param proxy - the app's proxy URL, or null; ignored when the provider is set to direct.
  */
 export async function complete(provider, modelId, original, { proxy = null } = {}) {
+  if (provider.effortSettings && !original.effortApplied && (provider.api === 'local-cli' || availableEfforts(provider, modelId).length)) {
+    const selected = configuredRequest(provider, modelId, original, await provider.effortSettings())
+    provider = selected.provider
+    modelId = selected.model
+    original = { ...selected.request, effortApplied: true }
+  }
+  if (provider.api === 'local-cli') return provider.complete(modelId, original)
+  // Token Plan's Responses API returns search calls and source URLs. Ordinary chat keeps its configured API.
+  if (original.webSearch && provider.api === 'openai-completions' && webSearchKind(provider, modelId) === 'token-plan') {
+    provider = { ...provider, api: 'openai-responses' }
+  }
   const added = ADDED_APIS.get(provider.api)
   if (added) {
     const result = withPrompt(await added(provider, modelId, original, { proxy }))
@@ -1568,7 +1636,9 @@ export async function complete(provider, modelId, original, { proxy = null } = {
   // Kept apart with 联网 on: a relay may refuse thinking only alongside the search tool.
   const refusedKey = request.webSearch ? `${pair} 联网` : pair
   const offFields = thinkingOff(provider, modelId)
-  const asked = Object.keys(offFields).length ? offFields : request.reasoning ? reasoningFields(provider.api, modelId, request.reasoning) : {}
+  const asked = Object.keys(offFields).length ? offFields : request.reasoning?.configured
+    ? effortFields(provider, request.reasoning.effort)
+    : request.reasoning ? reasoningFields(provider.api, modelId, request.reasoning) : {}
   const reasonKey = `${refusedKey} ${JSON.stringify(asked)}${provider.api === 'google-generative' && provider.thinking === 'off' ? ' off' : ''}`
   const reasoning = !NO_REASONING.has(reasonKey) && (Object.keys(asked).length > 0 || (provider.api === 'google-generative' && provider.thinking === 'off'))
   const short = request.maxTokens > 0 && request.maxTokens < THINKING_ROOM
@@ -1585,21 +1655,24 @@ export async function complete(provider, modelId, original, { proxy = null } = {
     // 显示思考过程 on (the caller takes the thinking): asked for where it must be, as far as this pair allows.
     const thoughts = request.onReasoning && THOUGHTS.get(refusedKey) !== 'off' ? THOUGHTS.get(refusedKey) ?? 'full' : null
     // Room to think on top of a short cap, given up like a preset's length if the model refuses it.
-    const req = capped(short && THINKERS.has(spot) ? { ...request, maxTokens: request.maxTokens + THINKING_ROOM, softCap: true } : request)
+    const req = capped(!request.singleAttempt && short && THINKERS.has(spot) ? { ...request, maxTokens: request.maxTokens + THINKING_ROOM, softCap: true } : request)
     const post = async (options, body = req) => {
       for (let retry = 0; ; retry++) {
+        const outgoing = requestBody(provider, modelId, body, { withReasoning: reasoning, thoughts, ...options })
         const res = await send(protocol.path(provider, modelId), {
           method: 'POST',
           headers: await headersFor(provider, { accept: streams(provider) ? 'text/event-stream' : 'application/json' }, { proxy, signal: request.signal }),
-          body: requestBody(provider, modelId, body, { withReasoning: reasoning, thoughts, ...options }),
+          body: request.singleAttempt ? boundedOutput(outgoing, provider.api, request.maxTokens) : outgoing,
           signal: request.signal,
           proxy: provider.proxy === 'direct' ? null : proxy,
           timeout: timeoutOf(provider),
         })
-        // Vertex AI's shared capacity full at that moment (429 Resource exhausted): Google's advice is to wait and
-        // ask again, a little longer each time. Nothing of the answer has come yet, so asking again repeats nothing.
-        if (res.statusCode !== 429 || !isVertex(provider)) return res
+        // Vertex AI's shared capacity full at that moment, or a caller opting in to transient 429 backoff
+        // (Forge jobs): wait Respecting Retry-After and ask again, bounded and cancellable via `signal`.
+        // Quota exhaustion / auth failures never enter or continue auto-retry.
+        if (request.singleAttempt || res.statusCode !== 429 || (!isVertex(provider) && !request.retry429)) return res
         res.bodyText = await readText(res)
+        if (isPermanentQuota429(res.bodyText)) return res
         const wait = retry < BUSY_RETRIES ? busyWait(res, retry) : null
         if (wait === null) {
           res.busyRetried = retry
@@ -1616,6 +1689,8 @@ export async function complete(provider, modelId, original, { proxy = null } = {
       await failIfBad(res)
     } catch (error) {
       if (request.signal?.aborted) throw error
+      if (request.singleAttempt) throw searchHint(contextHint(error), request)
+      if (searchHint(error, request).searchUnsupported) throw error
       // 404: a router with no upstream that takes tools; 422, 501: servers that do not know them.
       if (request.tools && [400, 404, 422, 501].includes(error.providerStatus)) {
         if (/reasoning_content/i.test(error.message) && !THOUGHT_BACK.has(pair)) {
@@ -1649,7 +1724,7 @@ export async function complete(provider, modelId, original, { proxy = null } = {
       if (limit) OUTPUT_LIMITS.set(spot, limit)
       else if (capRejected && req.unset && !full && !heldBack) SMALL_DEFAULT.add(spot)
       // A model or relay that takes no thinking / effort fields: leave them out, now and later.
-      const reasoningRejected = reasoning && REASONING_REFUSED.test(error.message)
+      const reasoningRejected = reasoning && !request.reasoning?.configured && REASONING_REFUSED.test(error.message)
       if (!ttlRejected && !capRejected && !reasoningRejected) throw searchHint(contextHint(error), request)
       const fixed = { ...(ttlRejected ? { ttl: '5m' } : {}) }
       const body = capRejected ? { ...req, maxTokens: limit || undefined } : req
@@ -1674,15 +1749,16 @@ export async function complete(provider, modelId, original, { proxy = null } = {
       if (dropReasoning) NO_REASONING.add(reasonKey)
       used = { options: { ...fixed, ...(dropReasoning ? { withReasoning: false } : {}) }, body }
     }
-    let result = withPrompt(await protocol.read(provider, request, res))
+    const read = response => protocol.read(provider, request, response).catch(error => { throw searchHint(error, request) })
+    let result = withPrompt(await read(res))
     // 联网 on Anthropic: a reply paused mid-search (pause_turn, after many searches) goes back as it came, and the
     // model carries on from there; the page has been showing it all along.
-    for (let round = 0; result.stopReason === 'pause_turn' && result.content?.length && round < PAUSED_ROUNDS && !request.signal?.aborted; round++) {
+    for (let round = 0; !request.singleAttempt && result.stopReason === 'pause_turn' && result.content?.length && round < PAUSED_ROUNDS && !request.signal?.aborted; round++) {
       const next = await post(used.options, { ...used.body, messages: [...used.body.messages, { role: 'assistant', content: result.content }] })
       await failIfBad(next).catch(error => {
         throw searchHint(contextHint(error), request)
       })
-      result = joinPaused(result, withPrompt(await protocol.read(provider, request, next)))
+      result = joinPaused(result, withPrompt(await read(next)))
     }
     // `cap`: the output cap it went out with in the end (0: the service's own).
     const cap = used.body.maxTokens || provider.maxTokens || (provider.api === 'anthropic-messages' ? ANTHROPIC_SMALL_MAX : 0)
@@ -1694,12 +1770,13 @@ export async function complete(provider, modelId, original, { proxy = null } = {
   } catch (error) {
     // The system prompt never arrived (a relay passing some requests to an upstream that drops it, one relay's
     // Claude for one): asked again at once with it in the first message, and so for this model from now on.
-    if (!error.systemDropped || dropped || original.signal?.aborted) throw error
+    if (request.singleAttempt || !error.systemDropped || dropped || original.signal?.aborted) throw error
     SYSTEM_DROPPED.add(pair)
     return complete(provider, modelId, original, { proxy })
   }
   // Found out at the end, the answer already shown: asked again when the caller can take back what it showed
   // (`onRestart`) or showed nothing; otherwise this answer stands and the next one goes the other way.
+  if (request.singleAttempt) return first
   if (first.systemDropped && !dropped) {
     SYSTEM_DROPPED.add(pair)
     if ((!original.onDelta || original.onRestart) && !original.signal?.aborted) {
@@ -1732,11 +1809,30 @@ const BUSY_MAX_MS = 20_000
  */
 const isVertex = provider => /\/endpoints\/openapi\/?$|\/locations\/[^/]+\/publishers\/google\/?$/i.test(String(provider?.baseURL ?? ''))
 
-/** How long to wait before asking a busy Vertex AI again, or null to give up (Google asks for longer than we wait). */
+const TRANSIENT_RATE_429 = /per ?minute|perminute|per min\b|rpm|tpm|rate.?limit|too many requests|try again later|temporarily/i
+
+/** True when a 429 indicates exhausted billing/daily quota rather than a short-term rate limit. */
+function isPermanentQuota429(text) {
+  const body = String(text ?? '')
+  if (/insufficient_quota|billing|balance|余额|credit|account.*suspended/i.test(body)) return true
+  if (/per ?day|perday|daily/i.test(body)) return true
+  if (/exceeded your current quota/i.test(body) && !TRANSIENT_RATE_429.test(body)) return true
+  return false
+}
+
+function retryAfterMs(raw) {
+  const text = String(raw ?? '').trim()
+  if (!text) return null
+  if (/^\d+(?:\.\d+)?$/.test(text)) return Math.round(Number(text) * 1000)
+  const timestamp = Date.parse(text)
+  return Number.isFinite(timestamp) ? Math.max(0, timestamp - Date.now()) : null
+}
+
+/** How long to wait before asking a busy / rate-limited provider again, or null to give up (too long). */
 function busyWait(res, retry) {
-  const header = Number(res.headers?.['retry-after'])
+  const headerMs = retryAfterMs(res.headers?.['retry-after'])
   const said = /"retryDelay"\s*:\s*"([\d.]+)s"/.exec(res.bodyText ?? '')?.[1]
-  const asked = header > 0 ? header * 1000 : said ? Number(said) * 1000 : null
+  const asked = headerMs !== null ? headerMs : said ? Number(said) * 1000 : null
   if (asked !== null) return asked <= BUSY_MAX_MS ? asked : null
   return BUSY_WAITS_MS[retry] + Math.round(Math.random() * 1000)
 }
@@ -1856,14 +1952,19 @@ export const CONTEXT_FULL = new RegExp(
   'i',
 )
 
-/**
- * A refusal while 联网 was on: the provider or model may not search (not said for a key, a rate limit or a
- * full context). Kept on `hint`, which providerError puts after the provider's words however long they are.
- */
+// An explicit rejection of the search tool. Rate limits, transport errors and unrelated 400s leave the switch on.
+const SEARCH_FIELD = /web[_ -]?search|google[_ -]?search|enable_search|search_options|(?:^|[\s:"'])tools(?:$|[\s.:"'\[])|联网|搜索工具/i
+const SEARCH_REFUSED = /unsupported|not (?:support(?:ed)?|permitted|allowed|enabled|recognized|available)|unknown|unrecognized|extra inputs|disabled|不支持|不允许|未启用/i
+const SEARCH_TEMPORARY = /rate.?limit|too many requests|timed? ?out|temporar|overload|quota|限流|超时|繁忙|暂时|额度/i
+
 function searchHint(error, request) {
   const status = error.providerStatus
-  const refusal = status === 400 || status === 404 || status === 422 || status >= 500
-  if (request.webSearch && refusal && !CONTEXT_FULL.test(error.message)) error.hint = msg`（这个对话打开了「联网」：这个供应商或模型可能不支持联网搜索，点输入框左边的地球图标关掉再试。）`
+  const detail = `${error.message} ${error.providerCode ?? ''}`
+  if (request.webSearch && (status == null || [400, 403, 404, 422].includes(status)) &&
+      SEARCH_FIELD.test(detail) && SEARCH_REFUSED.test(detail) && !SEARCH_TEMPORARY.test(detail) && !CONTEXT_FULL.test(detail)) {
+    error.searchUnsupported = true
+    error.hint = msg`（当前模型连接拒绝了联网搜索。）`
+  }
   return error
 }
 
@@ -1926,12 +2027,12 @@ export function googleBase(provider) {
 export const isGoogle = provider => Boolean(provider) && provider.api !== 'anthropic-messages' && (provider.api === 'google-generative' || /generativelanguage\.googleapis\.com|aiplatform\.googleapis\.com/i.test(provider.baseURL) || /\/v1beta\/openai\/?$/i.test(provider.baseURL))
 
 /** POST to Google's own API (`/models/<model>:generateContent`) with the provider's key → the parsed JSON. */
-export async function googleRequest(provider, suffix, { body, signal, proxy = null } = {}) {
+export async function googleRequest(provider, suffix, { method = 'POST', body, signal, proxy = null } = {}) {
   const key = apiKeyOf(provider)
   // Vertex AI takes a token made from its credential; Gemini's API its key.
   const auth = googleCredential(key) ? { authorization: `Bearer ${await bearerOf(provider, { proxy, signal })}` } : key ? { 'x-goog-api-key': key } : {}
   const res = await send(joinUrl(googleBase(provider), suffix), {
-    method: 'POST',
+    method,
     headers: { 'user-agent': 'agent-tavern/0.2.0', ...auth, ...provider.headers },
     body,
     signal,
@@ -1969,6 +2070,13 @@ export async function fetchBytes(url, { headers = {}, signal, proxy = null } = {
 /** POST JSON to a URL (local services such as ComfyUI or the voice bridge). */
 export async function postJson(url, body, { signal, proxy = null, headers = {} } = {}) {
   const res = await send(url, { method: 'POST', headers, body, signal, proxy })
+  await failIfBad(res)
+  return { contentType: String(res.headers['content-type'] ?? ''), buffer: await readBuffer(res) }
+}
+
+/** POST raw bytes (such as multipart/form-data) to a URL. */
+export async function postRaw(url, rawBody, { signal, proxy = null, headers = {} } = {}) {
+  const res = await send(url, { method: 'POST', headers: { ...headers, 'content-length': rawBody.length }, rawBody, signal, proxy })
   await failIfBad(res)
   return { contentType: String(res.headers['content-type'] ?? ''), buffer: await readBuffer(res) }
 }
@@ -2034,10 +2142,11 @@ async function vertexModels(provider, { proxy = null, signal } = {}) {
 const vertexId = (provider, id) => provider.api === 'google-generative' ? id : `google/${id}`
 
 // Agent Platform's Gemini models as its Model Garden listed them (2026-11; the Gemini 4 family and Omni 1.2 2026-12,
-// the 2.x and older left out), tried when only an API key is there to ask with.
+// plus the two image model IDs used by the custom build), tried with an API key.
 const AGENT_PLATFORM_MODELS = [
   'gemini-4-argon', 'gemini-4-carbon', 'gemini-4-neon', 'gemini-4-hydrogen', 'gemini-omni-1.2-flash', 'gemini-3.8-flash', 'gemini-3.7-flash', 'gemini-3.6-flash', 'gemini-3.5-flash', 'gemini-3.5-flash-lite',
   'gemini-3.1-pro-preview', 'gemini-3.1-flash-lite', 'gemini-3-flash-preview', 'gemini-omni-1.1-flash-preview', 'gemini-nano-banana-2.1',
+  'gemini-2.5-flash-image', 'gemini-3-pro-image-preview',
 ]
 
 /**

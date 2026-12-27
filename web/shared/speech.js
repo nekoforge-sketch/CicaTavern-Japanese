@@ -6,7 +6,53 @@
 
 const QUOTE = /“[^”]*”|「[^」]*」|『[^』]*』|"[^"\n]*"/g
 const SENTENCE_END = /(?<=[。！？!?…~～♪])/
-const SPEAKABLE = /[\p{L}\p{N}]/u
+// The phone runtime may have no ICU. A property escape in a literal would fail before any fallback runs.
+function unicodePattern(pattern, fallback) {
+  try { return new RegExp(pattern, 'u') }
+  catch (error) {
+    if (!(error instanceof SyntaxError)) throw error
+    return fallback
+  }
+}
+const SPEAKABLE = unicodePattern('[\\p{L}\\p{N}]', /[A-Za-z0-9À-ÖØ-öø-ʯЀ-ӿΑ-ωא-תء-يऀ-ॿก-๛ぁ-ゖァ-ヺｦ-ﾟ가-힣㐀-鿿豈-﫿０-９Ａ-Ｚａ-ｚ\u{20000}-\u{323af}]/u)
+const KANA = /[\u3040-\u309F\u30A0-\u30FF\u31F0-\u31FF\uFF66-\uFF9F]/
+const HAN = /[\u2E80-\u2EFF\u2F00-\u2FDF\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF\u{20000}-\u{2CEAF}]/u
+export const hanScript = unicodePattern('\\p{Script=Han}', HAN)
+const LATIN = /[A-Za-z\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u024F\u1E00-\u1EFF]/
+const SIMPLIFIED_CHINESE = /[这们说语请给让从还问话门红谢边书见东听买车开过进头脸]/u
+const JAPANESE_KANJI = /[駅円働込畑峠]/u
+const readingLanguages = ['ja', 'zh', 'en']
+const writingNames = new Map([
+  ['日本語', 'ja'], ['日本语', 'ja'], ['日语', 'ja'], ['日語', 'ja'], ['japanese', 'ja'], // i18n-ignore: language name alias
+  ['简体中文', 'zh'], ['簡體中文', 'zh'], ['繁体中文', 'zh'], ['繁體中文', 'zh'], ['中文', 'zh'], ['chinese', 'zh'], // i18n-ignore: language name alias
+  ['英语', 'en'], ['英語', 'en'], ['英文', 'en'], ['english', 'en'], // i18n-ignore: language name alias
+])
+
+/** Shared Han characters need a language hint if there are no kana or distinctive forms. */
+export function readingLanguage(text, hint) {
+  if (hint === 'zh' && SIMPLIFIED_CHINESE.test(text)) return 'zh'
+  if (KANA.test(text)) return 'ja'
+  if (SIMPLIFIED_CHINESE.test(text)) return 'zh'
+  if (JAPANESE_KANJI.test(text)) return 'ja'
+  if (HAN.test(text)) {
+    return hint === 'ja' || hint === 'zh' ? hint : undefined
+  }
+  if (hint === 'en' && LATIN.test(text)) return 'en'
+}
+
+export function conversationReadingLanguage(text, kind, { reading, dialogue, narration, writing } = {}) {
+  if (readingLanguages.includes(reading)) return reading
+  const roleLanguage = kind === 'dialogue' || narration === 'dialogue' ? dialogue : narration
+  if (readingLanguages.includes(roleLanguage)) {
+    // When the scheme explicitly sets dialogue to Japanese, kana-bearing lines stay Japanese even with a stray typo.
+    if (roleLanguage === 'ja' && kind === 'dialogue' && KANA.test(text)) return 'ja'
+    return readingLanguage(text, roleLanguage)
+  }
+  const name = String(writing ?? '').normalize('NFKC').trim().toLowerCase()
+  const locale = /^(ja|zh|en)(?:[-_][a-z0-9]+)*$/.exec(name)?.[1]
+  return readingLanguage(text, writingNames.get(name) ?? locale)
+}
+
 // A quote that names something rather than says it (「对不住」三个字, 写着「青川」, 所谓「江湖」的): short, nothing
 // in it but words, and inside a sentence: right after a word that is not one of saying, or followed by what tells
 // of words (几个字, 的, 和). It stays with the narration around it.
@@ -56,7 +102,7 @@ export function cleanForSpeech(text) {
     .trim()
 }
 
-function splitLong(text, max) {
+export function splitLong(text, max) {
   const out = []
   let current = ''
   const push = piece => {
@@ -98,9 +144,10 @@ export function emotionTag(emotion) {
  *   chunk's `speaker`, and two people's lines are never joined.
  * @param tone - how a line is said when the reply gives it no emotion of its own (a
  *   cast member's 默认语气), as text or (speaker) → text; only with `tags`.
- * @returns {{ kind: 'dialogue'|'narration', text: string, speaker?: string|null }[]}
+ * @param languageOf - optional (text, kind, speaker) → language to use for synthesis.
+ * @returns {{ kind: 'dialogue'|'narration', text: string, speaker?: string|null, language?: string }[]}
  */
-export function speechChunks(text, { narration = true, max = 100, tags = false, speakerOf = null, tone = null } = {}) {
+export function speechChunks(text, { narration = true, max = 100, tags = false, speakerOf = null, tone = null, languageOf = null } = {}) {
   const limit = kind => (typeof max === 'number' ? max : max?.[kind] ?? 100)
   // An options block is not part of the story; voice tags give a line its emotion, then go.
   const source = String(text ?? '').replace(/<small>[\s\S]*?<\/small>/gi, '')
@@ -128,14 +175,17 @@ export function speechChunks(text, { narration = true, max = 100, tags = false, 
     if (run.kind === 'narration' && !narration) continue
     const clean = cleanForSpeech(run.text)
     if (!SPEAKABLE.test(clean)) continue
-    const previous = merged.at(-1)
-    const joined = previous && previous.kind === run.kind && previous.speaker === run.speaker
-    // A line said the same way as the one it joins carries no tag of its own.
-    const said = (run.tag && !(joined && previous.tag === run.tag) ? run.tag : '') + clean
-    if (joined) {
-      previous.text += (/[，。！？、；：,.!?…~～]$/.test(previous.text) ? '' : '，') + said // i18n-ignore: story text read aloud
-      previous.tag = run.tag ?? ''
-    } else merged.push({ kind: run.kind, text: said, tag: run.tag ?? '', ...('speaker' in run ? { speaker: run.speaker } : {}) })
+    const detect = languageOf && (line => languageOf(line, run.kind, run.speaker))
+    for (const part of splitLanguageRuns(clean, detect)) {
+      const previous = merged.at(-1)
+      const joined = previous && previous.kind === run.kind && previous.speaker === run.speaker && previous.language === part.language
+      // A line said the same way as the one it joins carries no tag of its own.
+      const said = (run.tag && !(joined && previous.tag === run.tag) ? run.tag : '') + part.text
+      if (joined) {
+        previous.text += (/[，。！？、；：,.!?…~～]$/.test(previous.text) ? '' : '，') + said // i18n-ignore: story text read aloud
+        previous.tag = run.tag ?? ''
+      } else merged.push({ ...run, text: said, tag: run.tag ?? '', language: part.language })
+    }
   }
   // Each chunk is a request of its own: one cut from the middle of a line keeps the line's tag.
   return merged.flatMap(run => {
@@ -145,9 +195,18 @@ export function speechChunks(text, { narration = true, max = 100, tags = false, 
       const own = /^\[[^\]]*\] /.test(text)
       const said = !own && tag && run.kind === 'dialogue' ? tag + text : text
       tag = [...said.matchAll(/\[[^\]]*\] /g)].at(-1)?.[0] ?? tag
-      return { kind: run.kind, text: said, ...('speaker' in run ? { speaker: run.speaker } : {}) }
+      return { kind: run.kind, text: said, ...('speaker' in run ? { speaker: run.speaker } : {}), ...(run.language ? { language: run.language } : {}) }
     })
   }).filter(chunk => SPEAKABLE.test(chunk.text))
+}
+
+function splitLanguageRuns(text, detect) {
+  const language = detect?.(text)
+  if (!language) return [{ text }]
+  const sentences = text.split(/(?<=[。！？!?])(?=[^。！？!?])/u)
+    .map(sentence => ({ text: sentence.trim(), language: detect(sentence) ?? language }))
+  // Keep the original spacing and phrasing when all sentences use one language.
+  return sentences.some(sentence => sentence.language !== language) ? sentences : [{ text, language }]
 }
 
 // ─── Levelling: every voice about as loud as the next ───────────────────

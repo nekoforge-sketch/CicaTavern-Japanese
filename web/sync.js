@@ -126,6 +126,7 @@ async function home() {
 
   const peers = view.peers.map(peer => peerBlock(peer, view))
   frame(t`多端同步`, [
+    el('p', { class: 'hint warn', text: t`同步对话会保留人物引用，独立人物库、原作工程和学习记录仍留在本机。` }),
     view.trouble ? el('p', { class: 'hint warn', text: view.trouble }) : null,
     el('p', { class: 'muted small', text: t`同一个局域网里的电脑、Mac 和安卓手机，配对一次以后自动保持一致：角色卡、对话、世界书、预设和设置。两边都改过的东西会停下来问你。` }),
     own,

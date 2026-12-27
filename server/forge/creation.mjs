@@ -4,16 +4,55 @@
 // The form is a display regex over a placeholder in the opening, as the status bar is, so the model never reads it and
 // it costs nothing. It works the same in SillyTavern (Tavern Helper's triggerSlash) and here (web/compat.js).
 import { barLook, barStyle, regexEntry, statusSpecOf } from './status.mjs'
+import {
 
-export const CREATION_TAG = '<CreationPage/>'
-const PAGE_SCRIPT = 'cicatavern-creation-page'
-const KINDS = ['pick', 'text', 'points']
-const MAX_FIELDS = 6
-const MAX_OPTIONS = 12
-const MAX_TOTAL = 40
+  CREATION_TAG,
+
+  PAGE_SCRIPT,
+
+  applyCreationAnswers,
+
+  cleanCreationSpec,
+
+  cleanNativeCreation,
+
+  cleanSkipGreetings,
+
+  creationFieldPath,
+
+  creationName,
+
+  creationOptionsOf,
+
+  creationRequiredForGreeting,
+
+  creationTargets,
+
+  creationTotalOf,
+
+  defaultInventoryPath,
+
+  randomCreationAnswers,
+
+  validateCreationAnswers,
+
+} from '../../web/shared/creation.js'
+
+export {
+  CREATION_TAG,
+  PAGE_SCRIPT,
+  applyCreationAnswers,
+  cleanNativeCreation,
+  cleanSkipGreetings,
+  creationFieldPath,
+  creationRequiredForGreeting,
+  creationTargets,
+  defaultInventoryPath,
+  randomCreationAnswers,
+  validateCreationAnswers,
+}
 const clip = (value, max) => (typeof value === 'string' ? value.trim().slice(0, max) : '')
-// What a label or an option may not hold: it goes into a path, and into one line of a slash command.
-const name = (value, max) => clip(value, max).replace(/[./\\:：；;|{}$\s]+/g, '')
+const name = creationName
 
 const WORDS = {
   zh: {
@@ -29,39 +68,25 @@ const WORDS = {
 }
 const wordsOf = english => WORDS[english ? 'en' : 'zh']
 
-// A points option is part of a variable's path; a pick option goes into one line of a slash command.
-const optionOf = kind => item => (kind === 'points' ? name(String(item ?? ''), 12) : clip(String(item ?? ''), 24).replace(/[|{}$]/g, ' ').trim())
-const optionsOf = (list, kind) => [...new Set((Array.isArray(list) ? list : []).map(optionOf(kind)).filter(Boolean))].slice(0, MAX_OPTIONS)
-const totalOf = value => Math.min(MAX_TOTAL, Math.max(1, Math.round(Number(value)) || 10))
+const optionsOf = creationOptionsOf
+const totalOf = creationTotalOf
 
 export const CREATION_TALK ='这张卡开局先让玩家填一张表或抽一抽，再开始故事。和用户商量开局要定哪几件事、每件事有哪些选项。用户说交给你，就按这张卡定。'
 
 export const creationPlan = root => `方案里多写一个 creation 字段：{"intro": "开局前对玩家说的一句话", "fields": [{"label": "这一项的名字，几个字", "kind": "pick", "options": ["选项"], "note": "一句说明，可以空着", "path": "tracking 里已经有、意思就是这一项的变量 path（比如「出身」对「主角.出身」），意思不同的不要借用，没有就空着，会另建一个"}]}。kind 有三种：pick 从 options 里选一个，text 玩家自己写一小段，points 把 total 点分给 options 里的几项（比如 "total": 10）。fields 2 到 6 个，pick 的 options 3 到 8 个，每个选项写成这个故事里具体的东西，选了会真的改变开局。pick 的选项是看得见的东西（伙伴、宠物、道具、出身地）时，可以再写 "looks": {"选项": "English description of a small picture of it"}，给建角页上的选项配图用；不好画的（信条、性格）不写。不问玩家的名字，名字另有地方填，path 用「${root}.这一项」。`
 
 /** The form as a plan keeps it, or null when the model wrote none. */
-export function cleanCreation(raw) {
-  if (!raw || typeof raw !== 'object') return null
-  const seen = new Set()
-  const fields = (Array.isArray(raw.fields) ? raw.fields : [])
-    .filter(field => field && typeof field === 'object')
-    .map(field => {
-      const kind = KINDS.includes(field.kind) ? field.kind : 'pick'
-      const options = optionsOf(field.options, kind)
-      const path = clip(field.path, 60).replace(/[{}\s]+/g, '')
-      return {
-        label: name(field.label, 10),
-        kind,
-        options: kind === 'text' ? [] : options,
-        note: clip(field.note, 60),
-        ...(kind === 'points' ? { total: totalOf(field.total) } : {}),
-        ...(path && kind !== 'points' ? { path } : {}),
-        // 建角页的图: how each option looks, for 备齐门面图 to draw.
-        ...(kind === 'pick' && looksOf(field.looks, options) ? { looks: looksOf(field.looks, options) } : {}),
-      }
-    })
-    .filter(field => field.label && !seen.has(field.label) && seen.add(field.label) && (field.kind === 'text' || field.options.length >= 2))
-    .slice(0, MAX_FIELDS)
-  return { intro: clip(raw.intro, 120), fields }
+export function cleanCreation(raw, previous = null) {
+  const spec = cleanCreationSpec(raw)
+  if (!spec) return null
+  for (const field of spec.fields) {
+    if (field.kind !== 'pick') continue
+    const sourceField = raw.fields.find(item => creationName(item?.label, 10) === field.label)
+    const priorField = previous?.fields?.find(item => item.label === field.label && item.kind === 'pick')
+    const looks = looksOf(sourceField?.looks ?? priorField?.looks, field.options)
+    if (looks) field.looks = looks
+  }
+  return spec
 }
 
 function looksOf(raw, options) {
@@ -72,22 +97,50 @@ function looksOf(raw, options) {
 
 export const creationReady = plan => Boolean(plan.creation?.fields.length)
 
+/** Native card questionnaire metadata persisted on compiled & normalized cards. */
+export function nativeCreationFromPlan(plan, root = '主角') {
+  if (!creationReady(plan)) return null
+  const variables = plan.tracking?.variables ?? []
+  const kinds = new Map(variables.map(variable => [variable.path, variable.type]))
+  const fields = plan.creation.fields.map(field => {
+    if (field.kind === 'points') return field
+    const path = creationFieldPath(field, root, variables)
+    const nextField = field.target === 'inventory' && !field.path ? { ...field, path } : field
+    return kinds.get(path) === 'list' ? { ...nextField, type: 'list' } : nextField
+  })
+  const skipGreetings = (Array.isArray(plan.greetings) ? plan.greetings : [])
+    .map((g, i) => (g?.skipCreation === true ? i : -1))
+    .filter(i => i >= 0)
+  return cleanNativeCreation({ intro: plan.creation.intro, root, skipGreetings, fields }, { maxGreetings: plan.greetings?.length || 60 })
+}
+
 /** Each value the form sets and the variable it goes in. */
-function targets(creation, root) {
+function targets(creation, root, variables = []) {
   return creation.fields.flatMap(field => (field.kind === 'points'
     ? field.options.map(option => ({ label: option, path: `${root}.${option}`, field }))
-    : [{ label: field.label, path: field.path || `${root}.${field.label}`, field }]))
+    : [{ label: field.label, path: creationFieldPath(field, root, variables), field }]))
 }
 
 /** The variables the form needs that the plan does not have yet. */
 export function creationVariables(creation, root, have, english) {
   const { check } = wordsOf(english)
-  return targets(creation, root)
+  return targets(creation, root, have)
     .filter(({ path }) => !have.some(variable => variable.path === path))
-    .map(({ label, path, field }) => ({
-      path, label: clip(label, 12), type: field.kind === 'points' ? 'number' : 'string', initial: field.kind === 'points' ? '0' : '', range: '', check,
-      show: field.kind === 'points' ? 'number' : field.kind === 'text' ? 'text' : 'badge',
-    }))
+    .map(({ label, path, field }) => (field.target === 'inventory'
+      ? {
+          path,
+          label: clip(path.split('.').pop() || label, 12),
+          type: 'book',
+          columns: english ? ['count', 'note'] : ['数量', '说明'],
+          initial: '',
+          range: '',
+          check: english ? 'a row for each thing gained; the count goes down as it is used, the row goes when none is left' : '得到东西加一行；用掉减数量，用完删行',
+          show: 'table',
+        }
+      : {
+          path, label: clip(label, 12), type: field.kind === 'points' ? 'number' : 'string', initial: field.kind === 'points' ? '0' : '', range: '', check,
+          show: field.kind === 'points' ? 'number' : field.kind === 'text' ? 'text' : 'badge',
+        }))
 }
 
 /** The entry that comes in with the form's message and with nothing else. */
@@ -107,15 +160,21 @@ function startOf(plan, english) {
  * Where each value goes, said so a list keeps being one: a pick written over a list (到过的地方) left it a string for
  * the rest of the story.
  */
-function targetLine({ label, path }, kinds, english) {
+function targetLine({ label, path, field }, kinds, english) {
+  if (field?.target === 'inventory') {
+    return english
+      ? `${label} → ${path} (starting inventory item: record the chosen item with count 1 in this backpack rather than background prose)`
+      : `${label} → ${path}（开局随身背包：把选定物品按数量 1 写入这个背包，不要写进背景或杂项变量）`
+  }
   if (kinds.get(path) !== 'list') return `${label} → ${path}`
   return english ? `${label} → ${path} (a list: add the value to it as one more item, do not replace the list)` : `${label} → ${path}（这是列表：把值加成其中一项，不要把整个列表换掉）`
 }
 
 export function creationText(plan, english, root) {
   const { mark } = wordsOf(english)
-  const kinds = new Map((plan.tracking?.variables ?? []).map(variable => [variable.path, variable.type]))
-  const map = targets(plan.creation, root).map(target => targetLine(target, kinds, english)).join(english ? '; ' : '；')
+  const variables = plan.tracking?.variables ?? []
+  const kinds = new Map(variables.map(variable => [variable.path, variable.type]))
+  const map = targets(plan.creation, root, variables).map(target => targetLine(target, kinds, english)).join(english ? '; ' : '；')
   const start = startOf(plan, english)
   return english
     ? [
@@ -345,4 +404,54 @@ export function randomSheet(spec, random = Math.random) {
     return field.options.map(option => `${option}：${points[option]}`).join('；')
   }
   return `${spec.mark}${spec.fields.map(line).join('；')}`
+}
+
+/** Ensure SillyTavern export carries `<CreationPage/>`, creation regex scripts, and entry for native-creation cards. */
+export function withCreationForSillyTavern(card, { english = false } = {}) {
+  const creation = cleanNativeCreation(card?.creation)
+  if (!creation) return card
+  const firstMes = String(card.firstMes ?? '')
+  const alts = Array.isArray(card.alternateGreetings) ? card.alternateGreetings : []
+  const words = wordsOf(english)
+  const scripts = Array.isArray(card.regexScripts) ? [...card.regexScripts] : []
+  const hasHide = scripts.some(s => s?.id === `${PAGE_SCRIPT}-hide` && !s.disabled)
+  const hasPage = Boolean(formScript(scripts) && !formScript(scripts).disabled)
+  if (!hasHide || !hasPage) {
+    const built = creationScripts({ creation, status: card.statusBar, tracking: { title: '' } }, english)
+    if (!hasHide) scripts.push(built[0])
+    if (!hasPage) scripts.push(built[1])
+  }
+  const mark = words.mark.trim()
+  let book = card.book
+  if (!book?.entries?.some(e => Array.isArray(e.keys) && e.keys.includes(mark))) {
+    const vars = creation.fields.filter(f => f.type === 'list').map(f => ({ path: f.path || `${creation.root || '主角'}.${f.label}`, type: 'list' }))
+    const pseudoPlan = { creation, greetings: [], tracking: { variables: vars } }
+    const meta = creationEntry(pseudoPlan, english)
+    const entry = {
+      uid: String((book?.entries?.length ?? 0)),
+      keys: meta.keywords,
+      secondaryKeys: [],
+      comment: meta.name,
+      content: creationText(pseudoPlan, english, creation.root || (english ? 'Protagonist' : '主角')),
+      constant: false,
+      selective: true,
+      order: 100,
+      enabled: true,
+      position: 0,
+      caseSensitive: false,
+      wholeWords: false,
+      probability: 100,
+      useProbability: true,
+    }
+    book = { name: book?.name ?? `${card.name ?? 'Card'} 内嵌世界书`, entries: [...(book?.entries ?? []), entry] }
+  }
+  if (firstMes.includes(CREATION_TAG)) return { ...card, regexScripts: scripts, book }
+  const openings = [firstMes, ...alts].filter(text => typeof text === 'string' && text.trim())
+  return {
+    ...card,
+    firstMes: creationOpening(creation, english),
+    alternateGreetings: openings,
+    regexScripts: scripts,
+    book,
+  }
 }

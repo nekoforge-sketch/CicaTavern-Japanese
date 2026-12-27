@@ -1,8 +1,15 @@
 // Pictures and voice for replies: the 配图 / 朗读 buttons, the picture strip
 // under a reply, the reading bar above the input box and the settings window.
 // Nothing here changes what the model sees.
-import { applyGain, levelGain, loudnessDb, readyVoiceSources, sourcesToAsk, speechChunks, wavBytes } from '/shared/speech.js'
+import { applyGain, conversationReadingLanguage, levelGain, loudnessDb, readyVoiceSources, sourcesToAsk, speechChunks, splitLong, wavBytes } from '/shared/speech.js'
+import { cleanForSpeech } from '/shared/speech.js'
+import { selectNarrationSentences, voiceIdentity } from '/shared/voice-narration.js'
+import { withoutReadings } from '/learning/selection.js'
+import { speechWithReadings } from '/learning/pronunciation.js'
 import { hasMarks, speakerNames, splitLines } from '/shared/vn.js'
+import { slowRepeatRequest, lastDialogue } from '/shared/voice-repeat.js'
+import { createVoiceFilters, hasVoiceCategories, voiceOptionGroups, voiceDisplayName, voiceRowLabel } from '/minimax-voice-filters.js'
+import { aiVoiceControl, pickLanguage } from '/ai-voice-pick.js'
 import { ACTION_ICONS, comboBox, createMenu, MENU_ICONS, whoLine } from '/menu.js'
 import { locale, t, zh } from '/i18n.js'
 import { NAI_MODELS, historyStrip, keptItems } from '/draw-choice.js'
@@ -111,11 +118,13 @@ const RULES_MAX = { media: 4000, card: 2000 }
 // The image backends as offered, the usual first.
 const imageBackends = () => [
   ['openai', t`OpenAI 兼容图片接口（gpt-image 等）`],
+  ['qwen', t`千问原生生图（Qwen-Image / Token Plan 月度套餐）`],
   ['gemini', t`Gemini 原生生图（Nano Banana，能照人设图画，需科学上网）`],
   ['novelai', t`NovelAI（二次元推荐，需科学上网）`],
   ['comfy', t`ComfyUI 工作流（本地）`],
   ['sdwebui', t`SD WebUI / Forge（本地）`],
 ]
+const QWEN_IMAGE_MODELS = ['qwen-image-3.0-pro', 'qwen-image-3.0', 'qwen-image-plus', 'qwen-image']
 const GEMINI_TTS_MODELS = ['gemini-2.5-flash-preview-tts', 'gemini-2.5-pro-preview-tts']
 const QWEN_TTS_MODELS = ['qwen-audio-3.1-tts-plus', 'qwen-audio-3.1-tts-flash']
 // Where to sign up for a picture or voice service (keys: where its key is made;
@@ -145,7 +154,10 @@ const SERVICE_SITES = {
     { name: t`MiniMax 国际站`, site: 'https://platform.minimax.io', keys: 'https://platform.minimax.io/user-center/basic-information/interface-key', net: 'proxy' },
   ],
   'voice:moss': [{ name: t`MOSS 开放平台`, site: 'https://platform.moss.cn', keys: 'https://platform.moss.cn/app/api-keys', net: 'direct' }],
-  'voice:qwen': [{ name: t`阿里云百炼`, site: 'https://www.aliyun.com/product/bailian', keys: 'https://bailian.console.aliyun.com', net: 'direct' }],
+  'voice:qwen': [{ name: t`阿里云百炼（DashScope）`, site: 'https://bailian.console.aliyun.com', keys: 'https://bailian.console.aliyun.com/?apiKey=1', net: 'direct' }],
+  'voice:elevenlabs': [{ name: 'ElevenLabs', site: 'https://elevenlabs.io', keys: 'https://elevenlabs.io/app/settings/api-keys', net: 'proxy' }],
+  'voice:deepgram': [{ name: 'Deepgram', site: 'https://console.deepgram.com', keys: 'https://console.deepgram.com', net: 'proxy' }],
+  'voice:qwen-bailian': [{ name: t`阿里云百炼`, site: 'https://www.aliyun.com/product/bailian', keys: 'https://bailian.console.aliyun.com', net: 'direct' }],
   'voice:gemini': [GOOGLE_SITE],
   'stt:provider': [
     { name: t`硅基流动（SenseVoice，免费）`, site: 'https://cloud.siliconflow.cn', keys: 'https://cloud.siliconflow.cn/account/ak', net: 'direct' },
@@ -160,6 +172,10 @@ const SERVICE_SITES = {
 const SD_SAMPLERS = ['Euler a', 'Euler', 'DPM++ 2M', 'DPM++ 2M Karras', 'DPM++ SDE Karras', 'DPM++ 2M SDE', 'DDIM', 'UniPC']
 /** A provider holding Google's key (the Gemini template), offered first for Gemini's own models. */
 const isGoogle = p => p?.api === 'google-generative' || /generativelanguage\.googleapis\.com|aiplatform\.googleapis\.com|\/v1beta\/openai\/?$/i.test(p?.baseURL ?? '')
+const isVertex = p => {
+  try { return /^(?:[a-z0-9-]+-)?aiplatform(?:\.(?:us|eu)\.rep)?\.googleapis\.com$/i.test(new URL(p.baseURL).hostname) } catch { return false }
+}
+const isAiStudio = p => isGoogle(p) && !isVertex(p)
 /** A provider on Alibaba Cloud Bailian (the 通义千问 template), offered first for Qwen-Audio-TTS. */
 const isDashscope = p => p?.api !== 'anthropic-messages' && /^https?:\/\/[^/]*\.aliyuncs\.com(\/|$)/i.test(p?.baseURL ?? '')
 // Gemini's own API has no OpenAI-style images, speech or transcription endpoints: its images and speech go through Google's.
@@ -178,21 +194,32 @@ const speech = typeof speechSynthesis !== 'undefined' && typeof SpeechSynthesisU
 speech?.getVoices()
 
 // Voice sources on the server (server/voice/): a card names a voice as `<source>:<id>`.
-const VOICE_SOURCES = ['openai', 'fish', 'minimax', 'moss', 'qwen', 'gemini']
+const VOICE_SOURCES = ['openai', 'fish', 'minimax', 'moss', 'qwen', 'qwen-bailian', 'qianwenPayg', 'qianwenPlan', 'elevenlabs', 'deepgram', 'gemini', 'vertex']
 // The sources with an account to read voices from (从账户读取音色).
-const ACCOUNT_SOURCES = ['fish', 'minimax', 'moss']
-const VOICE_FIELDS = ['ttsProvider', 'ttsModel', 'ttsVoices', 'fishModel', 'fishVoices', 'minimaxModel', 'minimaxRegion', 'minimaxVoices', 'mossModel', 'mossVoices', 'qwenTtsProvider', 'qwenTtsModel', 'qwenTtsVoices', 'geminiTtsProvider', 'geminiTtsModel', 'geminiTtsVoices']
-const TTS_MODELS = ['gpt-4o-mini-tts', 'tts-1', 'tts-1-hd', 'FunAudioLLM/CosyVoice2-0.5B']
+const ACCOUNT_SOURCES = ['fish', 'minimax', 'moss', 'qwen', 'qianwenPayg', 'qianwenPlan', 'elevenlabs', 'deepgram', 'vertex', 'gemini']
+const qianwenSource = id => id === 'qianwenPayg' || id === 'qianwenPlan'
+const voicesFieldOf = id => id === 'vertex' || id === 'gemini' ? id + 'TtsVoices' : id + 'Voices'
+const CLONE_SOURCES = [
+  ['minimax', 'MiniMax'],
+  ['fish', 'Fish Audio'],
+  ['qwen', t`阿里千问 (Qwen)`],
+  ['qianwenPayg', t`千问 AI 平台（按量付费）`],
+  ['elevenlabs', 'ElevenLabs'],
+  ['gemini', 'Gemini'],
+]
+const VOICE_FIELDS = ['ttsProvider', 'ttsModel', 'ttsVoices', 'fishModel', 'fishVoices', 'minimaxModel', 'minimaxRegion', 'minimaxVoices', 'mossModel', 'mossVoices', 'qwenModel', 'qwenVoices', 'qwenTtsProvider', 'qwenTtsModel', 'qwenTtsVoices', 'qianwenPaygModel', 'qianwenPaygVoices', 'qianwenPlanModel', 'qianwenPlanVoices', 'elevenlabsCatalogModels', 'vertexCatalogModels', 'qianwenPaygCatalogModels', 'elevenlabsModel', 'elevenlabsVoices', 'deepgramModel', 'deepgramVoices', 'geminiTtsProvider', 'geminiTtsModel', 'geminiTtsVoices', 'vertexTtsProvider', 'vertexTtsModel', 'vertexTtsVoices']
+const TTS_MODELS = ['gpt-4o-mini-tts', 'tts-1', 'tts-1-hd', 'FunAudioLLM/CosyVoice2-0.5B', 'qwen-audio-3.0-tts-plus', 'qwen-audio-3.0-tts-flash']
 const FISH_MODELS = [['drama-3', t`drama-3（情绪最足，按用量计费）`], ['s2.1-pro', 's2.1-pro'], ['s2.1-pro-free', t`s2.1-pro-free（免费，合理使用）`], ['s2-pro', 's2-pro']]
-const MINIMAX_MODELS = ['speech-2.8-hd', 'speech-2.8-turbo', 'speech-2.6-hd']
+const MINIMAX_MODELS = ['speech-2.8-hd', 'speech-2.8-turbo', 'speech-2.6-hd', 'speech-2.6-turbo', 'speech-02-hd', 'speech-02-turbo']
 const MOSS_MODELS = [['moss-tts-1.5-flash', t`moss-tts-1.5-flash（快，能写 [pause 0.8s] 停顿）`], ['moss-tts-1.0-pro', 'moss-tts-1.0-pro']]
+const QWEN_MODELS = ['qwen3-tts-flash', 'qwen-tts', 'cosyvoice-v2', 'cosyvoice-v3-plus']
 /** MOSS's models, with one the settings name that is not among them (a snapshot ID) kept. */
 const mossModels = current => (MOSS_MODELS.some(([id]) => id === current) || !current ? MOSS_MODELS : [...MOSS_MODELS, [current, current]])
 // Read in the story's language, which the voices are for.
 const PREVIEW_LINE = zh`你好呀，很高兴见到你。今天想听我讲点什么呢？`
 // Characters per chunk: the bridge's Qwen3 voices keep their intonation over ~100;
 // cloud voices bill per request, so longer; Chrome stops a long utterance after ~15 s.
-const CHUNK_MAX = { bridge: 100, browser: 150, openai: 250, fish: 250, minimax: 300, moss: 300, qwen: 300, gemini: 300 }
+const CHUNK_MAX = { bridge: 100, browser: 150, openai: 250, fish: 250, minimax: 300, moss: 300, qwen: 300, 'qwen-bailian': 300, qianwen: 300, qianwenPayg: 300, qianwenPlan: 300, vertex: 300, elevenlabs: 300, deepgram: 300, gemini: 300 }
 // 语音输入 (server/voice/listen.mjs): where a recording is written out.
 const STT_FIELDS = ['sttSource', 'sttProvider', 'sttModel', 'sttUrl', 'sttLocalModel', 'sttLanguage']
 const STT_MODELS = ['FunAudioLLM/SenseVoiceSmall', 'TeleAI/TeleSpeechASR', 'whisper-large-v3-turbo', 'whisper-large-v3', 'gpt-4o-mini-transcribe', 'gpt-4o-transcribe', 'whisper-1', 'voxtral-mini-latest']
@@ -257,7 +284,7 @@ const OUTFITS = [
 ]
 const WARDROBE_MAX = 7 // besides the usual outfit (server/roster.mjs)
 
-export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, openProviders, saveFile, pickDraw, pickPicture = null, openGallery = null, onPictures = () => {}, onCgs = () => {}, getCards = null, onWear = () => {} }) {
+export function initMedia({ popMenu, api, stream, el, toast, guard, getChat, getActors = () => [], openActorCard = null, getModels, getReadingLanguages, getReadingPlan, readingControl, openProviders, saveFile, pickDraw, pickPicture = null, openGallery = null, onPictures = () => {}, onCgs = () => {}, getCards = null, onWear = () => {} }) {
   const $ = id => document.getElementById(id)
   // The settings window (配图与朗读) as a menu of parts (web/menu.js).
   const settingsMenu = createMenu({ dialog: $('media-dialog'), form: $('media-form'), el, title: t`配图与朗读`, onPage: (_, left) => left === 'voice' && settleVoiceKeys() })
@@ -275,6 +302,12 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
     ownBackends: [],
   }
   const ownBackend = id => state.ownBackends.find(own => own.id === id) ?? null
+
+  function applySettings(media, ownBackends) {
+    state.settings = media
+    if (ownBackends) state.ownBackends = ownBackends
+    announceSettings()
+  }
 
   async function loadSettings() {
     try {
@@ -327,7 +360,7 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
     try {
       // Folded reasoning is not part of the story.
       // Nor is a picture standing in it (its buttons have words).
-      const storyText = s => [...s.children].filter(c => !c.matches('details.fold, .reply-images')).map(c => c.innerText.trim()).filter(Boolean).join('\n\n')
+      const storyText = s => [...s.children].filter(c => !c.matches('details.fold, .reply-images')).map(c => withoutReadings(c).trim()).filter(Boolean).join('\n\n')
       const stories = box ? [...box.querySelectorAll('.msg-body .story')].map(storyText).filter(Boolean) : []
       return stories.length ? stories.join('\n\n') : node.text ?? ''
     } finally {
@@ -740,6 +773,7 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
     if (media.imageBackend === 'novelai') return `NovelAI ${media.naiModel.replace(/^nai-diffusion-(\d)-(\d)-/, 'V$1.$2 ').replace(/^nai-diffusion-(\d)-/, 'V$1 ')}`
     if (media.imageBackend === 'comfy') return 'ComfyUI'
     if (media.imageBackend === 'sdwebui') return 'SD WebUI'
+    if (media.imageBackend === 'qwen') return media.qwenImageModel
     if (media.imageBackend === 'gemini') return media.geminiImageModel
     return media.imageModel
   }
@@ -1231,6 +1265,7 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
     mode: null, // 'audio' (from the server) or 'browser' for the current block
     controller: null,
     paused: false,
+    loading: false,
     fetched: new Map(), // index → Promise<objectURL>
     line: null, // the dialogue span being read on its own
     fresh: false, // skip the server's cached audio (after 重新合成)
@@ -1249,6 +1284,22 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
       this.index = 0
       this.paused = false
       this.controller = new AbortController()
+      const { signal } = this.controller
+      const japanese = chunk => !chunk.liveNarration && /\p{Script=Han}/u.test(chunk.text) &&
+        (chunk.language ?? conversationReadingLanguage(chunk.text, chunk.kind, getReadingLanguages?.())) === 'ja'
+      if (getReadingPlan && queue.some(japanese)) {
+        this.preparation = getReadingPlan(nodeId).then(project => {
+          if (signal.aborted) return []
+          if (project.provisional) toast(t`暂时无法核对上下文，本次使用词典读音。`)
+          return queue.flatMap(chunk => {
+            if (!japanese(chunk)) return [chunk]
+            const spans = project(chunk.text)
+            if (!spans.length) return [chunk]
+            const spoken = speechWithReadings(chunk.text, spans)
+            return splitLong(spoken, chunkMaxFor(chunk.voice)).map(piece => ({ ...chunk, spoken: piece }))
+          })
+        })
+      }
       article(nodeId)?.classList.add('speaking')
       refreshNode(nodeId)
       this.play()
@@ -1260,7 +1311,7 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
         const promise = fetch('/api/tts', {
           method: 'POST',
           headers: { 'content-type': 'application/json', 'x-agent-tavern': '1' },
-          body: JSON.stringify({ text: chunk.text, voice: chunk.voice, stable: chunk.stable, fresh: this.fresh }),
+          body: JSON.stringify({ text: chunk.spoken ?? chunk.text, voice: chunk.voice, language: chunk.language, stable: chunk.stable, fresh: this.fresh }),
           signal: this.controller.signal,
         }).then(async res => {
           if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || t`朗读失败（${res.status}）`)
@@ -1273,6 +1324,20 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
     },
 
     async play() {
+      if (this.preparation) {
+        const { signal } = this.controller
+        this.render(true)
+        try {
+          const queue = await this.preparation
+          if (signal.aborted) return
+          this.queue = queue
+          this.preparation = null
+        } catch (error) {
+          if (signal.aborted) return
+          toast(error.message, 8000)
+          return this.stop()
+        }
+      }
       const i = this.index
       if (i >= this.queue.length) {
         const done = this.onDone
@@ -1281,6 +1346,8 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
         this.stop()
         return done?.()
       }
+      const stillCurrent = this.queue[i].stillCurrent
+      if (stillCurrent && !stillCurrent()) return this.stop()
       const signal = this.controller.signal
       if (spokenHere(this.queue[i])) return this.speakHere(i, signal)
       this.mode = 'audio'
@@ -1295,22 +1362,24 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
         return this.stop()
       }
       if (signal.aborted || i !== this.index) return
+      if (stillCurrent && !stillCurrent()) return this.stop()
       // Synthesise the next block while this one plays.
       if (i + 1 < this.queue.length && !spokenHere(this.queue[i + 1])) this.fetchChunk(i + 1)
-      this.audio = new Audio(url)
-      this.audio.volume = voiceVolume()
-      this.audio.onended = () => {
+      const audio = this.audio = new Audio(url)
+      audio.volume = voiceVolume()
+      if (this.queue[i].rate) audio.playbackRate = this.queue[i].rate
+      audio.onended = () => {
+        if (signal.aborted || this.audio !== audio) return
+        this.audio = null
         URL.revokeObjectURL(url)
         this.fetched.delete(i)
-        if (signal.aborted) return
         this.index += 1
         this.play()
       }
       this.render(false)
-      const audio = this.audio
       if (!this.paused) audio.play().catch(error => {
         // A play cut short because another reading took over is not this reading failing.
-        if (signal.aborted || this.audio !== audio) return
+        if (signal.aborted || this.audio !== audio || this.paused) return
         toast(t`浏览器没让播放：${error.message}`)
         this.stop()
       })
@@ -1325,8 +1394,9 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
       }
       const chunk = this.queue[i]
       // Bracketed delivery tags are for voices that act on them; a browser would read them out.
-      const utterance = new SpeechSynthesisUtterance(chunk.text.replace(DELIVERY_TAG, ''))
+      const utterance = new SpeechSynthesisUtterance((chunk.spoken ?? chunk.text).replace(DELIVERY_TAG, ''))
       utterance.volume = voiceVolume()
+      if (chunk.rate) utterance.rate = chunk.rate
       const voice = browserVoice(chunk.voice)
       utterance.lang = voice?.lang ?? 'zh-CN'
       if (voice) utterance.voice = voice
@@ -1366,21 +1436,49 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
       this.play()
     },
 
-    toggle() {
+    setPaused(paused) {
+      if (!this.nodeId || paused === this.paused) return
+      this.paused = paused
       if (this.mode === 'browser') {
         // Pausing speech mid-sentence is unreliable across browsers: stop, and resume from the block's start.
-        this.paused = !this.paused
-        if (this.paused) {
+        if (paused) {
           this.utterance = null
           speech?.cancel()
         } else this.play()
         return this.render(false)
       }
-      if (!this.audio) return
-      this.paused = !this.paused
-      if (this.paused) this.audio.pause()
-      else this.audio.play().catch(() => {})
-      this.render(false)
+      if (paused) this.audio?.pause()
+      else this.audio?.play().catch(() => {})
+      this.render(this.loading)
+    },
+
+    toggle() {
+      this.setPaused(!this.paused)
+    },
+
+    reading() {
+      if (!this.nodeId) return null
+      const chunk = this.queue[this.index]
+      return {
+        nodeId: this.nodeId,
+        stillCurrent: chunk?.stillCurrent,
+        kind: chunk?.kind,
+        text: chunk?.text ?? '',
+        paused: this.paused,
+        loading: this.loading,
+        sounding: !this.paused && (this.mode === 'browser'
+          ? Boolean(this.utterance)
+          : Boolean(this.audio && !this.audio.paused && !this.audio.ended)),
+      }
+    },
+
+    hold() {
+      if (!this.nodeId || this.paused) return null
+      const controller = this.controller
+      this.setPaused(true)
+      return () => {
+        if (this.controller === controller && !controller.signal.aborted) this.setPaused(false)
+      }
     },
 
     stop() {
@@ -1402,6 +1500,7 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
       this.audio = null
       this.nodeId = null
       this.queue = []
+      this.preparation = null
       if (was) {
         article(was)?.classList.remove('speaking')
         refreshNode(was)
@@ -1411,9 +1510,10 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
     },
 
     render(loading) {
+      this.loading = loading
       const bar = $('player')
       // The visual novel mode shows its own small sign for the line being read.
-      const announce = state => document.dispatchEvent(new CustomEvent('cicatavern:reading', { detail: { state, nodeId: this.nodeId } }))
+      const announce = state => document.dispatchEvent(new CustomEvent('cicatavern:reading', { detail: { state, readingId: this.queue[0]?.readingId } }))
       if (!this.nodeId) {
         bar.hidden = true
         bar.dataset.state = ''
@@ -1436,8 +1536,26 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
   // The speaker of a line is the visual novel mode's guess (web/shared/vn.js);
   // one it cannot tell, or nobody in the cast, takes the card's dialogue voice.
 
-  const cast = () => state.cardMedia?.roster ?? []
-  /** Anyone in the cast with a voice, 音量 or 默认语气 of their own: only then are speakers told apart. */
+  const cast = () => {
+    const base = state.cardMedia?.roster ?? []
+    const chat = getChat()
+    const active = new Set(chat?.actorIds || [])
+    for (const npc of chat?.npcParticipants || []) if (!npc.active) active.delete(npc.actorId)
+    const actors = getActors() || []
+    const byId = new Map(actors.map(actor => [actor.id, actor]))
+    const guests = actors.filter(actor => active.has(actor.id) && actor.kind !== 'pc' && actor.id !== chat?.playerActorId)
+    const actorVoice = actor => actor?.voice || state.cardMedia?.actorVoiceOverrides?.[actor?.id] || ''
+    const roster = base.map(entry => {
+      if (entry.voice || entry.player) return entry
+      const matches = entry.actorId ? [byId.get(entry.actorId)] : guests.filter(a => a.name === entry.name)
+      const voice = matches.length === 1 && actorVoice(matches[0])
+      return voice ? { ...entry, voice } : entry
+    })
+    const extra = guests.filter(actor => !base.some(entry => entry.actorId === actor.id || entry.name === actor.name))
+      .map(actor => ({ id: actor.id, name: actor.name, aliases: actor.aliases || [], voice: actorVoice(actor) }))
+    return [...extra, ...roster]
+  }
+  /** Anyone in the cast with a voice of their own: only then are speakers told apart. */
   const castVoiced = () => cast().some(entry => entry.voice || entry.volume || entry.tone)
 
   function castNames() {
@@ -1454,8 +1572,89 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
     return (id && cast().find(entry => entry.id === id)) || null
   }
 
-  /** A speaker's voice: their cast entry's own, else the dialogue voice. */
-  const voiceOf = (speaker, names = castNames()) => castEntryOf(speaker, names)?.voice || dialogueVoice()
+  const npcVoiceCache = new Map()
+  const effectiveNpcPool = () => {
+    const raw = Array.isArray(state.cardMedia?.npcVoices) ? state.cardMedia.npcVoices : (state.settings?.npcVoices ?? [])
+    return raw.filter(item => item?.voice && item?.label)
+  }
+
+  function matchNpcVoiceLocal(speaker, context, pool) {
+    if (!pool.length || !speaker) return ''
+    const sample = `${speaker} ${String(context ?? '').slice(0, 180)}`
+    const hints = [
+      [/她|女|姐|妹|妈|母|娘|嫂|婆|奶|姨|姑|小姐|女士|少女|萝莉|御姐|公主|夫人|太太|女王|姑娘/g, ['女', '她', '少女', '御姐', '萝莉', '老妪', '姨', '姐', '妈']], // i18n-ignore: Chinese gender/age keywords
+      [/他|男|哥|弟|爸|父|兄|叔|伯|爷|老头|老人|先生|大叔|少年|小伙|公子|少爷|王子|老板(?!娘)/g, ['男', '他', '少年', '大叔', '青年', '长者', '爷', '叔']], // i18n-ignore: Chinese gender/age keywords
+      [/少年|小伙|男孩|男童|童|孩|稚|小弟|幼/g, ['少年', '童', '幼', '青年', '小']], // i18n-ignore: Chinese gender/age keywords
+      [/少女|萝莉|女孩|女童|小妹|姑娘|丫头/g, ['少女', '萝莉', '童', '幼']], // i18n-ignore: Chinese gender/age keywords
+      [/大叔|中年|熟男|壮汉|粗犷|老板/g, ['大叔', '成熟', '中年', '男']], // i18n-ignore: Chinese gender/age keywords
+      [/御姐|高冷|女王|熟女|成熟女|夫人/g, ['御姐', '高冷', '成熟', '女']], // i18n-ignore: Chinese gender/age keywords
+      [/老|爷|奶|婆|苍老|白发|长者|老者|老头|老太/g, ['老', '长者', '苍老', '奶', '爷']], // i18n-ignore: Chinese gender/age keywords
+    ]
+    let best = null
+    let bestScore = 0
+    for (const item of pool) {
+      let score = 0
+      const label = item.label
+      if (label.includes(speaker) || speaker.includes(label)) score += 5
+      for (const [re, keys] of hints) {
+        if (re.test(sample)) {
+          for (const k of keys) if (label.includes(k)) score += 2
+        }
+      }
+      // Conflict penalty: obvious gender mismatch
+      if (/她|少女|小姐|阿姨|奶奶|婆婆|夫人|姑娘/.test(sample) && /男|大叔|少年/.test(label) && !/女/.test(label)) score -= 4
+      if (/他|大叔|先生|爷爷|小伙|少爷/.test(sample) && /女|少女|御姐|萝莉/.test(label) && !/男/.test(label)) score -= 4
+      if (score > bestScore) {
+        bestScore = score
+        best = item
+      }
+    }
+    return best ? best.voice : ''
+  }
+
+  /** A speaker's voice: their cast entry's own, cached/matched NPC pool voice, else the dialogue voice. */
+  function voiceOf(speaker, names = castNames()) {
+    const id = speaker ? names.find(entry => entry.name === speaker)?.id : null
+    const own = id && cast().find(entry => entry.id === id)?.voice
+    if (own) return own
+    if (speaker) {
+      const cached = npcVoiceCache.get(`${getChat()?.id || 'global'}:${speaker}`)
+      if (cached && cached.pool === JSON.stringify(effectiveNpcPool())) return cached.voice || dialogueVoice()
+    }
+    return dialogueVoice()
+  }
+
+  async function resolveNpcSpeakers(speakers, contextText = '') {
+    const pool = effectiveNpcPool()
+    if (!pool.length) return
+    const names = castNames()
+    const chatId = getChat()?.id ?? ''
+    const poolVersion = JSON.stringify(pool)
+    const unresolved = [...new Set(speakers)].filter(sp => {
+      if (!sp) return false
+      const id = names.find(entry => entry.name === sp)?.id
+      if (id && cast().find(entry => entry.id === id)?.voice) return false
+      return npcVoiceCache.get(`${chatId || 'global'}:${sp}`)?.pool !== poolVersion
+    })
+    if (!unresolved.length) return
+    await Promise.all(unresolved.map(async sp => {
+      const cacheKey = `${chatId || 'global'}:${sp}`
+      const local = matchNpcVoiceLocal(sp, contextText, pool)
+      if (local) {
+        npcVoiceCache.set(cacheKey, { pool: poolVersion, voice: local })
+        return
+      }
+      try {
+        const res = await api('/api/media/voices/pick-npc', {
+          method: 'POST',
+          body: { chatId, speaker: sp, context: String(contextText ?? '').slice(0, 500), pool },
+        })
+        npcVoiceCache.set(cacheKey, { pool: poolVersion, voice: res?.voice || '' })
+      } catch {
+        npcVoiceCache.set(cacheKey, { pool: poolVersion, voice: '' })
+      }
+    }))
+  }
 
   /** A speaker's 音量 as a gain on the levelled audio: their cast entry's, else 1. */
   const gainOf = (speaker, names = castNames()) => (castEntryOf(speaker, names)?.volume ?? 100) / 100
@@ -1465,6 +1664,11 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
 
   /** Characters per dialogue chunk: the shortest any voice in use takes. */
   const dialogueMax = () => Math.min(chunkMaxFor(dialogueVoice()), ...cast().filter(entry => entry.voice).map(entry => chunkMaxFor(entry.voice)))
+
+  function languageFor(text, kind, voice) {
+    if (!['minimax','qwen','qianwen','qianwenPayg','qianwenPlan','vertex','elevenlabs'].includes(voice?.split(':')[0])) return
+    return conversationReadingLanguage(text, kind, getReadingLanguages?.())
+  }
 
   /**
    * (quote text) → who says it, for a reply's quotes in reading order: found in
@@ -1484,26 +1688,119 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
     }
   }
 
-  function readNode(node) {
-    const { narratorVoice } = state.cardMedia
+  function independentNarrator(text, realtimeVoice = '', activeVoices = []) {
+    const configured = state.cardMedia?.narratorVoice || ''
+    const excluded = new Set([dialogueVoice(), ...activeVoices, realtimeVoice].filter(Boolean).map(voiceIdentity))
+    const distinct = ref => {
+      const id = voiceIdentity(ref)
+      return id && !excluded.has(id) && (!realtimeVoice || id.split(':').at(-1) !== voiceIdentity(realtimeVoice).split(':').at(-1))
+    }
+    if (distinct(configured)) return configured
+
+    // Stay on a provider the player already chose for this card, and match the
+    // narration language. Do not turn a missing voice into a new paid service.
+    const preferred = configured || dialogueVoice()
+    const [provider] = preferred.split(':')
+    const model = preferred.includes('@') ? preferred.split('@').at(-1) : ''
+    const lang = conversationReadingLanguage(text, 'narration', getReadingLanguages?.())
+    const catalog = state.voiceInfo?.sources?.find(item => item.id === provider)
+    const choice = catalog?.voices?.find(item => {
+      const cat = item.category
+      const languages = cat?.languages ?? [cat?.language]
+      return distinct(item.ref) && (!model || !item.models?.length || item.models.includes(model)) && (!item.model || !model || item.model === model) &&
+        (languages.includes(lang) || languages.includes('multi'))
+    })
+    if (choice) return model && !choice.ref.includes('@') && !qianwenSource(provider) && provider !== 'openai' ? choice.ref + '@' + model : choice.ref
+    const local = browserVoiceList().find(item => item.localService && item.lang.split('-')[0] === lang && distinct(BROWSER + item.name))
+    return local ? BROWSER + local.name : ''
+  }
+
+  function missingNarrator() {
+    if (state.warnedSeparateNarrator === state.cardId) return
+    state.warnedSeparateNarrator = state.cardId
+    toast(t`要听智能旁白，请给这张卡选一个和角色不同的旁白音色。`, 5000)
+  }
+
+  function playNarrator(text, stillCurrent, realtimeVoice = state.settings?.realtimeVoice) {
+    if (!text?.trim() || !stillCurrent()) return Promise.resolve(false)
+    const voice = independentNarrator(text, realtimeVoice)
+    if (!voice) { missingNarrator(); return Promise.resolve(false) }
+    const queue = splitLong(text.trim(), chunkMaxFor(voice)).map(piece => ({
+      kind: 'narration', text: piece, voice, stable: true, liveNarration: true, stillCurrent,
+      language: languageFor(piece, 'narration', voice),
+    }))
+    return new Promise(resolve => player.start('live-voice-narrator', queue, null, () => resolve(true), () => resolve(false)))
+  }
+
+  let pendingRead = 0
+  function stopReading() {
+    pendingRead++
+    player.stop()
+  }
+
+  async function readNode(node, { voice = false } = {}) {
+    const ticket = ++pendingRead
+    const chatId = getChat()?.id
+    const mode = voice ? getChat()?.voiceNarrationMode : 'legacy'
+    const smart = mode === 'smart'
+    const dialogueOnly = mode === 'dialogue'
+    let { narratorVoice } = state.cardMedia
     const text = shownText(node)
     const names = castNames()
     // A reply in the 视觉小说格式 says who speaks each line (【名字|表情】), which the page no longer shows as text.
-    const speakerOf = castVoiced() ? quoteSpeakers(hasMarks(node.text) ? (node.display ?? node.text) : text, names) : null
+    const speakerOf = (castVoiced() || effectiveNpcPool().length) ? quoteSpeakers(hasMarks(node.text) ? (node.display ?? node.text) : text, names) : null
     // Emotions go before their lines as [tags]; the server keeps them only for voices that act on them (Fish).
-    const chunks = speechChunks(text, { narration: Boolean(narratorVoice), tags: true, speakerOf, tone: speaker => toneOf(speaker, names), max: { dialogue: dialogueMax(), narration: chunkMaxFor(narratorVoice) } })
-    if (!chunks.length) return toast(t`这一段没有能读的文字`)
-    if (!narratorVoice && !state.warnedNarrator) {
+    const voiceFor = (kind, speaker) => kind === 'dialogue' ? voiceOf(speaker, names) : narratorVoice
+    let chunks = speechChunks(text, {
+      narration: smart || (!dialogueOnly && Boolean(narratorVoice)), tags: true, speakerOf, tone: speaker => toneOf(speaker, names),
+      max: { dialogue: dialogueMax(), narration: smart ? Infinity : chunkMaxFor(narratorVoice) },
+      languageOf: (line, kind, speaker) => languageFor(line, kind, voiceFor(kind, speaker)),
+    })
+    const speakers = chunks.filter(c => c.kind === 'dialogue' && c.speaker).map(c => c.speaker)
+    if (speakers.length) await resolveNpcSpeakers(speakers, text)
+    if (ticket !== pendingRead || getChat()?.id !== chatId) return
+    if (smart) {
+      const cue = typeof node.voiceCue === 'string' ? cleanForSpeech(node.voiceCue) : undefined
+      let used = false
+      chunks = chunks.flatMap(chunk => {
+        if (chunk.kind === 'dialogue') return [chunk]
+        if (used) return []
+        const [selected] = selectNarrationSentences(chunk.text, cue)
+        if (!selected) return []
+        used = true
+        narratorVoice = independentNarrator(selected, '', speakers.map(speaker => voiceOf(speaker, names)))
+        if (!narratorVoice) { missingNarrator(); return [] }
+        return splitLong(selected, chunkMaxFor(narratorVoice)).map(piece => ({ ...chunk, text: piece, language: languageFor(piece, 'narration', narratorVoice) }))
+      })
+    }
+    if (!chunks.length && voice && !narratorVoice && !dialogueOnly && !smart) {
+      const fallback = dialogueVoice()
+      if (fallback) {
+        narratorVoice = fallback
+        chunks = speechChunks(text, {
+          narration: true, tags: true, speakerOf, tone: speaker => toneOf(speaker, names),
+          max: { dialogue: dialogueMax(), narration: chunkMaxFor(fallback) },
+          languageOf: (line, kind, speaker) => languageFor(line, kind, voiceFor(kind, speaker)),
+        })
+      }
+    }
+    if (!chunks.length) return (smart || dialogueOnly) ? undefined : toast(t`这一段没有能读的文字`)
+    if (!narratorVoice && !smart && !dialogueOnly && !state.warnedNarrator) {
       state.warnedNarrator = true
       toast(t`旁白还没选音色，这次只读对白。在「配图与朗读」里给这张卡选旁白音色。`, 6000)
     }
-    player.start(node.id, chunks.map(chunk => ({
-      ...chunk,
-      voice: chunk.kind === 'dialogue' ? voiceOf(chunk.speaker, names) : narratorVoice,
-      gain: chunk.kind === 'dialogue' ? gainOf(chunk.speaker, names) : 1,
-      // Narration is long and even: the bridge's steady mode keeps one voice across blocks.
-      stable: chunk.kind === 'narration',
-    })))
+    player.start(node.id, chunks.map(chunk => {
+      const targetVoice = voiceFor(chunk.kind, chunk.speaker)
+      const language = chunk.language ?? languageFor(chunk.text, chunk.kind, targetVoice)
+      return {
+        ...chunk,
+        ...(language ? { language } : {}),
+        voice: targetVoice,
+        gain: chunk.kind === 'dialogue' ? gainOf(chunk.speaker, names) : 1,
+        // Narration is long and even: the bridge's steady mode keeps one voice across blocks.
+        stable: chunk.kind === 'narration',
+      }
+    }))
   }
 
   /**
@@ -1512,38 +1809,92 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
    * has been read; a line with nothing to read is done at once.
    * @param speaker - who says it, as the text box's name plate has it.
    */
-  function readBeat(nodeId, text, done, speaker = null) {
+  async function readBeat(nodeId, text, done, speaker = null) {
     const { narratorVoice } = state.cardMedia ?? {}
     const plain = String(text ?? '').replace(/<[^<>]*>/g, '')
+    if (speaker) await resolveNpcSpeakers([speaker], plain)
     const voice = voiceOf(speaker)
+    const voiceFor = kind => kind === 'dialogue' ? voice : narratorVoice
     const gain = gainOf(speaker)
-    const chunks = speechChunks(plain, { narration: Boolean(narratorVoice), tags: true, tone: toneOf(speaker), max: { dialogue: chunkMaxFor(voice), narration: chunkMaxFor(narratorVoice) } })
+    const chunks = speechChunks(plain, {
+      narration: Boolean(narratorVoice), tags: true, tone: toneOf(speaker),
+      max: { dialogue: chunkMaxFor(voice), narration: chunkMaxFor(narratorVoice) },
+      languageOf: (line, kind) => languageFor(line, kind, voiceFor(kind)),
+    })
     if (!chunks.length) return done?.()
     // done() as well when the voice gives up (it failed, the browser would not play it, 停止): the visual novel's
     // 自动 waits for it, and would otherwise wait on that line for good.
     player.start(nodeId, chunks.map(chunk => ({
       ...chunk,
-      voice: chunk.kind === 'dialogue' ? voice : narratorVoice,
+      voice: voiceFor(chunk.kind),
       gain: chunk.kind === 'dialogue' ? gain : 1,
       stable: chunk.kind === 'narration',
     })), null, done, done)
   }
 
   /** One line of dialogue, clicked in the reply: read on its own in its speaker's voice. */
-  function readLine(span) {
+  async function readLine(span) {
     const nodeId = span.closest('.msg[data-id]')?.dataset.id
     if (!nodeId) return
     if (player.line === span) return player.stop()
     const node = getChat()?.path.find(n => n.id === nodeId)
     const names = castNames()
+    const lineText = withoutReadings(span)
     // 群聊显示: a bubble says whose line it is.
     const said = span.closest('.say[data-name]')?.dataset.name
-    const speaker = castVoiced() && node ? said ?? quoteSpeakers(shownText(node), names)(span.innerText) : null
-    const voice = voiceOf(speaker, names)
-    const gain = gainOf(speaker, names)
-    const chunks = speechChunks(span.innerText + voiceTagFor(span), { narration: false, tags: true, tone: toneOf(speaker, names), max: chunkMaxFor(voice) })
+    const foundSpeaker = (castVoiced() || effectiveNpcPool().length) && node ? said ?? quoteSpeakers(shownText(node), names)(lineText) : null
+    if (foundSpeaker) await resolveNpcSpeakers([foundSpeaker], lineText)
+    const voice = foundSpeaker ? voiceOf(foundSpeaker, names) : dialogueVoice()
+    const gain = foundSpeaker ? gainOf(foundSpeaker, names) : 1
+    const chunks = speechChunks(lineText + voiceTagFor(span), {
+      narration: false, tags: true, tone: toneOf(foundSpeaker, names), max: chunkMaxFor(voice),
+      languageOf: line => languageFor(line, 'dialogue', voice),
+    })
     if (!chunks.length) return toast(t`这句没有能读的文字`)
     player.start(nodeId, chunks.map(chunk => ({ ...chunk, voice, gain, stable: false })), span)
+  }
+
+  async function replaySlowly(text, branchFrom, stillCurrent) {
+    const names = castNames()
+    const request = slowRepeatRequest(text, names)
+    if (!request) return false
+    let path = getChat()?.path ?? []
+    if (branchFrom != null) path = path.slice(0, path.findIndex(node => node.id === branchFrom) + 1)
+    const line = lastDialogue(path, names, request, player.reading())
+    if (!line) {
+      if (request.homophone) return false
+      toast(t`当前分支里还没有这位角色可以重说的对白。`)
+      return true
+    }
+    const { speaker, quote } = line
+    if (speaker) await resolveNpcSpeakers([speaker], quote)
+    if (!stillCurrent()) return true
+    const voice = voiceOf(speaker, names)
+    const gain = gainOf(speaker, names)
+    const language = languageFor(quote, 'dialogue', voice)
+    const chunks = splitLong(quote, chunkMaxFor(voice)).map(piece => ({
+      kind: 'dialogue', text: piece, speaker, voice, gain, language, stable: false, rate: 0.75, stillCurrent,
+    }))
+    player.start(line.nodeId, chunks)
+    return true
+  }
+
+  /** Learning: an exact prose selection, through the same player and voice mappings. */
+  async function readOriginal({ nodeId, quote, speaker, voiceQuote, view, readingId }) {
+    if (readingId && player.queue[0]?.readingId === readingId) return player.stop()
+    const node = getChat()?.path.find(item => item.id === nodeId)
+    if (!node) return
+    const names = castNames()
+    const fromDialogue = Boolean(speaker || voiceQuote)
+    const foundSpeaker = speaker || (view === 'chat' && (castVoiced() || effectiveNpcPool().length) && voiceQuote
+      ? quoteSpeakers(shownText(node), names)(voiceQuote) : null)
+    if (foundSpeaker) await resolveNpcSpeakers([foundSpeaker], quote)
+    const voice = !fromDialogue && state.cardMedia?.narratorVoice ? state.cardMedia.narratorVoice : voiceOf(foundSpeaker, names)
+    const chunks = speechChunks(quote, {
+      narration: true, max: chunkMaxFor(voice),
+      languageOf: line => languageFor(line, fromDialogue ? 'dialogue' : 'narration', voice),
+    })
+    if (chunks.length) player.start(nodeId, chunks.map(chunk => ({ ...chunk, voice, stable: false, readingId })))
   }
 
   // A tap that clears a selection (on a phone, tapping away after selecting) is not one either.
@@ -1554,7 +1905,7 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
   document.addEventListener('click', event => {
     const span = event.target.closest?.('#transcript .msg[data-id] .story .q')
     // Selecting text or picking an option is not a request to hear it.
-    if (!span || span.closest('.choice') || selectedAtPress || String(getSelection?.() ?? '').trim()) return
+    if (!span || span.closest('.choice') || event.target.closest('.learning-chat-translation') || selectedAtPress || String(getSelection?.() ?? '').trim()) return
     readLine(span)
   })
 
@@ -1562,10 +1913,10 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
    * After a new reply: read it and/or draw it, if switched on.
    * @param override - { read, image } in place of the settings (the visual novel mode keeps its own).
    */
-  async function afterTurn(nodeId, override = null) {
+  async function afterTurn(nodeId, override = null, voice = false) {
     const node = getChat()?.path.find(n => n.id === nodeId)
     if (!node || !state.settings) return
-    if (override ? override.read : state.settings.autoRead) readNode(node)
+    if (voice || (override ? override.read : state.settings.autoRead)) readNode(node, { voice })
     if (override ? override.image : state.settings.autoImage) writePrompt(node, { auto: true })
   }
 
@@ -1976,6 +2327,36 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
       field(t`负面提示词`, el('textarea', { name: 'naiNegative', rows: 3, spellcheck: 'false', text: media.naiNegative })),
       naiFreeHint,
     ])
+    const isQwenProvider = p => /(dashscope(-intl)?\.aliyuncs\.com|token-plan\.maas\.qianwenaiapi\.com)/i.test(p?.baseURL ?? '')
+    const qwenProviders = imageProviders.filter(isQwenProvider)
+    const qwenPick = media.qwenImageProvider || qwenProviders[0]?.id || ''
+    const qwenProvider = el('select', { name: 'qwenImageProvider' }, [
+      option('', imageProviders.length ? t`选一个供应商` : t`先在「供应商」里添加`, qwenPick),
+      ...[...qwenProviders, ...imageProviders.filter(p => !isQwenProvider(p))].map(p => option(p.id, p.name, qwenPick)),
+    ])
+    let qwenModels = QWEN_IMAGE_MODELS
+    const qwenModel = el('input', { name: 'qwenImageModel', value: media.qwenImageModel ?? 'qwen-image-3.0-pro', spellcheck: 'false' })
+    const qwenImagePick = comboBox(el, { input: qwenModel, options: () => qwenModels })
+    const fetchQwen = el('button', { type: 'button', class: 'btn small', text: t`获取` })
+    fetchQwen.onclick = guard(async () => {
+      if (!qwenProvider.value) throw new Error(t`先选供应商`)
+      const { models } = await api('/api/providers/models', { method: 'POST', body: { id: qwenProvider.value } })
+      const images = models.filter(id => /(image|wan|qwen-image)/i.test(id) && !/video/i.test(id))
+      qwenModels = images.length ? images : QWEN_IMAGE_MODELS
+      toast(images.length ? t`找到 ${images.length} 个生图模型，在列表里选` : t`这个供应商没列出千问生图模型，列的是常用的`)
+      qwenImagePick.open()
+    })
+    const qwenBox = el('div', {}, [
+      el('div', { class: 'grid' }, [
+        field(t`供应商`, qwenProvider, qwenProviders.length ? '' : t`先在「供应商」里添加 Token Plan 或阿里云百炼供应商`),
+        el('label', {}, [t`生图模型`, el('span', { class: 'select-with-action' }, [qwenImagePick.box, fetchQwen])]),
+      ]),
+      el('label', { class: 'check-row' }, [
+        el('input', { type: 'checkbox', name: 'qwenReference', checked: media.qwenReference !== false }),
+        el('span', { text: t`有参考图时随请求一起发给千问（不支持参考图的模型会自动回退为纯文生图）` }),
+      ]),
+      el('p', { class: 'hint', text: t`直连千问平台（platform.qianwenai.com / Token Plan 月度套餐）与百炼原生生图接口，和对话共用供应商密钥。推荐 qwen-image-3.0-pro。` }),
+    ])
     // Gemini's own image models: a provider with Google's key, the first such one until another is picked.
     const googleProviders = imageProviders.filter(isGoogle)
     const geminiPick = media.geminiImageProvider || googleProviders[0]?.id || ''
@@ -1990,7 +2371,7 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
     fetchGemini.onclick = guard(async () => {
       if (!geminiProvider.value) throw new Error(t`先选供应商`)
       const { models } = await api('/api/providers/models', { method: 'POST', body: { id: geminiProvider.value } })
-      const images = models.filter(id => /image/i.test(id) && !/imagen/i.test(id))
+      const images = models.filter(id => /(image|nano-banana)/i.test(id) && !/imagen/i.test(id))
       geminiModels = images.length ? images : GEMINI_IMAGE_MODELS
       toast(images.length ? t`找到 ${images.length} 个生图模型，在列表里选` : t`这个供应商没列出 Gemini 生图模型，列的是常用的`)
       geminiImagePick.open()
@@ -2060,6 +2441,7 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
       for (const box of ownBoxes) box.hidden = backend.value !== box.dataset.own
       openaiBox.hidden = backend.value !== 'openai'
       referenceRow.hidden = backend.value !== 'openai'
+      qwenBox.hidden = backend.value !== 'qwen'
       geminiBox.hidden = backend.value !== 'gemini'
       comfyBox.hidden = backend.value !== 'comfy'
       sdBox.hidden = backend.value !== 'sdwebui'
@@ -2070,6 +2452,8 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
     const imageNeed = () => {
       if (backend.value === 'openai' && !provider.value) return t`没选供应商`
       if (backend.value === 'openai' && !model.value.trim()) return t`没填生图模型`
+      if (backend.value === 'qwen' && !qwenProvider.value) return t`没选供应商`
+      if (backend.value === 'qwen' && !qwenModel.value.trim()) return t`没填生图模型`
       if (backend.value === 'gemini' && !geminiProvider.value) return t`没选供应商`
       if (backend.value === 'novelai' && naiRelay() && !naiUrl.value.trim()) return t`没填中转站地址`
       if (backend.value === 'novelai' && !naiKeyKept() && !naiToken.value.trim()) return naiRelay() ? t`没填中转站的 Key` : t`没填令牌`
@@ -2094,7 +2478,7 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
     // Only this machine's own install assumes the xiaoya bridge; elsewhere the browser reads unless a source is set up.
     const xiaoya = document.documentElement.dataset.featureXiaoya !== 'false'
     const choices = voiceChoices({ voiceInfo, browserVoices, media, providers })
-    const { sources, external, service, voices, cloud, chinese, groups, known, unset, dialogueDefault } = choices
+    const { sources, external, service, voices, cloud, chinese, groups, ownGroups, browserLabel, known, unset, dialogueDefault } = choices
     const ttsUrl = el('input', { name: 'ttsUrl', value: media.ttsUrl, spellcheck: 'false', placeholder: xiaoya ? '' : t`不用就留空` })
     const ttsStatus = el('span', {
       class: external.ok ? 'hint' : 'hint warn',
@@ -2394,6 +2778,7 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
           customSizes,
           openaiBox,
           referenceRow,
+          qwenBox,
           geminiBox,
           comfyBox,
           sdBox,
@@ -2494,7 +2879,7 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
       // A server from before it keeps no default: no row until it restarts.
       'defaultVoice' in media && shared(t`朗读`, {
         id: 'default-voice',
-        title: t`默认对白音色`,
+        title: t`音色管理与默认音色`,
         summary: () => {
           const voice = form.elements.defaultVoice?.value
           return voice ? voiceName(voice, '') : t`还没选：没选对白音色的卡用${unset}读`
@@ -2503,19 +2888,382 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
           const voice = form.elements.defaultVoice?.value
           return voice && !known.has(voice) ? ['warn', t`音色不在了`] : null
         },
-        body: [
-          field(t`默认对白音色`, voicePicker('defaultVoice', media.defaultVoice, unset), t`没选对白音色的卡都用它读；卡和角色自己选的音色不受影响。`),
-          el('div', { class: 'row voice-actions' }, [
-            el('button', {
-              type: 'button', class: 'btn small', text: t`拉取音色并选择…`, title: t`读一次各个来源的音色，包括账户里自己克隆或设计的，再选一个`,
-              onclick: guard(async () => {
-                if (settingsMenu.dirty) throw new Error(t`有改动还没保存：先点「保存」，再拉取音色`)
-                await chooseDefaultVoice({ asking: false })
-              }),
+        body: (() => {
+          const defaultInput = el('input', { type: 'hidden', name: 'defaultVoice', value: media.defaultVoice ?? '' })
+          const currentText = el('span', { style: 'font-weight:500' })
+          const previewDefaultBtn = el('button', { type: 'button', class: 'btn small', text: t`试听` })
+          previewDefaultBtn.onclick = () => previewVoice(previewDefaultBtn, { voice: defaultInput.value, form })
+          const clearDefaultBtn = el('button', { type: 'button', class: 'btn small ghost', text: t`改回默认` })
+          const platformSelect = el('select', {})
+          const modelSelect = el('select', {})
+          const voiceSearch = el('input', { type: 'search', placeholder: t`搜索音色名称或 ID`, 'aria-label': t`搜索音色` })
+          const voiceList = el('div', { style: 'display:flex;flex-direction:column;gap:0.25rem;margin-top:0.35rem;max-height:18rem;overflow:auto' })
+
+          const filters = createVoiceFilters(el, voiceSearch, voiceList, () => renderVoices())
+          let currentSources = sources
+          const buildTree = () => choices.buildTree(currentSources)
+
+          let tree = buildTree()
+          const findVoiceDesc = ref => {
+            if (!ref) return unset
+            const knownVoice = findVoiceInTree(tree, ref)
+            if (knownVoice) return t`${hasVoiceCategories(knownVoice.p.id) ? voiceDisplayName(knownVoice.v) : knownVoice.v.label}（${knownVoice.p.name} · ${knownVoice.m.name}）`
+            return voiceName(ref, '') || ref
+          }
+          const syncCurrent = () => {
+            const ref = defaultInput.value
+            currentText.textContent = findVoiceDesc(ref)
+            clearDefaultBtn.hidden = !ref
+          }
+          const setDefault = ref => {
+            defaultInput.value = ref
+            defaultInput.dispatchEvent(new Event('change', { bubbles: true }))
+            syncCurrent()
+            renderVoices()
+          }
+          clearDefaultBtn.onclick = () => {
+            setDefault('')
+            toast(t`已改回默认（记得点底部「保存」）`)
+          }
+
+          const renderVoices = () => {
+            const p = tree.find(x => x.id === platformSelect.value)
+            const m = p?.models.find(x => x.name === modelSelect.value)
+            const count = filters.render(p?.id, m?.items ?? [], v => {
+              const isCurrent = defaultInput.value === v.ref
+              const listenBtn = el('button', { type: 'button', class: 'btn small ghost', text: t`试听` })
+              listenBtn.onclick = () => previewVoice(listenBtn, { voice: v.ref, form })
+              const useBtn = el('button', {
+                type: 'button',
+                class: isCurrent ? 'btn small primary' : 'btn small ghost',
+                text: isCurrent ? t`当前默认` : t`设为默认`,
+                disabled: isCurrent,
+              })
+              useBtn.onclick = () => {
+                const modelInput = form.elements[`${p.id}Model`] || form.elements[`${p.id}TtsModel`] || (p.id === 'openai' ? form.elements.ttsModel : null)
+                if (modelInput && m.name && m.name !== t`默认` && modelInput.value !== m.name) {
+                  modelInput.value = m.name
+                  modelInput.dispatchEvent(new Event('input', { bubbles: true }))
+                }
+                setDefault(v.ref)
+                toast(t`已设为默认对白音色（记得点底部「保存」）`)
+              }
+              return el('div', { class: 'row', style: 'justify-content:space-between;align-items:center;padding:0.25rem 0.4rem;border-radius:6px;background:var(--bg-2, rgba(255,255,255,0.03))' }, [
+                voiceRowLabel(el, v),
+                el('span', { class: 'row', style: 'gap:0.35rem;flex-shrink:0' }, [listenBtn, useBtn]),
+              ])
+            }, defaultInput.value)
+            if (!count) voiceList.append(el('p', { class: 'hint', text: m?.items.length ? t`没有匹配的音色` : t`这个模型下暂无音色，可先点「更新全部音色」或「+ 克隆音色」。` }))
+          }
+
+          const renderModels = () => {
+            const prev = modelSelect.value
+            const p = tree.find(x => x.id === platformSelect.value)
+            modelSelect.replaceChildren()
+            for (const m of p?.models ?? []) {
+              modelSelect.append(option(m.name, `${m.name} (${m.items.length})`, prev || p.models[0].name))
+            }
+            if (prev && p?.models.some(m => m.name === prev)) modelSelect.value = prev
+            renderVoices()
+          }
+
+          const renderPlatforms = () => {
+            const prev = platformSelect.value
+            tree = buildTree()
+            platformSelect.replaceChildren()
+            if (!tree.length) {
+              platformSelect.append(option('', t`先在「朗读来源」配置密钥或供应商`, ''))
+              modelSelect.replaceChildren()
+              renderVoices()
+              syncCurrent()
+              return
+            }
+            for (const p of tree) {
+              platformSelect.append(option(p.id, p.name, prev || tree[0].id))
+            }
+            if (prev && tree.some(p => p.id === prev)) platformSelect.value = prev
+            renderModels()
+            syncCurrent()
+          }
+
+          let refreshEditor = () => {}
+          platformSelect.onchange = () => {
+            renderModels()
+            refreshEditor()
+          }
+          voiceSearch.oninput = renderVoices
+          modelSelect.onchange = () => {
+            renderVoices()
+            refreshEditor()
+          }
+          renderPlatforms()
+          form.addEventListener('voice-catalog-updated', renderPlatforms)
+
+          const syncStatus = el('p', { class: 'hint', role: 'status', hidden: true })
+          const syncAllBtn = el('button', {
+            type: 'button',
+            class: 'btn small',
+            text: t`更新全部音色（默认 + 定制）`,
+            title: t`从已配置的平台拉取最新系统默认音色（支持的平台）与账户定制/克隆音色，按模型归类`,
+            onclick: guard(async () => {
+              syncAllBtn.disabled = true
+              syncAllBtn.textContent = t`更新中…`
+              try {
+                const active = ACCOUNT_SOURCES.filter(id => currentSources[id]?.configured || voiceKeys[id]?.hasKey || form.elements[`${id}Key`]?.value.trim())
+                if (!active.length) throw new Error(t`还没有配置支持拉取音色的平台`)
+                let totalFound = 0, successes = 0
+                const failures = [], refreshed = new Set()
+                const draft = voiceDraft(form)
+                for (const id of active) {
+                  const title = currentSources[id]?.label || id
+                  syncStatus.hidden = false
+                  syncStatus.textContent = t`正在同步 ${title}…`
+                  try {
+                    const edited = draft.keys[id] || draft.media[voicesFieldOf(id)] !== undefined ||
+                      (id === 'vertex' && form.elements.vertexTtsProvider?.value !== media.vertexTtsProvider)
+                    if (['qianwenPayg','qianwenPlan','vertex','elevenlabs','deepgram'].includes(id) && currentSources[id]?.configured && !edited) {
+                      const result = await api('/api/media/voices/account', { method: 'POST', body: { source: id, refreshCatalog: true } })
+                      if (result.voicesUpdated) {
+                        totalFound += result.availableVoiceCount || 0
+                        successes++
+                      }
+                      if (result.voiceWarning) failures.push(title + ' · ' + result.voiceWarning)
+                      if (result.modelWarning) failures.push(title + ' · ' + t`模型目录` + ' · ' + result.modelWarning)
+                      if (result.voicesUpdated || result.modelsUpdated) refreshed.add(id)
+                      continue
+                    }
+                    const result = await api('/api/media/voices/account', { method: 'POST', body: { source: id, includeSystem: true, ...draft } })
+                    totalFound += result.found || 0
+                    successes++
+                    const input = form.elements[voicesFieldOf(id)]
+                    if (input && result.changed) setVoiceRows(input, result.voices)
+                    if (result.choices && currentSources[id]) {
+                      currentSources[id] = { ...currentSources[id], voices: result.choices, catalogModels: result.catalogModels || currentSources[id].catalogModels }
+                    }
+                  } catch (error) {
+                    failures.push(title + ' · ' + error.message)
+                  }
+                }
+                if (refreshed.size) {
+                  const info = await api('/api/media/voices')
+                  for (const fresh of info.sources) {
+                    if (refreshed.has(fresh.id)) currentSources[fresh.id] = fresh
+                  }
+                }
+                renderPlatforms()
+                syncStatus.textContent = [t`已同步 ${successes} 个渠道，共 ${totalFound} 个音色。`, ...(active.includes('qianwenPlan') ? [t`千问套餐使用内置官方音色目录。`] : []), ...failures].join('\n')
+                syncStatus.style.whiteSpace = 'pre-line'
+                toast(failures.length ? (successes ? t`部分渠道未同步，详情见音色列表上方` : t`同步未成功，详情见音色列表上方`) : t`音色目录已更新`)
+              } finally {
+                syncAllBtn.disabled = false
+                syncAllBtn.textContent = t`更新全部音色（默认 + 定制）`
+              }
             }),
-          ]),
+          })
+
+          const manualTextarea = el('textarea', {
+            rows: 6,
+            spellcheck: 'false',
+            placeholder: t`每行一个：voice_id，后面可以空一格写名字\n例如：\ncoral 温柔\nnova`,
+            style: 'width:100%',
+          })
+          const getVoicesEl = sid => form.elements[`${sid}Voices`] || form.elements[`${sid}TtsVoices`] || (sid === 'openai' ? form.elements.ttsVoices : null)
+          const extractVoiceId = (sid, ref) => {
+            const s = String(ref ?? '')
+            if (sid === 'openai') {
+              const parts = s.split(':')
+              return parts.length >= 3 ? parts.slice(2).join(':') : (s.includes(':') ? s.slice(s.indexOf(':') + 1) : s)
+            }
+            if (hasVoiceCategories(sid)) return s.slice(sid.length + 1).replace(/@[^@]+$/, '')
+            return s.includes(':') ? s.slice(s.indexOf(':') + 1) : s
+          }
+          const loadEditor = () => {
+            const sid = platformSelect.value
+            const voicesEl = getVoicesEl(sid)
+            if (!voicesEl) {
+              manualBar.hidden = true
+              return false
+            }
+            const p = tree.find(x => x.id === sid)
+            const m = p?.models.find(x => x.name === modelSelect.value)
+            const lines = (m?.items ?? []).map(item => {
+              const id = extractVoiceId(sid, item.ref)
+              const suffix = ` · ${id}`
+              let name = ''
+              if (item.label?.endsWith(suffix)) name = item.label.slice(0, -suffix.length)
+              else if (item.label && item.label !== id) name = item.label
+              if (name === id) name = ''
+              if (hasVoiceCategories(sid)) return voiceListText([{ id, name }])
+              return name ? `${id} ${name}` : id
+            })
+            manualTextarea.value = lines.join('\n')
+            return true
+          }
+          refreshEditor = () => {
+            if (!manualBar.hidden) loadEditor()
+          }
+          const syncFromEditor = () => {
+            const sid = platformSelect.value
+            const voicesEl = getVoicesEl(sid)
+            if (!voicesEl) return
+            const model = modelSelect.value || currentSources[sid]?.model || ''
+            const rawLines = String(manualTextarea.value ?? '').split(/\r?\n/).map(s => s.trim()).filter(Boolean)
+            const nextEntries = []
+            for (const raw of rawLines) {
+              const tab = hasVoiceCategories(sid) ? raw.indexOf('\t') : -1
+              const idx = tab >= 0 ? tab : raw.search(/\s/)
+              const id = idx < 0 ? raw : raw.slice(0, idx)
+              const name = idx < 0 ? '' : raw.slice(idx + 1).trim()
+              if (id) nextEntries.push({ id, name })
+            }
+            const toItem = ({ id, name }) => {
+              let ref = `${sid}:${id}`
+              if (sid === 'openai') {
+                const pid = form.elements.ttsProvider?.value || ''
+                ref = pid ? `openai:${pid}:${id}` : `openai:${id}`
+              } else if (qianwenSource(sid) && model && !id.includes('@')) {
+                ref = `${sid}:${id}@${model}`
+              }
+              return { ref, label: name ? `${name} · ${id}` : id, model, category: currentSources[sid]?.voices.find(v => v.ref === ref || v.ref === stripVoiceModel(ref))?.category }
+            }
+            if (qianwenSource(sid)) {
+              const fallbackModel = currentSources[sid]?.model || ''
+              const keptLines = String(voicesEl.value ?? '').split(/\r?\n/).map(s => s.trim()).filter(Boolean).filter(line => {
+                const tag = /(?:^|\s)@([a-zA-Z0-9._-]{2,60})$/.exec(line)
+                const lineModel = tag ? tag[1] : fallbackModel
+                return lineModel !== model
+              })
+              const editedLines = nextEntries.map(({ id, name }) => voiceListText([{ id, name: name.replace(/\s*@[a-zA-Z0-9._-]{2,60}$/, '').trim(), model }]))
+              voicesEl.value = [...keptLines, ...editedLines].join('\n')
+              if (currentSources[sid]) {
+                currentSources[sid].voices = [
+                  ...currentSources[sid].voices.filter(v => (v.model || fallbackModel) !== model),
+                  ...nextEntries.map(toItem),
+                ]
+              }
+            } else {
+              voicesEl.value = voiceListText(nextEntries)
+              if (currentSources[sid]) {
+                currentSources[sid].voices = nextEntries.map(toItem)
+              }
+            }
+            voicesEl.dispatchEvent(new Event('input', { bubbles: true }))
+            tree = buildTree()
+            const opt = [...(modelSelect.options ?? [])].find(o => o.value === model)
+            if (opt) opt.textContent = `${model} (${nextEntries.length})`
+            renderVoices()
+            syncCurrent()
+          }
+          manualTextarea.oninput = syncFromEditor
+          const manualCloseBtn = el('button', {
+            type: 'button',
+            class: 'btn small ghost',
+            text: t`收起`,
+            onclick: () => { manualBar.hidden = true },
+          })
+          const manualBar = el('div', { hidden: true, style: 'margin-bottom:0.6rem;display:flex;flex-direction:column;gap:0.4rem' }, [
+            manualTextarea,
+            el('div', { class: 'row', style: 'justify-content:space-between;align-items:center' }, [
+              el('span', { class: 'hint', text: t`每行一个：voice_id 备注名（可选）；直接修改后点底部「保存」生效。` }),
+              manualCloseBtn,
+            ]),
+          ])
+          const manualToggleBtn = el('button', {
+            type: 'button',
+            class: 'btn small',
+            text: t`编辑当前模型音色`,
+            title: t`把当前选中平台与模型下的音色加载到文本框，方便批量增删或改名`,
+            onclick: () => {
+              const sid = platformSelect.value
+              if (!getVoicesEl(sid)) {
+                toast(t`请先在下方选择一个支持自定义音色的云端平台`)
+                return
+              }
+              if (manualBar.hidden) {
+                loadEditor()
+                manualBar.hidden = false
+                manualTextarea.focus()
+              } else {
+                manualBar.hidden = true
+              }
+            },
+          })
+
+          return [
+            defaultInput,
+            el('div', { style: 'margin-bottom:0.6rem' }, [
+              el('span', { class: 'hint', text: t`当前默认对白音色（没选音色的卡都用它）：` }),
+              el('div', { class: 'row', style: 'justify-content:space-between;align-items:center;margin-top:0.25rem;gap:0.5rem' }, [
+                currentText,
+                el('span', { class: 'row', style: 'gap:0.35rem;flex-shrink:0' }, [previewDefaultBtn, clearDefaultBtn]),
+              ]),
+            ]),
+            el('div', { class: 'row voice-actions', style: 'margin-bottom:0.6rem' }, [
+              syncAllBtn,
+              el('button', {
+                type: 'button', class: 'btn small', text: t`+ 克隆音色…`,
+                onclick: () => openCloneDialog({ defaultSource: '', form, voiceKeys, sources: currentSources }),
+              }),
+              manualToggleBtn,
+            ]),
+            syncStatus,
+            manualBar,
+            el('div', { class: 'grid' }, [
+              field(t`1. 选择平台`, platformSelect),
+              field(t`2. 选择模型`, modelSelect),
+            ]),
+            voiceSearch, filters.box,
+            field(t`3. 该模型下的音色`, voiceList, t`选好平台与模型后，这里只显示该模型兼容的音色；点「设为默认」即可切换默认对白音色。`),
+          ]
+        })(),
+      }),
+      shared(t`朗读`, {
+        id: 'npc-voices',
+        title: t`路人音色池`,
+        summary: () => {
+          let list = media.npcVoices ?? []
+          try {
+            if (form.elements.npcVoices?.value) list = JSON.parse(form.elements.npcVoices.value)
+          } catch {}
+          const active = list.filter(x => x.voice).length
+          return list.length ? t`${list.length} 个特征标签（已配音色 ${active} 个）` : t`未配置：所有未收录路人都用默认对白音色`
+        },
+        body: [
+          el('p', { class: 'hint', text: t`为名册之外的临时角色/路人设置「特征标签 + 音色」。朗读时会自动根据名字、上下文或辅助模型，从池子里挑出最匹配的声音。` }),
+          npcPoolEditor({ name: 'npcVoices', value: media.npcVoices ?? [], choices, form }),
         ],
       }),
+      (() => {
+        const rtMode = el('select', { name: 'voiceConversationMode' }, [
+          option('cascade', t`三段式（保留世界书 / 记忆 / 多角色音色）`, media.voiceConversationMode === 'realtime' ? 'realtime' : 'cascade'),
+          option('realtime', t`原生实时（低延迟端到端音频对话）`, media.voiceConversationMode === 'realtime' ? 'realtime' : 'cascade'),
+        ])
+        const rtProvider = el('select', { name: 'realtimeProvider' }, [
+          option('', t`选一个供应商`, media.realtimeProvider ?? ''),
+          option('voice:qianwen-payg', t`千问 AI 平台（按量付费）`, media.realtimeProvider ?? ''),
+          ...imageProviders.map(p => option(p.id, p.name, media.realtimeProvider ?? '')),
+        ])
+        const rtModel = el('input', { name: 'realtimeModel', value: media.realtimeModel || 'qwen-audio-3.0-realtime-plus', spellcheck: 'false' })
+        const rtModelBox = comboBox(el, { input: rtModel, options: () => ['qwen-audio-3.0-realtime-plus', 'gpt-realtime', 'gpt-4o-realtime-preview'] }).box
+        const rtVoice = el('input', { name: 'realtimeVoice', value: media.realtimeVoice ?? '', spellcheck: 'false', placeholder: t`留空用模型默认音色，如 Cherry / Serena` })
+        const rtGrid = el('div', { class: 'grid' }, [
+          field(t`实时语音供应商`, rtProvider),
+          field(t`实时语音模型`, rtModelBox),
+          field(t`实时输出音色`, rtVoice),
+        ])
+        const syncRt = () => { rtGrid.hidden = rtMode.value !== 'realtime' }
+        rtMode.onchange = syncRt
+        syncRt()
+        return shared(t`朗读`, {
+          id: 'voice-conversation',
+          title: t`连续语音对话模式`,
+          summary: () => rtMode.value === 'realtime' ? t`原生实时：${rtModel.value.trim() || 'qwen-audio-3.0-realtime-plus'}` : t`三段式（STT + 对话 + TTS）`,
+          body: [
+            field(t`语音对话模式`, rtMode, t`三种模式共用本局当前分支。原生实时会向所选供应商发送麦克风语音、角色设定、近期对话及相关分支记忆，已完成的语音对话会存入故事。智能旁白单独配音。`),
+            rtGrid,
+          ],
+        })
+      })(),
       card && own(t`朗读`, {
         id: 'card-voice',
         title: t`音色`,
@@ -2536,7 +3284,15 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
             field(t`旁白音色`, voicePicker('narratorVoice', card.narratorVoice, t`不读旁白`), narratorHint),
           ]),
           el('p', { class: 'hint', text: t`没选对白音色时，用${media.defaultVoice ? t`默认对白音色` : service ? t`${BRIDGE_NAME}当前的音色` : t`浏览器默认的中文音色`}读。选了哪个来源的音色，就只用那个来源，别的来源开没开都不影响。` }),
+          el('div', { class: 'row voice-actions' }, [
+            el('button', {
+              type: 'button', class: 'btn small', text: t`+ 克隆新音色…`,
+              onclick: () => openCloneDialog({ defaultSource: '', form, voiceKeys, sources }),
+            }),
+          ]),
           ...castVoiceBlock(card.roster, choices, form, () => settingsMenu.show('roster', 'forward'), null, () => form.elements.voice?.value || media.defaultVoice),
+          el('h4', { class: 'cast-voice-title', text: t`这张卡的路人音色池`, style: 'margin-top:0.85rem' }),
+          npcPoolEditor({ name: 'cardNpcVoices', value: card.npcVoices ?? null, choices, form, allowInherit: true, globalPool: media.npcVoices ?? [] }),
         ],
       }),
       shared(t`语音输入`, { id: 'stt', title: t`录音交给谁转写`, summary: dictation.summary, status: dictation.status, body: dictation.body }),
@@ -2550,7 +3306,10 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
     settingsMenu.mount({
       panels: [
         { id: 'image', title: t`配图`, icon: MENU_ICONS.picture, aside: switchRow(autoImage, t`新回复自动配图`, t`每轮多一次辅助模型调用和一次生图`), rows: ['image', 'image-presets', 'prompt', 'style-library', openGallery ? 'gallery' : null, who(), 'card-style', 'roster'].filter(Boolean) },
-        { id: 'voice', title: t`朗读`, icon: MENU_ICONS.voice, aside: switchRow(autoRead, t`新回复自动朗读`), rows: ['voice', 'default-voice', who(), 'card-voice'] },
+        {
+          id: 'voice', title: t`朗读`, icon: MENU_ICONS.voice, aside: switchRow(autoRead, t`新回复自动朗读`),
+          rows: ['voice', 'default-voice', 'npc-voices', 'voice-conversation', who(), 'card-voice', openChat && readingControl?.(openChat.id)].filter(Boolean),
+        },
         { id: 'stt', title: t`语音输入`, icon: MENU_ICONS.mic, rows: ['stt'] },
       ],
       sections,
@@ -2577,15 +3336,78 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
     const cloud = external.cloud ?? []
     const chinese = browserVoices.filter(v => /^zh/i.test(v.lang))
     const browserLabel = v => `${v.name.replace(/^Microsoft /, '')}${v.localService ? '' : t`（在线）`}`
-    const ownGroup = id => {
-      const source = sources[id]
-      if (!source?.voices?.length) return null
-      const provider = id === 'openai' ? providers.find(p => p.id === media?.ttsProvider)?.name ?? '' : ''
-      return [t`云端服务 · ${provider || source.label} · ${source.model}（按字数计费）`, source.voices.map(v => [v.ref, v.label])]
+    const modelsForSource = id => {
+      if (id === 'minimax') return MINIMAX_MODELS
+      if (id === 'fish') return FISH_MODELS.map(([m]) => m)
+      if (id === 'moss') return mossModels(media?.mossModel).map(([m]) => m)
+      if (id === 'qwen') return QWEN_MODELS
+      if (id === 'gemini') return GEMINI_TTS_MODELS
+      return null
     }
-    // As 朗读来源 lists them: cloud services, this device's browser voices, then the local bridge.
+    const buildTree = (srcMap = sources) => {
+      const tree = []
+      for (const id of VOICE_SOURCES) {
+        const source = srcMap[id]
+        if (!source?.voices?.length) continue
+        const provider = id === 'openai' ? providers.find(p => p.id === media?.ttsProvider)?.name ?? '' : ''
+        const pName = provider || source.label
+        const catalog = source.catalogModels || modelsForSource(id)
+        const byModel = new Map()
+        const withModelRef = (ref, m) => (qianwenSource(id) || id === 'openai' || !m || ref.includes('@') ? ref : `${ref}@${m}`)
+        if (catalog) {
+          const allModels = source.model && !catalog.includes(source.model) ? [source.model, ...catalog] : catalog
+          for (const m of allModels) {
+            const eligible = source.voices.filter(v => v.models?.length ? v.models.includes(m) : !v.model || v.model === m)
+            byModel.set(m, eligible.map(v => {
+              const languages = source.modelLanguages?.[m]
+              let category = v.category
+              if (languages?.length && id === 'elevenlabs') {
+                const native = category?.nativeLanguage
+                category = { ...category, languages, language: languages.length === 1 ? languages[0] : languages.includes(native) ? native : 'multi' }
+              } else if (languages?.length && category?.language === 'multi') {
+                category = { ...category, languages }
+              }
+              return { ...v, category, ref: withModelRef(v.ref, m) }
+            }))
+          }
+        } else {
+          for (const v of source.voices) {
+            const m = v.model || source.model || t`默认`
+            if (!byModel.has(m)) byModel.set(m, [])
+            byModel.get(m).push(v)
+          }
+        }
+        tree.push({ id, legacyPrefix: source.legacyPrefix, name: pName, defaultModel: source.model || '', models: [...byModel].map(([m, items]) => ({ name: m, items })) })
+      }
+      if (chinese.length) {
+        tree.push({
+          id: 'browser',
+          name: t`浏览器（免费）`,
+          defaultModel: '',
+          models: [{ name: t`本机中文音色`, items: chinese.map(v => ({ ref: `${BROWSER}${v.name}`, label: browserLabel(v) })) }],
+        })
+      }
+      if (voices.length || cloud.length) {
+        tree.push({
+          id: 'bridge',
+          name: BRIDGE_NAME,
+          defaultModel: '',
+          models: [
+            voices.length ? { name: t`本地模型`, items: voices.map(v => ({ ref: v, label: v })) } : null,
+            cloud.length ? { name: t`转发的云端音色`, items: cloud.map(v => ({ ref: v.name, label: t`${v.label}（${v.provider.replace(/ · 云端$/, '')} · ${v.model}）` })) } : null,
+          ].filter(Boolean),
+        })
+      }
+      return tree
+    }
+    const tree = buildTree()
+    const ownGroups = id => {
+      const p = tree.find(x => x.id === id)
+      return p ? p.models.map(m => [t`云端服务 · ${p.name}${m.name ? ` · ${m.name}` : ''}（按字数计费）`, m.items.map(v => [v.ref, v.label])]) : []
+    }
+    // As 朗读来源 lists them: cloud services (grouped by platform + model), this device's browser voices, then the local bridge.
     const groups = [
-      ...VOICE_SOURCES.map(ownGroup),
+      ...VOICE_SOURCES.flatMap(ownGroups),
       chinese.length ? [t`浏览器 · 这台设备自带的音色（免费）`, chinese.map(v => [`${BROWSER}${v.name}`, browserLabel(v)])] : null,
       voices.length ? [t`${BRIDGE_NAME} · 本地模型音色`, voices.map(v => [v, v])] : null,
       cloud.length ? [t`${BRIDGE_NAME} · 经它转发的云端音色（按字数计费）`, cloud.map(v => [v.name, t`${v.label}（${v.provider.replace(/ · 云端$/, '')} · ${v.model}）`])] : null,
@@ -2594,9 +3416,20 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
     // What reads with nothing chosen at all, and with no dialogue voice on the card.
     const unset = service ? t`${BRIDGE_NAME}当前的音色${external.current ? t`（${external.current}）` : ''}` : t`浏览器默认中文音色`
     const labels = new Map(groups.flatMap(([, list]) => list))
+    for (const p of tree) {
+      for (const m of p.models) for (const v of m.items) {
+        const aliases = m.name === p.defaultModel ? [stripVoiceModel(v.ref)] : []
+        if (v.legacyRef) aliases.push(v.legacyRef)
+        if (p.legacyPrefix) aliases.push(...[v.ref, stripVoiceModel(v.ref)].map(ref => p.legacyPrefix + ref.slice(p.id.length)))
+        for (const alias of aliases) {
+          if (!labels.has(alias)) labels.set(alias,v.label)
+          known.add(alias)
+        }
+      }
+    }
     const defaultVoice = media?.defaultVoice ?? ''
     const dialogueDefault = defaultVoice ? t`默认对白音色（${labels.get(defaultVoice) ?? defaultVoice.replace(BROWSER, '')}）` : unset
-    return { sources, external, service, voices, cloud, chinese, groups, known, unset, dialogueDefault }
+    return { sources, external, service, voices, cloud, chinese, groups, ownGroups, browserLabel, tree, buildTree, known, unset, dialogueDefault }
   }
 
   function voiceSelectFrom({ groups, known }, { name, value, empty }) {
@@ -2611,16 +3444,457 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
     ].filter(Boolean))
   }
 
+  const stripVoiceModel = ref => String(ref ?? '').replace(/@[a-zA-Z0-9._-]{2,60}$/, '')
+
+  function findVoiceInTree(tree, target) {
+    if (!target || !tree?.length) return null
+    const legacy = tree.find(p => p.legacyPrefix && target.startsWith(p.legacyPrefix + ':'))
+    if (legacy) target = legacy.id + target.slice(legacy.legacyPrefix.length)
+    for (const p of tree) {
+      for (const m of p.models) {
+        const hit = m.items.find(v => v.ref === target || v.legacyRef === target)
+        if (hit) return { p, m, v: hit }
+      }
+    }
+    const bare = stripVoiceModel(target)
+    for (const p of tree) {
+      const ordered = p.defaultModel ? [...p.models].sort((a, b) => (a.name === p.defaultModel ? -1 : b.name === p.defaultModel ? 1 : 0)) : p.models
+      for (const m of ordered) {
+        const hit = m.items.find(v => stripVoiceModel(v.ref) === bare)
+        if (hit) return { p, m, v: hit }
+      }
+    }
+    return null
+  }
+
+  let voicePickDialog = null
+  function openVoicePickDialog({ tree, value = '', empty = '', form = null, silent = false, onSelect }) {
+    if (!voicePickDialog) {
+      voicePickDialog = el('dialog', { class: 'dialog voice-pick-dialog' })
+      document.body.append(voicePickDialog)
+    }
+    const option = (v, text, sel) => el('option', { value: v, text, selected: v === sel })
+    const findMatch = target => findVoiceInTree(tree, target)
+
+    const platformSel = el('select', { style: 'width:100%' })
+    const modelSel = el('select', { style: 'width:100%' })
+    const voiceSearch = el('input', { type: 'search', placeholder: t`搜索音色名称或 ID`, 'aria-label': t`搜索音色` })
+    const listBox = el('div', { style: 'display:flex;flex-direction:column;gap:0.25rem;max-height:17rem;overflow:auto;margin-top:0.35rem' })
+
+    const filters = createVoiceFilters(el, voiceSearch, listBox, () => renderVoices())
+    const renderVoices = () => {
+      const p = tree.find(x => x.id === platformSel.value)
+      const m = p?.models.find(x => x.name === modelSel.value)
+      const count = filters.render(p?.id, m?.items ?? [], item => {
+        const isCurrent = value === item.ref || (!value.includes('@') && stripVoiceModel(item.ref) === value && m.name === p.defaultModel)
+        const listenBtn = el('button', { type: 'button', class: 'btn small ghost', text: t`试听` })
+        listenBtn.onclick = () => previewVoice(listenBtn, { voice: item.ref, form, silent })
+        const pickBtn = el('button', {
+          type: 'button',
+          class: isCurrent ? 'btn small primary' : 'btn small',
+          text: isCurrent ? t`当前` : t`选择`,
+        })
+        pickBtn.onclick = () => {
+          onSelect(item.ref)
+          voicePickDialog.close()
+        }
+        return el('div', {
+          class: 'row',
+          style: 'justify-content:space-between;align-items:center;padding:0.3rem 0.45rem;border-radius:6px;background:var(--bg-2, rgba(255,255,255,0.03))',
+        }, [
+          voiceRowLabel(el, item),
+          el('span', { class: 'row', style: 'gap:0.35rem;flex-shrink:0' }, [listenBtn, pickBtn]),
+        ])
+      }, value)
+      if (!count) listBox.append(el('p', { class: 'hint', text: m?.items.length ? t`没有匹配的音色` : t`当前模型下没有可用音色` }))
+    }
+
+    const renderModels = (pickModel = '') => {
+      modelSel.replaceChildren()
+      const p = tree.find(x => x.id === platformSel.value)
+      const models = p?.models ?? []
+      const target = pickModel || p?.defaultModel || models[0]?.name || ''
+      for (const m of models) {
+        modelSel.append(option(m.name, `${m.name} (${m.items.length})`, target))
+      }
+      if (target && models.some(m => m.name === target)) modelSel.value = target
+      renderVoices()
+    }
+
+    const initial = findMatch(value)
+    const initPid = initial?.p.id || tree[0]?.id || ''
+    for (const p of tree) {
+      platformSel.append(option(p.id, p.name, initPid))
+    }
+    if (initPid) platformSel.value = initPid
+    renderModels(initial?.m.name || '')
+
+    platformSel.onchange = () => renderModels()
+    modelSel.onchange = renderVoices
+    voiceSearch.oninput = renderVoices
+
+    const resetBtn = empty ? el('button', {
+      type: 'button',
+      class: 'btn small',
+      text: t`使用默认（${empty}）`,
+      style: 'max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap',
+      onclick: () => {
+        onSelect('')
+        voicePickDialog.close()
+      },
+    }) : null
+    const closeBtn = el('button', { type: 'button', class: 'btn small ghost', text: t`关闭`, onclick: () => voicePickDialog.close() })
+
+    voicePickDialog.replaceChildren(
+      el('div', { class: 'row', style: 'justify-content:space-between;align-items:center;margin-bottom:0.75rem' }, [
+        el('strong', { text: t`选择音色` }),
+        closeBtn,
+      ]),
+      resetBtn ? el('div', { style: 'margin-bottom:0.65rem' }, [resetBtn]) : null,
+      tree.length ? el('div', { style: 'display:flex;flex-direction:column;gap:0.55rem' }, [
+        el('label', {}, [t`1. 选择平台`, platformSel]),
+        el('label', {}, [t`2. 选择模型`, modelSel]),
+        el('div', {}, [el('span', { class: 'hint', text: t`3. 选择音色` }), voiceSearch, filters.box, listBox]),
+      ]) : el('p', { class: 'hint', text: t`还没有可用的音色来源，请先在「朗读 → 朗读来源」中配置。` }),
+    )
+    voicePickDialog.showModal()
+  }
+
   /**
-   * A voice picker with its own 试听; onChange(value) once one is picked.
+   * Compact single-line summary button + popup 3-level (platform -> model -> voice) dialog + 试听.
+   * Keeps a hidden `<input name>` so form serialization and dirty tracking work identically.
    * @param fallback - what 试听 reads with while nothing is picked: a voice, or a function that gives one.
    */
-  function voicePickerFrom(choices, { name, value, empty, form, silent = false, onChange = null, fallback = '', gain = null }) {
-    const select = voiceSelectFrom(choices, { name, value, empty })
-    if (onChange) select.addEventListener('change', () => onChange(select.value))
+  function voicePickerFrom(choices, { name, value = '', empty, form, silent = false, onChange = null, fallback = '', gain = null, getLanguage = null }) {
+    const tree = choices.tree ?? []
+    const hidden = el('input', { type: 'hidden', name, value: value ?? '' })
+    const labelSpan = el('span', { style: 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0' })
+    const triggerBtn = el('button', {
+      type: 'button',
+      class: 'btn small',
+      style: 'flex:1;min-width:0;display:flex;justify-content:space-between;align-items:center;gap:0.35rem;text-align:left;background:var(--bg-2, rgba(255,255,255,0.04));border:1px solid var(--border, rgba(255,255,255,0.12));font-weight:normal',
+    }, [labelSpan, el('span', { text: '▾', style: 'opacity:0.65;flex-shrink:0' })])
     const listen = el('button', { type: 'button', class: 'btn small', text: t`试听`, title: t`用这个音色读一句示例（没保存的设置也算）` })
-    listen.onclick = () => previewVoice(listen, { voice: select.value || (typeof fallback === 'function' ? fallback() : fallback) || '', form, silent, gain: gain?.() ?? 1 })
-    return el('span', { class: 'select-with-action' }, [select, listen])
+
+    const findMatch = target => findVoiceInTree(tree, target)
+
+    const describe = val => {
+      if (!val) return empty
+      const hit = findMatch(val)
+      if (hit) {
+        const pShort = hit.p.name.replace(/\s*\([^)]*\)/g, '')
+        const vShort = voiceDisplayName(hit.v)
+        return `${pShort} · ${hit.m.name} · ${vShort}`
+      }
+      return val.startsWith(BROWSER) ? t`${val.slice(BROWSER.length)}（这台设备没有）` : t`${val}（现在没有）`
+    }
+
+    const syncLabel = () => {
+      const text = describe(hidden.value)
+      labelSpan.textContent = text
+      triggerBtn.title = text
+    }
+    syncLabel()
+
+    const applyValue = next => {
+      if (hidden.value === next) return
+      hidden.value = next
+      syncLabel()
+      hidden.dispatchEvent(new Event('change', { bubbles: true }))
+      if (onChange) onChange(next)
+    }
+
+    triggerBtn.onclick = () => openVoicePickDialog({
+      tree,
+      value: hidden.value,
+      empty,
+      form,
+      silent,
+      onSelect: applyValue,
+    })
+    listen.onclick = () => previewVoice(listen, { voice: hidden.value || (typeof fallback === 'function' ? fallback() : fallback) || '', form, silent, gain: gain?.() ?? 1, language: getLanguage?.() })
+
+    const picker = el('span', { class: 'select-with-action', style: 'width:100%;min-width:0' }, [hidden, triggerBtn, listen])
+    picker.showSavedVoice = voice => { hidden.value = voice; syncLabel() }
+    return picker
+  }
+
+  const NPC_PRESET_LABELS = [
+    t`青年男声（阳光/普通男性）`,
+    t`青年女声（温柔/普通女性）`,
+    t`少年（活泼男童/少年）`,
+    t`少女（清脆/甜美少女）`,
+    t`成熟大叔（低沉稳重男性）`,
+    t`高冷/御姐（成熟女性）`,
+    t`老年男声（苍老长者）`,
+    t`老年女声（慈祥老妪）`,
+  ]
+
+  function npcPoolEditor({ name, value, choices, form, allowInherit = false, globalPool = [], onChange = null, chatId, cardId, getLanguage, applyPicks }) {
+    let inherited = allowInherit && value === null
+    let items = Array.isArray(value) ? value.map(v => ({ id: v.id || `npc_${Math.random().toString(36).slice(2, 7)}`, label: v.label || '', voice: v.voice || '' })) : []
+    const hidden = el('input', { type: 'hidden', name, value: inherited ? 'null' : JSON.stringify(items) })
+    const listBox = el('div', { style: 'display:flex;flex-direction:column;gap:0.4rem' })
+    const wrap = el('div', { style: 'display:flex;flex-direction:column;gap:0.5rem' })
+    const tree = choices.tree ?? []
+
+    const formatVoiceLabel = val => {
+      const hit = findVoiceInTree(tree, val)
+      if (hit) {
+        const pShort = hit.p.name.replace(/\s*\([^)]*\)/g, '')
+        return `${pShort} · ${hit.m.name} · ${hit.v.label}`
+      }
+      return val.startsWith(BROWSER) ? t`${val.slice(BROWSER.length)}（这台设备没有）` : t`${val}（现在没有）`
+    }
+
+    const filterPlatform = el('select', { style: 'flex:1;min-width:0' })
+    const filterModel = el('select', { style: 'flex:1;min-width:0' })
+    const anchor = allowInherit && cardId === state.cardId ? dialogueVoice() : state.settings?.defaultVoice
+    const firstHit = findVoiceInTree(tree, anchor) || items.map(x => findVoiceInTree(tree, x.voice)).find(Boolean)
+    const initPid = firstHit?.p.id || tree[0]?.id || ''
+    for (const p of tree) {
+      filterPlatform.append(el('option', { value: p.id, text: p.name.replace(/\s*\([^)]*\)/g, ''), selected: p.id === initPid }))
+    }
+    if (initPid) filterPlatform.value = initPid
+
+    const fillFilterModels = (pickModel = '') => {
+      filterModel.replaceChildren()
+      const p = tree.find(x => x.id === filterPlatform.value)
+      const models = p?.models ?? []
+      const target = pickModel || p?.defaultModel || models[0]?.name || ''
+      for (const m of models) {
+        filterModel.append(el('option', { value: m.name, text: `${m.name} (${m.items.length})`, selected: m.name === target }))
+      }
+      if (target && models.some(m => m.name === target)) filterModel.value = target
+    }
+    fillFilterModels(firstHit?.m.name || '')
+
+    const currentItems = () => {
+      const p = tree.find(x => x.id === filterPlatform.value)
+      return p?.models.find(m => m.name === filterModel.value)?.items ?? []
+    }
+
+    const filterBar = tree.length ? el('div', {
+      style: 'display:flex;flex-direction:column;gap:0.25rem;padding:0.45rem;border-radius:8px;background:var(--bg-2, rgba(255,255,255,0.03))',
+    }, [
+      el('span', { class: 'hint', style: 'font-size:0.8em', text: t`选音范围（切换平台或模型时，已选好的其他音色会保留）` }),
+      el('div', { class: 'row', style: 'gap:0.35rem' }, [filterPlatform, filterModel]),
+    ]) : null
+
+    const sync = (notify = true) => {
+      const nextRaw = inherited ? 'null' : JSON.stringify(items)
+      hidden.value = nextRaw
+      if (notify) {
+        hidden.dispatchEvent(new Event('change', { bubbles: true }))
+        casting.refreshScope()
+        return onChange?.(inherited ? null : items.map(x => ({ ...x })))
+      }
+    }
+
+    const casting = createAiVoiceControl({
+      kind: 'pool', choices, chatId, cardId, getLanguage,
+      getScope: () => ({ source: filterPlatform.value, model: filterModel.value }),
+      getDisabledReason: () => inherited ? t`沿用全局音色池。切换为当前卡单独配置后可选音。` : '',
+      getTargets: () => items.filter(entry => entry.label.trim() && !entry.voice)
+        .map(entry => ({ key: entry.id, name: entry.label.trim(), profile: entry.label.trim() })),
+      onApply: async (picks, scope) => {
+        const byKey = new Map(picks.map(p => [p.key, p.voice]))
+        const changed = items.filter(entry => !entry.voice && byKey.has(entry.id))
+        if (applyPicks && changed.length) {
+          const saved = await applyPicks(changed.map(entry => ({ key: entry.id, name: entry.label.trim(), voice: byKey.get(entry.id) })), scope)
+          if (!inherited) {
+            const savedRows = new Map((saved.npcVoices || []).map(entry => [entry.id, entry]))
+            for (const entry of changed) {
+              const row = savedRows.get(entry.id)
+              if (!entry.voice && row?.label === entry.label.trim()) entry.voice = row.voice
+            }
+            sync(false)
+            render()
+          }
+          return saved.voicePickApplied?.length || 0
+        }
+        for (const entry of changed) entry.voice = byKey.get(entry.id)
+        if (changed.length) {
+          try {
+            await sync()
+          } catch (error) {
+            for (const entry of changed) if (entry.voice === byKey.get(entry.id)) entry.voice = ''
+            sync(false)
+            throw error
+          } finally {
+            render()
+          }
+        }
+        return changed.length
+      },
+    })
+
+    const render = () => {
+      casting.refreshScope()
+      listBox.replaceChildren()
+      if (filterBar) filterBar.hidden = inherited
+      if (inherited) {
+        const activeCount = globalPool.filter(x => x.voice).length
+        listBox.append(el('p', { class: 'hint', text: activeCount ? t`当前沿用全局路人音色池（已配置 ${activeCount} 条有效音色）。` : t`当前沿用全局路人音色池（全局暂未配置）。` }))
+        return
+      }
+      if (!items.length) {
+        listBox.append(el('p', { class: 'hint', text: t`还没有特征标签。点「填入常用预设」快速生成 8 类标签，或点「+ 添加标签」自定义。` }))
+      }
+      const filtered = currentItems()
+      for (let i = 0; i < items.length; i++) {
+        const entry = items[i]
+        const labelInput = el('input', {
+          type: 'text',
+          value: entry.label,
+          placeholder: t`特征标签（如：高冷剑客、慈祥老奶奶）`,
+          style: 'width:100%',
+          oninput: () => {
+            entry.label = labelInput.value
+            sync()
+          },
+        })
+        const listenBtn = el('button', {
+          type: 'button',
+          class: 'btn small',
+          style: 'width:100%',
+          text: t`试听`,
+          disabled: !entry.voice,
+          title: t`试听这个音色`,
+          onclick: () => entry.voice && previewVoice(listenBtn, { voice: entry.voice, form, language: casting.querySelector('[data-voice-pick-scope="language"]')?.value }),
+        })
+        const inFiltered = filtered.some(v => v.ref === entry.voice)
+        const voiceSel = el('select', {
+          style: 'width:100%',
+          onchange: () => {
+            entry.voice = voiceSel.value
+            listenBtn.disabled = !entry.voice
+            sync()
+          },
+        }, [
+          el('option', { value: '', text: t`未分配（回退对白音色）`, selected: !entry.voice }),
+          entry.voice && !inFiltered ? el('option', { value: entry.voice, text: formatVoiceLabel(entry.voice), selected: true }) : null,
+          ...(hasVoiceCategories(filterPlatform.value) ? voiceOptionGroups(el, filtered, entry.voice, tree.find(p => p.id === filterPlatform.value)?.name || '')
+            : filtered.map(v => el('option', { value: v.ref, text: v.label, selected: v.ref === entry.voice }))),
+        ].filter(Boolean))
+        listBox.append(el('div', {
+          style: 'display:grid;grid-template-columns:minmax(0,1fr) 3.6rem;gap:0.35rem;align-items:center;padding:0.45rem;border-radius:10px;background:var(--bg-2, rgba(255,255,255,0.03))',
+        }, [
+          labelInput,
+          el('button', {
+            type: 'button',
+            class: 'btn small ghost',
+            style: 'width:100%',
+            text: '×',
+            title: t`删除这条`,
+            onclick: () => {
+              items.splice(i, 1)
+              sync()
+              render()
+            },
+          }),
+          voiceSel,
+          listenBtn,
+        ]))
+      }
+    }
+
+    filterPlatform.onchange = () => {
+      fillFilterModels()
+      render()
+    }
+    filterModel.onchange = render
+
+    const addBtn = el('button', {
+      type: 'button',
+      class: 'btn small',
+      text: t`+ 添加标签`,
+      onclick: () => {
+        if (inherited) {
+          inherited = false
+          items = globalPool.map(v => ({ ...v }))
+        }
+        items.push({ id: `npc_${Date.now().toString(36)}_${items.length}`, label: '', voice: '' })
+        sync()
+        render()
+      },
+    })
+    const presetBtn = el('button', {
+      type: 'button',
+      class: 'btn small',
+      text: t`填入常用预设`,
+      title: t`自动补充青年男/女、少年/少女、大叔/御姐、老年男/女 8 个常用标签（已有标签保留不覆盖）`,
+      onclick: () => {
+        if (inherited) inherited = false
+        const existing = new Set(items.map(x => x.label.trim()))
+        for (const label of NPC_PRESET_LABELS) {
+          if (!existing.has(label)) {
+            items.push({ id: `npc_${items.length + 1}_${Math.random().toString(36).slice(2, 6)}`, label, voice: '' })
+          }
+        }
+        sync()
+        render()
+      },
+    })
+
+    const modeSelect = allowInherit ? el('select', {
+      style: 'width:100%',
+      onchange: () => {
+        if (modeSelect.value === 'inherit') {
+          inherited = true
+        } else {
+          inherited = false
+          if (!items.length && globalPool.length) items = globalPool.map(v => ({ ...v }))
+        }
+        addBtn.hidden = inherited
+        presetBtn.hidden = inherited
+        sync()
+        render()
+      },
+    }, [
+      el('option', { value: 'inherit', text: t`沿用全局路人音色池（所有卡通用）`, selected: inherited }),
+      el('option', { value: 'custom', text: t`为当前卡单独配置路人音色池`, selected: !inherited }),
+    ]) : null
+
+    addBtn.hidden = inherited
+    presetBtn.hidden = inherited
+    render()
+
+    wrap.append(...[
+      hidden,
+      modeSelect,
+      el('div', { class: 'row voice-actions', style: 'gap:0.4rem' }, [addBtn, presetBtn]),
+      filterBar,
+      casting,
+      listBox,
+    ].filter(Boolean))
+    return wrap
+  }
+
+  let npcPoolDialog = null
+  function openNpcPoolDialog({ value, choices, form, globalPool = [], onChange, chatId, cardId, getLanguage, applyPicks }) {
+    if (!npcPoolDialog) {
+      npcPoolDialog = el('dialog', { class: 'dialog', style: 'max-width:34rem' })
+      document.body.append(npcPoolDialog)
+    }
+    const editor = npcPoolEditor({
+      name: 'quickNpcVoices',
+      value,
+      choices,
+      form,
+      allowInherit: true,
+      globalPool,
+      onChange, chatId, cardId, getLanguage, applyPicks,
+    })
+    npcPoolDialog.replaceChildren(
+      el('div', { class: 'row', style: 'justify-content:space-between;align-items:center;margin-bottom:0.4rem' }, [
+        el('strong', { text: t`路人音色池` }),
+        el('button', { type: 'button', class: 'btn small ghost', text: t`关闭`, onclick: () => npcPoolDialog.close() }),
+      ]),
+      el('p', { class: 'hint', style: 'margin:0 0 0.6rem', text: t`说话人不在角色名册里时，自动从这里挑最匹配的音色；没命中才用对白音色。` }),
+      el('div', { style: 'max-height:65vh;overflow:auto;padding-right:0.15rem' }, [editor]),
+    )
+    npcPoolDialog.showModal()
   }
 
   /**
@@ -2631,7 +3905,7 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
    * @param onVolume - (entry, 音量 in percent) once the slider is let go.
    * @param onTone - (entry, 默认语气) once it has been typed.
    */
-  function castVoiceBlock(roster, choices, form, toRoster, onChange = null, fallback = '', onVolume = null, onTone = null) {
+  function castVoiceBlock(roster, choices, form, toRoster, onChange = null, fallback = '', onVolume = null, onTone = null, casting = null) {
     const rows = roster.map(entry => {
       const volume = el('input', { type: 'range', name: `castVolume:${entry.id}`, min: 25, max: 200, step: 5, value: entry.volume ?? 100, 'aria-label': t`${entry.name}的音量` })
       const shown = el('span', { class: 'cast-volume-value', text: `${volume.value}%` })
@@ -2641,15 +3915,17 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
       if (onTone) tone.addEventListener('change', () => onTone(entry, tone.value.trim()))
       return el('label', { class: 'cast-voice' }, [
         el('span', { class: 'cast-voice-name', text: entry.player ? t`${entry.name}（主角）` : entry.name }),
-        voicePickerFrom(choices, { name: `castVoice:${entry.id}`, value: entry.voice ?? '', empty: t`同对白音色`, form, fallback, onChange: onChange && (value => onChange(entry, value)), gain: () => Number(volume.value) / 100 }),
+        voicePickerFrom(choices, { name: `castVoice:${entry.id}`, value: entry.voice ?? '', empty: t`同对白音色`, form, fallback, onChange: onChange && (value => onChange(entry, value)), gain: () => Number(volume.value) / 100,
+          getLanguage: casting && (() => casting.querySelector('[data-voice-pick-scope="language"]')?.value) }),
         el('span', { class: 'cast-volume', title: t`这个人的音量：各个音色先自动拉到差不多响，再按这里调` }, [el('span', { class: 'cast-volume-label', text: t`音量` }), volume, shown]),
         el('span', { class: 'cast-tone', title: t`回复里这句没写语气（[voice:语气:台词]）时，就照这里说；写了的照回复。Fish 当语气标签，gpt-4o-mini-tts 当语气说明，其余音色不读` }, [el('span', { class: 'cast-volume-label', text: t`语气` }), tone]),
       ])
     })
     return [
       el('h4', { class: 'cast-voice-title', text: t`角色各自的音色` }),
+      casting,
       ...(rows.length
-        ? [el('div', { class: 'cast-voices' }, rows), el('p', { class: 'hint', text: t`说话的人在角色名册里，就用自己的音色；没选的、猜不出是谁的，用对白音色。视觉小说模式按每句的说话人读，普通模式点「朗读」或点一句对白也一样。` }), el('p', { class: 'hint', text: t`各个音色读出来会先自动拉到差不多响；谁还嫌大声或小声，拖名字下面的音量。「语气」写这个人平常怎么说话，回复里没标语气的台词就照它念。` })]
+        ? [el('div', { class: 'cast-voices' }, rows), el('p', { class: 'hint', text: t`说话的人在角色名册里，就用自己的音色；没收录的路人若配了「路人音色池」会自动匹配，再没有才用对白音色。视觉小说模式按每句的说话人读，普通模式点「朗读」或点一句对白也一样。` }), el('p', { class: 'hint', text: t`各个音色读出来会先自动拉到差不多响；谁还嫌大声或小声，拖名字下面的音量。「语气」写这个人平常怎么说话，回复里没标语气的台词就照它念。` })]
         : [el('p', { class: 'hint', text: t`先在角色名册里添加角色（「让辅助模型起草」最快），保存后就能给每个人选音色。` }), toRoster ? el('button', { type: 'button', class: 'btn small', 'data-settings': '', text: t`去角色名册`, onclick: toRoster }) : null]),
     ].filter(Boolean)
   }
@@ -2685,6 +3961,7 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
       const own = ownBackend(media.imageBackend)
       const ownModel = own?.models.length ? el('select', { onchange: () => saveMedia({ localModels: { [own.id]: ownModel.value } }) }, own.models.map(m => option(m.id, m.label, own.model))) : null
       const geminiModel = el('input', { value: media.geminiImageModel ?? '', spellcheck: 'false', onchange: () => saveMedia({ geminiImageModel: geminiModel.value.trim() }) })
+      const qwenModel = el('input', { value: media.qwenImageModel ?? 'qwen-image-3.0-pro', spellcheck: 'false', onchange: () => saveMedia({ qwenImageModel: qwenModel.value.trim() }) })
       const nai = el('select', { onchange: () => saveMedia({ naiModel: nai.value }) }, [
         ...NAI_MODELS.map(([value, text]) => option(value, text, media.naiModel)),
         NAI_MODELS.some(([value]) => value === media.naiModel) ? null : option(media.naiModel, media.naiModel, media.naiModel),
@@ -2693,6 +3970,7 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
       const unset = text => el('p', { class: 'hint warn', text })
       const modelRow = {
         openai: media.imageProvider ? row(t`生图模型`, model) : unset(t`还没选供应商：在「更多配图设置」里选`),
+        qwen: row(t`千问生图模型`, comboBox(el, { input: qwenModel, options: () => QWEN_IMAGE_MODELS }).box),
         gemini: media.geminiImageProvider
           ? row(t`Gemini 生图模型`, comboBox(el, { input: geminiModel, options: () => GEMINI_IMAGE_MODELS }).box)
           : unset(t`还没选 Gemini 的供应商：在「更多配图设置」里选`),
@@ -2729,13 +4007,74 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
     const choices = voiceChoices({ voiceInfo, browserVoices, media, providers })
     // 试听 reads with the saved settings: a form holding only the bridge's address.
     const form = el('form', {}, [el('input', { type: 'hidden', name: 'ttsUrl', value: media.ttsUrl ?? '' })])
-    const saveCard = guard(async patch => {
-      if (!state.cardId) return
-      state.cardMedia = await api(`/api/cards/${state.cardId}/media`, { method: 'PUT', body: patch })
-      announceCardMedia()
-      toast(t`已保存`, 1500)
-    })
+    const cardId = state.cardId
+    const chatId = getChat()?.id
+    const isSameStory = () => state.cardId === cardId && getChat()?.id === chatId
+    let cardWrite = Promise.resolve()
+    const writeCard = patch => {
+      const job = cardWrite.then(async () => {
+        if (!isSameStory()) throw new Error(t`当前故事已切换。`)
+        const saved = await api(`/api/cards/${cardId}/media`, { method: 'PUT', body: typeof patch === 'function' ? patch() : patch })
+        if (isSameStory()) {
+          state.cardMedia = saved
+          announceCardMedia()
+          casting?.refreshScope()
+        }
+        return saved
+      })
+      cardWrite = job.catch(() => {})
+      return job
+    }
+    const saveCard = guard(async patch => { await writeCard(patch); toast(t`已保存`, 1500) })
     const card = state.cardMedia ?? {}
+    const currentLanguage = () => defaultCastingLanguage(true)
+    const hiddenVoice = key => box.querySelector('input[name=' + CSS.escape('castVoice:' + key) + ']')
+    const casting = cardId ? createAiVoiceControl({
+      kind: 'cast', choices, chatId, cardId, getVoice: dialogueVoice, getLanguage: currentLanguage,
+      getDisabledReason: () => isSameStory() ? '' : t`当前故事已切换。`,
+      getTargets: () => cast().filter(entry => !entry.player && !entry.whole && entry.id && !entry.voice && !hiddenVoice(entry.id)?.value)
+        .map(entry => {
+          const actor = getActors().find(a => a.id === (entry.actorId || entry.id))
+          const profile = [actor?.summary, actor?.personality, actor?.speechStyle, entry.tone, entry.looks, actor?.appearance].filter(Boolean).join(' · ').slice(0, 800)
+          return { key: entry.id, name: entry.name, profile }
+        }),
+      onApply: async (picks, scope) => {
+        const saved = await writeCard({ chatId, fillMissingRosterVoices: picks, voicePickScope: scope })
+        if (isSameStory()) {
+          for (const entry of cast()) {
+            const hidden = hiddenVoice(entry.id)
+            if (hidden && !hidden.value && entry.voice) hidden.parentElement.showSavedVoice?.(entry.voice)
+          }
+        }
+        return saved.voicePickApplied?.length || 0
+      },
+    }) : null
+    const npcBadgeText = list => Array.isArray(list)
+      ? t`路人池 · 独立(${list.filter(x => x.voice).length})`
+      : t`路人池 · 全局(${(state.settings?.npcVoices ?? media.npcVoices ?? []).filter(x => x.voice).length})`
+    const npcBtn = el('button', {
+      type: 'button',
+      class: 'btn small ghost',
+      style: 'padding:0.1rem 0.45rem;font-size:0.78em;line-height:1.3',
+      text: npcBadgeText(card.npcVoices),
+      title: t`配置路人音色池（名册外角色自动匹配音色）`,
+      onclick: () => openNpcPoolDialog({
+        choices,
+        form,
+        value: state.cardMedia?.npcVoices ?? null,
+        chatId, cardId, getLanguage: currentLanguage,
+        applyPicks: async (picks, scope) => {
+          const saved = await writeCard({ chatId, fillMissingNpcVoices: picks, voicePickScope: scope })
+          npcBtn.textContent = npcBadgeText(saved.npcVoices)
+          return saved
+        },
+        globalPool: state.settings?.npcVoices ?? media.npcVoices ?? [],
+        onChange: npcVoices => {
+          npcBtn.textContent = npcBadgeText(npcVoices)
+          saveCard({ npcVoices })
+        },
+      }),
+    })
     const { sources } = choices
     const models = []
     if (sources.openai?.configured) {
@@ -2755,10 +4094,18 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
       const select = el('select', { onchange: () => saveMedia({ mossModel: select.value }, true) }, mossModels(media.mossModel).map(([value, text]) => option(value, text, media.mossModel)))
       models.push(row(t`朗读模型（MOSS）`, select))
     }
-    if (sources.qwen?.configured) {
+    if (sources['qwen-bailian']?.configured) {
       const list = QWEN_TTS_MODELS.includes(media.qwenTtsModel) ? QWEN_TTS_MODELS : [...QWEN_TTS_MODELS, media.qwenTtsModel]
       const select = el('select', { onchange: () => saveMedia({ qwenTtsModel: select.value }, true) }, list.map(id => option(id, id, media.qwenTtsModel)))
       models.push(row(t`朗读模型（通义千问）`, select))
+    }
+    for (const id of ['qianwenPayg', 'qianwenPlan', 'vertex', 'elevenlabs', 'deepgram']) {
+      const source = sources[id]
+      if (!source?.configured || !source.catalogModels?.length) continue
+      const key = id === 'vertex' ? 'vertexTtsModel' : id + 'Model'
+      const select = el('select', { onchange: () => saveMedia({ [key]: select.value }, true) },
+        source.catalogModels.map(model => option(model, model, source.model)))
+      models.push(row(t`朗读模型（${source.label}）`, select))
     }
     if (sources.gemini?.configured) {
       const input = el('input', { value: media.geminiTtsModel ?? '', spellcheck: 'false', onchange: () => saveMedia({ geminiTtsModel: input.value.trim() }, true) })
@@ -2767,14 +4114,25 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
     box.replaceChildren(...[
       ...(state.cardId
         ? [
-            row(t`对白音色`, voicePickerFrom(choices, { name: 'voice', value: card.voice ?? '', empty: choices.dialogueDefault, form, fallback: media.defaultVoice, onChange: value => saveCard({ voice: value }) })),
+            el('div', { class: 'quick-row' }, [
+              el('div', { class: 'row', style: 'justify-content:space-between;align-items:center;gap:0.4rem' }, [
+                el('span', { class: 'quick-label', text: t`对白音色` }),
+                npcBtn,
+              ]),
+              voicePickerFrom(choices, { name: 'voice', value: card.voice ?? '', empty: choices.dialogueDefault, form, fallback: media.defaultVoice, onChange: value => saveCard({ voice: value }) }),
+            ]),
             row(t`旁白音色`, voicePickerFrom(choices, { name: 'narratorVoice', value: card.narratorVoice ?? '', empty: t`不读旁白`, form, silent: true, onChange: value => saveCard({ narratorVoice: value }) })),
-            ...castVoiceBlock(cast(), choices, form, () => openSettings('roster'), (entry, value) => saveCard({ roster: cast().map(e => (e.id === entry.id ? { ...e, voice: value } : e)) }), dialogueVoice, (entry, value) => saveCard({ roster: cast().map(e => (e.id === entry.id ? { ...e, volume: value } : e)) }), (entry, value) => saveCard({ roster: cast().map(e => (e.id === entry.id ? { ...e, tone: value } : e)) })),
+            ...castVoiceBlock(cast(), choices, form, () => openSettings('roster'),
+              (entry, voice) => saveCard(() => ({ roster: cast().map(e => e.id === entry.id ? { ...e, voice } : e) })), dialogueVoice,
+              (entry, volume) => saveCard(() => ({ roster: cast().map(e => e.id === entry.id ? { ...e, volume } : e) })),
+              (entry, tone) => saveCard(() => ({ roster: cast().map(e => e.id === entry.id ? { ...e, tone } : e) })), casting),
           ]
         : [el('p', { class: 'hint', text: t`选一张角色卡后，这里可以给它选音色。` })]),
-      choices.service && !choices.external.ok ? el('p', { class: 'hint warn', text: t`${BRIDGE_NAME}连不上：${choices.external.error ?? ''}` }) : null,
       ...models,
-      el('div', { class: 'quick-more' }, [more(t`更多朗读设置…`, state.cardId ? 'card-voice' : 'voice')]),
+      choices.service && !choices.external.ok ? el('p', { class: 'hint warn', text: t`${BRIDGE_NAME}连不上：${choices.external.error ?? ''}` }) : null,
+      el('div', { class: 'quick-more' }, [
+        el('button', { type: 'button', class: 'btn small ghost', 'data-settings': '', text: t`更多朗读设置…`, onclick: () => openSettings(null, { panel: 'voice' }) }),
+      ]),
     ].filter(Boolean))
   }
 
@@ -2871,6 +4229,8 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
     const get = name => box.querySelector(`[data-field="${name}"]`)
     return {
       id: box.dataset.id,
+      ...(box.dataset.actorId ? { actorId: box.dataset.actorId } : {}),
+      ...(box.dataset.sourceKey ? { sourceKey: box.dataset.sourceKey } : {}),
       name: get('name').value,
       aliases: get('aliases').value,
       kind: get('kind').value,
@@ -2925,7 +4285,18 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
         const current = readEntry(node)
         viewPicture(img.src, t`${current.name}：${current.looks}${current.outfit ? t`；${current.outfit}` : ''}`, t`人设图`)
       }
-      const node = el('details', { class: 'roster-entry', 'data-id': entry.id, 'data-ref': entry.ref ? '1' : '', 'data-voice': entry.voice ?? '', 'data-volume': entry.volume ?? 100, 'data-tone': entry.tone ?? '', 'data-flag': flag, 'data-whole': entry.whole ? '1' : '' })
+      const node = el('details', {
+        class: 'roster-entry',
+        'data-id': entry.id,
+        'data-actor-id': entry.actorId ?? '',
+        'data-source-key': entry.sourceKey ?? '',
+        'data-whole': entry.whole ? '1' : '',
+        'data-ref': entry.ref ? '1' : '',
+        'data-voice': entry.voice ?? '',
+        'data-volume': entry.volume ?? 100,
+        'data-tone': entry.tone ?? '',
+        'data-flag': flag,
+      })
       node.open = open
       // The line it shows closed: a face, the name and the names it goes by, what is set.
       const face = el('span', { class: 'roster-face', 'aria-hidden': 'true' })
@@ -2933,8 +4304,15 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
       const lineSub = el('span', { class: 'roster-line-sub' })
       const lineTags = el('span', { class: 'roster-line-tags' })
       const tag = (text, kind = '') => el('span', { class: `roster-tag${kind ? ` ${kind}` : ''}`, text })
+      const linkedActor = () => {
+        const actorId = String(node.dataset.actorId ?? '').trim()
+        if (!actorId) return null
+        return (getActors?.() ?? []).find(a => a.id === actorId) ?? null
+      }
       const syncLine = () => {
         const now = readEntry(node)
+        const actorId = String(node.dataset.actorId ?? '').trim()
+        const linked = linkedActor()
         const shown = now.name.trim() || (now.player ? t`主角` : t`未命名`)
         lineName.textContent = shown
         const others = splitNames(now.aliases)
@@ -2946,6 +4324,7 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
           node.dataset.flag === 'new' ? tag(t`新`, 'new') : null,
           node.dataset.flag === 'changed' ? tag(t`名字有更新`, 'new') : null,
           now.player ? tag(t`主角`, 'player') : null,
+          actorId && !linked ? tag(t`待关联`, 'warn') : null,
           tag(KIND_TEXT.find(([value]) => value === now.kind)?.[1] ?? ''),
           now.wardrobe.length ? tag(t`${now.wardrobe.length + 1} 套衣服`) : null,
           now.lora ? tag('LoRA') : null,
@@ -3151,6 +4530,14 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
                 name,
                 el('select', { 'data-field': 'kind' }, KIND_TEXT.map(([value, text]) => option(value, text, entry.kind))),
                 el('label', { class: 'check-row', title: t`玩家扮演的角色；剧情里叫「${userName || t`玩家`}」时也认得` }, [player, el('span', { text: t`主角` })]),
+                openActorCard && linkedActor() ? el('button', {
+                  type: 'button',
+                  class: 'btn small ghost',
+                  'data-action': 'open-actor-card',
+                  text: t`打开人物卡`,
+                  onclick: () => openActorCard(node.dataset.actorId),
+                }) : null,
+                entry.actorId && !linkedActor() ? el('span', { class: 'chip warn', 'data-roster-unlinked': '1', text: t`待关联` }) : null,
                 el('button', { type: 'button', class: 'btn small ghost danger', text: t`移除`, onclick: () => { node.remove(); syncSummary() } }),
               ]),
               playerHint,
@@ -3372,7 +4759,16 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
   // Each server-side source is set up once here; cards only pick voices.
   // Keys go to the server's voice-keys.json and come back as their last four characters.
 
-  const voiceListText = list => (list ?? []).map(v => (v.name ? `${v.id} ${v.name}` : v.id)).join('\n')
+  function setVoiceRows(input, rows) {
+    input.value = voiceListText(rows)
+    input.catalogText = input.value
+    input.catalogRows = rows
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  }
+  const voiceListText = list => (list ?? []).map(v => {
+    const description = [v.name, v.model ? `@${v.model}` : ''].filter(Boolean).join(' ')
+    return /\s/.test(v.id) ? `${v.id}\t${description || v.id}` : [v.id, description].filter(Boolean).join(' ')
+  }).join('\n')
 
   function sourceState(kind, text) {
     return el('span', { class: `source-state ${kind}`, text })
@@ -3399,11 +4795,12 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
   /** A service's sign-up and key pages (SERVICE_SITES), one line per site; `lead` before them. */
   function serviceLinks(key, lead = '') {
     const link = (href, text) => el('a', { href, target: '_blank', rel: 'noopener noreferrer', text })
+    const tip = lead || (key.startsWith('voice:') ? t`官网控制台（仅用于注册账号与获取 API Key）：` : '')
     return el('div', { class: 'service-links' }, [
-      lead ? el('span', { class: 'service-lead', text: lead }) : null,
+      tip ? el('span', { class: 'service-lead', text: tip }) : null,
       ...SERVICE_SITES[key].map(site => el('span', { class: 'service-site' }, [
         el('span', { class: 'service-name', text: site.name }),
-        netTag(site.net),
+        el('span', { class: 'service-site-net', text: `(${NET_TEXT[site.net]})` }),
         link(site.site, site.download ? t`下载 ↗` : t`注册账号 ↗`),
         site.keys ? link(site.keys, t`创建 API Key ↗`) : null,
       ].filter(Boolean))),
@@ -3425,7 +4822,8 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
       hint.classList.toggle('warn', !info?.hasKey)
       hint.textContent = info?.hasKey ? t`已保存（${info.keyHint}）。只存在本机服务端，留空就不改。` : t`还没填密钥`
       input.placeholder = info?.hasKey ? t`留空不改` : placeholder
-      clear.hidden = !info?.hasKey
+      if (info?.environment) hint.textContent = t`使用本机已配置的套餐密钥`
+      clear.hidden = !info?.hasKey || info.environment
       onChange(info)
     }
     show(status)
@@ -3468,29 +4866,14 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
     const option = (value, text, selected) => el('option', { value, text, selected: value === selected })
     const field = (label, control, hint) => el('label', {}, [label, control, hint ? el('span', { class: 'hint', text: hint }) : null])
     const listen = source => {
-      const button = el('button', { type: 'button', class: 'btn small', text: t`试听`, title: t`用这一栏现在填的设置读一句示例（不用先保存）` })
+      const button = el('button', { type: 'button', class: 'btn small', text: t`试听`, title: t`用当前选中的「模型」和该模型的默认音色测试连通性（不用先保存）` })
       button.onclick = () => previewVoice(button, { source, form })
       return button
     }
-    // The account's own voices join the list below the ones written; their names stay.
-    const fromAccount = source => {
-      const button = el('button', { type: 'button', class: 'btn small', text: t`从账户读取音色`, title: t`把账户里自己克隆或设计的音色加进音色框（已写的名字不改），保存后生效` })
-      button.onclick = guard(async () => {
-        button.disabled = true
-        button.textContent = t`读取中…`
-        try {
-          const { voices, found, added, changed, full } = await api('/api/media/voices/account', { method: 'POST', body: { source, ...voiceDraft(form) } })
-          if (changed) form.elements[`${source}Voices`].value = voiceListText(voices)
-          if (!found) toast(t`账户里还没有自己克隆或设计的音色`, 6000)
-          else if (added) toast(t`账户里有 ${found} 个音色，新加了 ${added} 个${full ? t`（最多列 100 个，多的没加）` : ''}，保存后生效`, 6000)
-          else if (full) toast(t`音色框已满 100 个，账户里的音色加不进去：先删掉不用的`, 6000)
-          else toast(t`账户里的 ${found} 个音色都已在列表里${changed ? t`，补上了名字，保存后生效` : ''}`, 6000)
-        } finally {
-          button.disabled = false
-          button.textContent = t`从账户读取音色`
-        }
-      })
-      return button
+    const hiddenVoices = (name, value) => {
+      const input = el('input', { type: 'hidden', name, value: voiceListText(value) })
+      input.originalText = input.value
+      return input
     }
     const state = id => {
       const source = sources[id]
@@ -3509,65 +4892,61 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
     const fishBadge = keyBadge('fish')
     const minimaxBadge = keyBadge('minimax')
     const mossBadge = keyBadge('moss')
+    const qwenBadge = keyBadge('qwen')
+    const elevenlabsBadge = keyBadge('elevenlabs')
+    const deepgramBadge = keyBadge('deepgram')
 
     const speakers = providers.filter(p => p.api !== 'anthropic-messages')
-    const openai = el('details', { class: 'voice-source', open: Boolean(media.ttsProvider) }, [
+    const openai = el('details', { class: 'voice-source' }, [
       el('summary', {}, [el('span', { text: t`供应商的朗读接口（OpenAI 兼容 /audio/speech）` }), state('openai')]),
       serviceLinks('voice:openai', t`常用的朗读接口，在「管理供应商」里添加后在这里选：`),
       el('div', { class: 'grid' }, [
         field(t`供应商`, el('select', { name: 'ttsProvider' }, [option('', speakers.length ? t`不用` : t`先在「供应商」里添加`, media.ttsProvider), ...speakers.filter(openaiStyle).map(p => option(p.id, p.name, media.ttsProvider))])),
         field(t`模型`, comboBox(el, { input: el('input', { name: 'ttsModel', value: media.ttsModel, spellcheck: 'false', placeholder: 'gpt-4o-mini-tts' }), options: () => TTS_MODELS }).box),
       ]),
-      field(t`音色（每行一个：ID，后面可以空一格写名字）`, el('textarea', { name: 'ttsVoices', rows: 3, spellcheck: 'false', placeholder: t`coral 温柔\nnova`, text: voiceListText(media.ttsVoices) }),
-        t`留空就用模型常见的音色：OpenAI 的 alloy、coral、nova…；硅基流动 FunAudioLLM/CosyVoice2-0.5B 的 8 个预置音色。用供应商自己的地址、密钥和代理设置；gpt-4o-mini-tts 会把回复里的情绪当语气说明。`),
-      el('div', { class: 'row voice-actions' }, [listen('openai')]),
+      hiddenVoices('ttsVoices', media.ttsVoices),
+      el('div', { class: 'row voice-actions' }, [listen('openai'), el('span', { class: 'hint', text: t`音色同步、克隆与管理请在「音色管理与默认音色」中操作。` })]),
     ])
 
-    const fish = el('details', { class: 'voice-source', open: Boolean(voiceKeys.fish?.hasKey) }, [
+    const fish = el('details', { class: 'voice-source' }, [
       el('summary', {}, [el('span', { class: 'voice-source-name' }, ['Fish Audio', netTag('proxy')]), fishBadge.badge]),
       serviceLinks('voice:fish'),
       keyField('fish', 'API Key', voiceKeys.fish, t`fish.audio → API Keys 里创建`, fishBadge.update),
       field(t`模型`, el('select', { name: 'fishModel' }, FISH_MODELS.map(([value, text]) => option(value, text, media.fishModel)))),
-      field(t`音色（每行一个：音色页链接或 32 位 ID，后面可以空一格写名字）`, el('textarea', { name: 'fishVoices', rows: 3, spellcheck: 'false', placeholder: t`https://fish.audio/m/0123456789abcdef0123456789abcdef 南晚`, text: voiceListText(media.fishVoices) }),
-        t`自己克隆的音色点「从账户读取音色」；别人的音色在 fish.audio 打开，复制地址栏的链接粘贴进来。回复里的情绪放在台词前当语气标签。除 s2.1-pro-free 外按字数计费，账户没余额时换成它；走「设置」里的代理。`),
-      el('div', { class: 'row voice-actions' }, [listen('fish'), fromAccount('fish')]),
+      hiddenVoices('fishVoices', media.fishVoices),
+      el('div', { class: 'row voice-actions' }, [listen('fish'), el('span', { class: 'hint', text: t`音色同步、克隆与管理请在「音色管理与默认音色」中操作。` })]),
     ])
 
-    const minimax = el('details', { class: 'voice-source', open: Boolean(voiceKeys.minimax?.hasKey) }, [
+    const minimax = el('details', { class: 'voice-source' }, [
       el('summary', {}, [el('span', { class: 'voice-source-name' }, ['MiniMax', netTag('direct')]), minimaxBadge.badge]),
       serviceLinks('voice:minimax'),
       keyField('minimax', 'API Key', voiceKeys.minimax, t`开放平台 → 接口密钥`, minimaxBadge.update),
       el('div', { class: 'grid' }, [
         field(t`站点`, el('select', { name: 'minimaxRegion' }, [option('cn', t`国内站（api.minimaxi.com，直连）`, media.minimaxRegion), option('intl', t`国际站（api.minimax.io，走代理）`, media.minimaxRegion)]), t`密钥只在创建它的站点能用`),
-        field(t`模型`, el('select', { name: 'minimaxModel' }, [
-          ...MINIMAX_MODELS.map(id => option(id, id, media.minimaxModel)),
-          MINIMAX_MODELS.includes(media.minimaxModel) ? null : option(media.minimaxModel, media.minimaxModel, media.minimaxModel),
-        ].filter(Boolean))),
+        field(t`模型`, comboBox(el, { input: el('input', { name: 'minimaxModel', value: media.minimaxModel || 'speech-2.8-hd', spellcheck: 'false' }), options: () => MINIMAX_MODELS }).box),
       ]),
-      field(t`音色（每行一个：voice_id，后面可以空一格写名字）`, el('textarea', { name: 'minimaxVoices', rows: 3, spellcheck: 'false', placeholder: t`留空用系统音色（少女、御姐、精英青年…）`, text: voiceListText(media.minimaxVoices) }),
-        t`复刻或设计的音色点「从账户读取音色」，或者把 voice_id 写在这里。按字数计费。`),
-      el('div', { class: 'row voice-actions' }, [listen('minimax'), fromAccount('minimax')]),
+      hiddenVoices('minimaxVoices', media.minimaxVoices),
+      el('div', { class: 'row voice-actions' }, [listen('minimax'), el('span', { class: 'hint', text: t`音色同步、克隆与管理请在「音色管理与默认音色」中操作。` })]),
     ])
 
-    const moss = el('details', { class: 'voice-source', open: Boolean(voiceKeys.moss?.hasKey) }, [
+    const moss = el('details', { class: 'voice-source' }, [
       el('summary', {}, [el('span', { class: 'voice-source-name' }, ['MOSS', netTag('direct')]), mossBadge.badge]),
       serviceLinks('voice:moss'),
       keyField('moss', 'API Key', voiceKeys.moss, t`开放平台 → API Keys`, mossBadge.update),
       field(t`模型`, el('select', { name: 'mossModel' }, mossModels(media.mossModel).map(([value, text]) => option(value, text, media.mossModel)))),
-      field(t`音色（每行一个：voice_id，后面可以空一格写名字）`, el('textarea', { name: 'mossVoices', rows: 3, spellcheck: 'false', placeholder: t`留空用音色库里的几个音色（周周、温柔女友声、潇洒仙侠男主…）`, text: voiceListText(media.mossVoices) }),
-        t`更多音色在 MOSS Create 的音色库（create.moss.cn/voice/library）：在音色卡片上点复制图标，把 ID 贴在这里；自己克隆或设计的音色点「从账户读取音色」。按用量扣积分。`),
-      el('div', { class: 'row voice-actions' }, [listen('moss'), fromAccount('moss')]),
+      hiddenVoices('mossVoices', media.mossVoices),
+      el('div', { class: 'row voice-actions' }, [listen('moss'), el('span', { class: 'hint', text: t`音色同步与管理请在「音色管理与默认音色」中操作。` })]),
     ])
 
     // Qwen-Audio-TTS through a provider on Bailian (the 通义千问 template, the one chat uses).
     const bailianSpeakers = speakers.filter(isDashscope)
-    const qwen = el('details', { class: 'voice-source', open: Boolean(media.qwenTtsProvider) }, [
-      el('summary', {}, [el('span', { class: 'voice-source-name' }, [t`通义千问（阿里云百炼）`, netTag('direct')]), state('qwen')]),
-      serviceLinks('voice:qwen'),
+    const qwenBailian = el('details', { class: 'voice-source', open: Boolean(media.qwenTtsProvider) }, [
+      el('summary', {}, [el('span', { class: 'voice-source-name' }, [t`通义千问（阿里云百炼）`, netTag('direct')]), state('qwen-bailian')]),
+      serviceLinks('voice:qwen-bailian'),
       el('div', { class: 'grid' }, [
         field(t`供应商`, el('select', { name: 'qwenTtsProvider' }, [
-          option('', speakers.length ? t`不用` : t`先在「供应商」里添加`, media.qwenTtsProvider),
-          ...[...bailianSpeakers, ...speakers.filter(p => !isDashscope(p))].map(p => option(p.id, p.name, media.qwenTtsProvider)),
+          option('', bailianSpeakers.length ? t`不用` : t`先在「供应商」里添加`, media.qwenTtsProvider),
+          ...bailianSpeakers.map(p => option(p.id, p.name, media.qwenTtsProvider)),
         ]), bailianSpeakers.length ? t`选用「通义千问」模板建的供应商，和对话共用密钥` : t`先用「通义千问」模板建一个供应商（密钥在 bailian.console.aliyun.com 创建）`),
         field(t`模型`, el('select', { name: 'qwenTtsModel' }, [
           option('qwen-audio-3.1-tts-plus', t`qwen-audio-3.1-tts-plus（音质最好）`, media.qwenTtsModel),
@@ -3577,15 +4956,16 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
       ]),
       field(t`音色（每行一个：voice 参数，后面可以空一格写名字）`, el('textarea', { name: 'qwenTtsVoices', rows: 3, spellcheck: 'false', placeholder: t`留空用 4 个系统音色（龙安欢、龙安灵心、龙安风悦、许南川）`, text: voiceListText(media.qwenTtsVoices) }),
         t`flash 模型还有几十个音色（含方言），在百炼文档的 Qwen-Audio-TTS 音色列表里查 voice 参数贴在这里；复刻或设计的音色也贴 voice 参数。音色只能配它所属的模型。回复里的情绪会变成语气指令。按字数计费，国内直连。`),
-      el('div', { class: 'row voice-actions' }, [listen('qwen')]),
+      el('div', { class: 'row voice-actions' }, [listen('qwen-bailian')]),
     ])
 
-    // Gemini's speech models through a provider holding Google's key (the one chat uses).
-    const googleSpeakers = speakers.filter(isGoogle)
+    // Gemini's speech models: AI Studio (supports /v1beta/voices clone & account sync) vs Google Cloud / Vertex AI (prebuilt voices).
+    const aiStudioSpeakers = speakers.filter(isAiStudio)
+    const vertexSpeakers = speakers.filter(isVertex)
     let geminiTtsModels = GEMINI_TTS_MODELS
     const geminiProvider = el('select', { name: 'geminiTtsProvider' }, [
       option('', speakers.length ? t`不用` : t`先在「供应商」里添加`, media.geminiTtsProvider),
-      ...[...googleSpeakers, ...speakers.filter(p => !isGoogle(p))].map(p => option(p.id, p.name, media.geminiTtsProvider)),
+      ...[...aiStudioSpeakers, ...speakers.filter(p => !isAiStudio(p))].map(p => option(p.id, p.name, media.geminiTtsProvider)),
     ])
     const geminiModelPick = comboBox(el, { input: el('input', { name: 'geminiTtsModel', value: media.geminiTtsModel, spellcheck: 'false' }), options: () => geminiTtsModels })
     const fetchModels = el('button', { type: 'button', class: 'btn small', text: t`获取` })
@@ -3597,18 +4977,449 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
       toast(found.length ? t`找到 ${found.length} 个朗读模型，在列表里选` : t`这个供应商没列出朗读模型，列的是常用的`)
       geminiModelPick.open()
     })
-    const gemini = el('details', { class: 'voice-source', open: Boolean(media.geminiTtsProvider) }, [
-      el('summary', {}, [el('span', { class: 'voice-source-name' }, [t`Gemini 朗读（Google）`, netTag('proxy')]), state('gemini')]),
+    const gemini = el('details', { class: 'voice-source' }, [
+      el('summary', {}, [el('span', { class: 'voice-source-name' }, [t`Gemini 朗读（AI Studio）`, netTag('proxy')]), state('gemini')]),
       serviceLinks('voice:gemini'),
       el('div', { class: 'grid' }, [
-        field(t`供应商`, geminiProvider, googleSpeakers.length ? t`选用「Gemini API」或「Gemini Agent Platform」模板建的供应商，和对话共用密钥和代理` : t`先用「Gemini API」或「Gemini Agent Platform」模板建一个供应商（Gemini API 的密钥在 aistudio.google.com 创建）`),
+        field(t`供应商`, geminiProvider, aiStudioSpeakers.length ? t`选用「Gemini API」模板建的供应商（generativelanguage.googleapis.com/v1beta + AIza… 密钥）` : t`用「Gemini API」模板新建供应商（密钥在 aistudio.google.com/apikey 创建）；如用谷歌云请选下面「Google Cloud 朗读（Vertex AI）」`),
         el('label', {}, [t`模型`, el('span', { class: 'select-with-action' }, [geminiModelPick.box, fetchModels])]),
       ]),
-      field(t`音色（每行一个：音色名，后面可以空一格写说明）`, el('textarea', { name: 'geminiTtsVoices', rows: 3, spellcheck: 'false', placeholder: t`留空列出全部 30 个预置音色，例如\nKore 女主\nPuck 男主`, text: voiceListText(media.geminiTtsVoices) }),
-        t`预置音色有 Kore、Leda、Aoede（女声）、Puck、Charon、Fenrir（男声）等 30 个，中文也能读。回复里的情绪会变成「用…的语气说」放在台词前。按用量计费，走「设置」里的代理。`),
-      el('div', { class: 'row voice-actions' }, [listen('gemini')]),
+      hiddenVoices('geminiTtsVoices', media.geminiTtsVoices),
+      el('div', { class: 'row voice-actions' }, [listen('gemini'), el('span', { class: 'hint', text: t`音色同步、克隆与管理请在「音色管理与默认音色」中操作。` })]),
     ])
-    return [openai, fish, minimax, moss, qwen, gemini]
+
+    const vertexProvider = el('select', { name: 'vertexTtsProvider' }, [
+      option('', speakers.length ? t`不用` : t`先在「供应商」里添加`, media.vertexTtsProvider),
+      ...vertexSpeakers.map(p => option(p.id, p.name, media.vertexTtsProvider)),
+    ])
+    function catalogModelField(id, fieldName, fallback = '') {
+      let choices = sources[id]?.catalogModels || []
+      const selected = media[fieldName] || sources[id]?.model || choices[0] || fallback
+      const input = el('input', { name: fieldName, value: selected, spellcheck: 'false' })
+      const picker = comboBox(el, { input, options: () => sources[id]?.catalogModels || choices })
+      const fetchBtn = el('button', { type: 'button', class: 'btn small', text: t`获取` })
+      fetchBtn.onclick = guard(async () => {
+        const { models } = await api('/api/media/voices/models', { method: 'POST', body: { source: id, ...voiceDraft(form) } })
+        if (models?.length) {
+          choices = models
+          const saved = form.elements[id + 'CatalogModels']
+          if (saved) { saved.value = JSON.stringify(models); saved.catalogChanged = true }
+          if (sources[id]) sources[id].catalogModels = models
+          form.dispatchEvent(new CustomEvent('voice-catalog-updated'))
+        }
+        picker.open()
+      })
+      return el('label', {}, [t`模型`, el('span', { class: 'select-with-action' }, [picker.box, fetchBtn])])
+    }
+    const savedModels = id => el('input', { type: 'hidden', name: id + 'CatalogModels', value: JSON.stringify(media[id + 'CatalogModels'] || []) })
+
+    const vertex = el('details', { class: 'voice-source' }, [
+      el('summary', {}, [el('span', { class: 'voice-source-name' }, [t`Google Cloud 朗读（Vertex AI）`, netTag('proxy')]), state('vertex')]),
+      el('div', { class: 'grid' }, [
+        field(t`供应商`, vertexProvider, vertexSpeakers.length ? t`选用「Gemini Agent Platform」模板建的谷歌云供应商` : t`用「Gemini Agent Platform」模板建谷歌云供应商（支持 API Key 或服务账号 JSON）`),
+        catalogModelField('vertex','vertexTtsModel'), savedModels('vertex'),
+      ]),
+      hiddenVoices('vertexTtsVoices', media.vertexTtsVoices),
+      el('div', { class: 'row voice-actions' }, [listen('vertex'), el('span', { class: 'hint', text: t`音色管理请在「音色管理与默认音色」中操作。` })]),
+    ])
+
+    const qwen = el('details', { class: 'voice-source' }, [
+      el('summary', {}, [el('span', { class: 'voice-source-name' }, [t`阿里千问 (DashScope)`, netTag('direct')]), qwenBadge.badge]),
+      serviceLinks('voice:qwen'),
+      keyField('qwen', 'API Key', voiceKeys.qwen, t`阿里云百炼 → API-KEY`, qwenBadge.update),
+      field(t`模型`, comboBox(el, { input: el('input', { name: 'qwenModel', value: media.qwenModel || 'qwen3-tts-flash', spellcheck: 'false' }), options: () => QWEN_MODELS }).box),
+      hiddenVoices('qwenVoices', media.qwenVoices),
+      el('div', { class: 'row voice-actions' }, [listen('qwen'), el('span', { class: 'hint', text: t`音色同步、克隆与管理请在「音色管理与默认音色」中操作。` })]),
+    ])
+
+    function qianwenBox(id, label) {
+      const badge = keyBadge(id)
+      const old = sources[id]?.legacyPrefix === 'qianwen'
+      return el('details', { class: 'voice-source' }, [
+        el('summary', {}, [el('span', { class: 'voice-source-name' }, [label, netTag('direct')]), badge.badge]),
+        keyField(id, 'API Key', voiceKeys[id], id === 'qianwenPlan' ? t`千问 Token Plan 套餐专属密钥` : t`千问按量付费密钥`, badge.update),
+        catalogModelField(id, id + 'Model'), id === 'qianwenPayg' ? savedModels(id) : null,
+        hiddenVoices(id + 'Voices', media[id + 'Voices'] ?? (old ? media.qianwenVoices : [])),
+        el('div', { class: 'row voice-actions' }, [listen(id)]),
+      ].filter(Boolean))
+    }
+
+    const elevenlabs = el('details', { class: 'voice-source' }, [
+      el('summary', {}, [el('span', { class: 'voice-source-name' }, ['ElevenLabs', netTag('proxy')]), elevenlabsBadge.badge]),
+      serviceLinks('voice:elevenlabs'),
+      keyField('elevenlabs', 'API Key', voiceKeys.elevenlabs, t`elevenlabs.io → API Keys`, elevenlabsBadge.update),
+      catalogModelField('elevenlabs','elevenlabsModel'), savedModels('elevenlabs'),
+      hiddenVoices('elevenlabsVoices', media.elevenlabsVoices),
+      el('div', { class: 'row voice-actions' }, [listen('elevenlabs'), el('span', { class: 'hint', text: t`音色同步、克隆与管理请在「音色管理与默认音色」中操作。` })]),
+    ])
+
+    const deepgram = el('details', { class: 'voice-source' }, [
+      el('summary', {}, [el('span', { class: 'voice-source-name' }, ['Deepgram', netTag('proxy')]), deepgramBadge.badge]),
+      serviceLinks('voice:deepgram'),
+      keyField('deepgram', 'API Key', voiceKeys.deepgram, t`console.deepgram.com → API Keys`, deepgramBadge.update),
+      catalogModelField('deepgram','deepgramModel'),
+      hiddenVoices('deepgramVoices', media.deepgramVoices),
+      el('div', { class: 'row voice-actions' }, [listen('deepgram'), el('span', { class: 'hint', text: t`音色管理请在「音色管理与默认音色」中操作。` })]),
+    ])
+
+    const boxes = [openai, fish, minimax, moss, qwen, qwenBailian, qianwenBox('qianwenPayg', t`千问 AI 平台（按量付费）`), qianwenBox('qianwenPlan', t`千问套餐（Token Plan）`), elevenlabs, deepgram, gemini, vertex]
+    for (const box of boxes) {
+      box.addEventListener('toggle', () => {
+        if (!box.open) return
+        for (const other of boxes) if (other !== box && other.open) other.open = false
+      })
+    }
+    return boxes
+  }
+
+  let cloneVoiceDialog = null
+
+  function blobToBase64(blob) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader()
+      reader.onload = () => {
+        const result = String(reader.result ?? '')
+        const comma = result.indexOf(',')
+        resolve({ base64: comma >= 0 ? result.slice(comma + 1) : result, type: blob.type || 'audio/wav' })
+      }
+      reader.onerror = () => reject(reader.error || new Error(t`读取音频文件失败`))
+      reader.readAsDataURL(blob)
+    })
+  }
+
+  function encodeWavBase64(audioBuffer) {
+    const channels = audioBuffer.numberOfChannels || 1
+    const length = audioBuffer.length
+    const rate = audioBuffer.sampleRate || 16000
+    const mono = new Float32Array(length)
+    for (let ch = 0; ch < channels; ch++) {
+      const data = audioBuffer.getChannelData(ch)
+      for (let i = 0; i < length; i++) mono[i] += data[i] / channels
+    }
+    const buffer = new ArrayBuffer(44 + length * 2)
+    const view = new DataView(buffer)
+    const writeStr = (offset, str) => {
+      for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i))
+    }
+    writeStr(0, 'RIFF')
+    view.setUint32(4, 36 + length * 2, true)
+    writeStr(8, 'WAVE')
+    writeStr(12, 'fmt ')
+    view.setUint32(16, 16, true)
+    view.setUint16(20, 1, true)
+    view.setUint16(22, 1, true)
+    view.setUint32(24, rate, true)
+    view.setUint32(28, rate * 2, true)
+    view.setUint16(32, 2, true)
+    view.setUint16(34, 16, true)
+    writeStr(36, 'data')
+    view.setUint32(40, length * 2, true)
+    let pos = 44
+    for (let i = 0; i < length; i++) {
+      const s = Math.max(-1, Math.min(1, mono[i]))
+      view.setInt16(pos, s < 0 ? s * 0x8000 : s * 0x7fff, true)
+      pos += 2
+    }
+    const bytes = new Uint8Array(buffer)
+    let binary = ''
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000))
+    }
+    return btoa(binary)
+  }
+
+  async function prepareCloneAudio(blob) {
+    try {
+      const Ctx = window.AudioContext || window.webkitAudioContext
+      if (Ctx) {
+        const ctx = new Ctx()
+        try {
+          const decoded = await ctx.decodeAudioData(await blob.arrayBuffer())
+          let rendered = decoded
+          if (typeof OfflineAudioContext !== 'undefined' && decoded.sampleRate !== 16000) {
+            const targetLen = Math.max(1, Math.ceil(decoded.duration * 16000))
+            const offline = new OfflineAudioContext(1, targetLen, 16000)
+            const src = offline.createBufferSource()
+            src.buffer = decoded
+            src.connect(offline.destination)
+            src.start(0)
+            rendered = await offline.startRendering()
+          }
+          return { base64: encodeWavBase64(rendered), type: 'audio/wav', duration: decoded.duration }
+        } finally {
+          ctx.close().catch(() => {})
+        }
+      }
+    } catch {
+      // Fallback to original blob encoding if browser cannot decode this container.
+    }
+    const raw = await blobToBase64(blob)
+    return { ...raw, duration: null }
+  }
+
+  function openCloneDialog({ defaultSource = '', form = null, voiceKeys = {}, sources = {} } = {}) {
+    if (!cloneVoiceDialog) cloneVoiceDialog = document.body.appendChild(el('dialog', { class: 'dialog default-voice', 'aria-label': t`克隆音色` }))
+    const dialog = cloneVoiceDialog
+    if (dialog.open) return
+
+    const option = (value, text, selected) => el('option', { value, text, selected: value === selected })
+    const isSourceReady = id => {
+      if (id === 'gemini') return Boolean(form?.elements?.geminiTtsProvider?.value || state.settings?.geminiTtsProvider || sources?.gemini?.configured)
+      return Boolean(form?.elements?.[`${id}Key`]?.value?.trim() || voiceKeys?.[id]?.hasKey || sources?.[id]?.configured)
+    }
+    const initialSource = CLONE_SOURCES.some(([id]) => id === defaultSource)
+      ? defaultSource
+      : (CLONE_SOURCES.find(([id]) => isSourceReady(id))?.[0] ?? 'minimax')
+
+    const sourceSelect = el('select', { name: 'cloneSource' }, CLONE_SOURCES.map(([id, label]) => option(id, label, initialSource)))
+    const sourceHint = el('p', { class: 'hint' })
+    const nameInput = el('input', { name: 'cloneName', placeholder: t`例如：温柔姐姐 / 角色名`, maxlength: '40' })
+    const voiceIdInput = el('input', { name: 'cloneVoiceId', spellcheck: 'false', value: `voice_${Date.now().toString(36)}`, placeholder: t`仅字母数字和下划线，如 voice_01` })
+    const voiceIdRow = el('label', { class: 'dc-field' }, [
+      el('span', { text: t`音色 ID（MiniMax 必填，须以字母开头）` }),
+      voiceIdInput,
+    ])
+    const refTextInput = el('input', { name: 'cloneRefText', placeholder: t`可选：参考音频里说的话（用于试听或辅助对齐）` })
+    const refTextRow = el('label', { class: 'dc-field' }, [
+      el('span', { text: t`参考文本（可选）` }),
+      refTextInput,
+    ])
+
+    const createAudioSlot = (title, hintText) => {
+      let current = null
+      let objectUrl = ''
+      let recorder = null
+      let stream = null
+      let timer = null
+      let startedAt = 0
+
+      const fileInput = el('input', { type: 'file', accept: 'audio/*', hidden: true })
+      const pickBtn = el('button', { type: 'button', class: 'btn small', text: t`选择音频文件`, onclick: () => fileInput.click() })
+      const recBtn = el('button', { type: 'button', class: 'btn small', text: t`录制人声` })
+      const clearBtn = el('button', { type: 'button', class: 'btn small ghost', text: t`清除`, hidden: true })
+      const status = el('span', { class: 'hint', text: t`支持 wav / mp3 / m4a / ogg / webm，建议 5~30 秒清晰人声` })
+      const preview = el('audio', { controls: true, hidden: true })
+      preview.style.width = '100%'
+      preview.style.marginTop = '6px'
+
+      const cleanupRec = () => {
+        if (timer) {
+          clearInterval(timer)
+          timer = null
+        }
+        stream?.getTracks().forEach(track => track.stop())
+        stream = null
+        recorder = null
+        recBtn.textContent = t`录制人声`
+      }
+
+      const loadBlob = async (blob, label) => {
+        status.classList.remove('warn')
+        status.textContent = t`正在处理音频…`
+        const prepared = await prepareCloneAudio(blob)
+        current = prepared
+        if (objectUrl) URL.revokeObjectURL(objectUrl)
+        objectUrl = URL.createObjectURL(blob)
+        preview.src = objectUrl
+        preview.hidden = false
+        clearBtn.hidden = false
+        const dur = prepared.duration ? t` · ${prepared.duration.toFixed(1)}s` : ''
+        status.textContent = `${label}${dur}`
+        syncSubmit()
+      }
+
+      fileInput.onchange = () => {
+        const chosen = fileInput.files?.[0]
+        fileInput.value = ''
+        if (!chosen) return
+        loadBlob(chosen, chosen.name).catch(err => {
+          status.classList.add('warn')
+          status.textContent = err.message || t`读取音频失败`
+        })
+      }
+
+      clearBtn.onclick = () => {
+        current = null
+        if (objectUrl) {
+          URL.revokeObjectURL(objectUrl)
+          objectUrl = ''
+        }
+        preview.hidden = true
+        preview.removeAttribute('src')
+        clearBtn.hidden = true
+        status.classList.remove('warn')
+        status.textContent = t`支持 wav / mp3 / m4a / ogg / webm，建议 5~30 秒清晰人声`
+        syncSubmit()
+      }
+
+      recBtn.onclick = async () => {
+        if (recorder && recorder.state === 'recording') {
+          recorder.stop()
+          return
+        }
+        if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+          status.classList.add('warn')
+          status.textContent = t`当前环境不支持麦克风录音（需要 https 或本机地址），请直接上传音频文件`
+          return
+        }
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+          const chunks = []
+          recorder = new MediaRecorder(stream)
+          recorder.ondataavailable = event => {
+            if (event.data?.size) chunks.push(event.data)
+          }
+          recorder.onstop = () => {
+            const mime = recorder?.mimeType || 'audio/webm'
+            cleanupRec()
+            if (chunks.length) {
+              loadBlob(new Blob(chunks, { type: mime }), t`麦克风录音`).catch(err => {
+                status.classList.add('warn')
+                status.textContent = err.message || t`处理录音失败`
+              })
+            }
+          }
+          startedAt = Date.now()
+          recBtn.textContent = t`停止录音 (0s)`
+          timer = setInterval(() => {
+            const sec = Math.floor((Date.now() - startedAt) / 1000)
+            recBtn.textContent = t`停止录音 (${sec}s)`
+          }, 500)
+          recorder.start()
+        } catch (err) {
+          cleanupRec()
+          status.classList.add('warn')
+          status.textContent = err.message || t`无法打开麦克风`
+        }
+      }
+
+      const box = el('div', { class: 'dc-field' }, [
+        el('span', { text: title }),
+        hintText ? el('p', { class: 'hint', text: hintText }) : null,
+        el('div', { class: 'row voice-actions' }, [pickBtn, recBtn, clearBtn, fileInput]),
+        status,
+        preview,
+      ].filter(Boolean))
+
+      return {
+        box,
+        getAudio: () => current,
+        cleanup: () => {
+          cleanupRec()
+          if (objectUrl) {
+            URL.revokeObjectURL(objectUrl)
+            objectUrl = ''
+          }
+        },
+      }
+    }
+
+    const mainSlot = createAudioSlot(t`参考人声（5~30 秒清晰干声，无背景音乐）`)
+    const consentSlot = createAudioSlot(
+      t`本人同意声明音频（Gemini 必填）`,
+      t`Gemini 音色复刻要求同时提供一段用同一声音朗读同意声明的音频（例如："I consent to my voice being cloned for synthetic speech."）。`,
+    )
+
+    const cancelBtn = el('button', { type: 'button', class: 'btn ghost', text: t`取消`, onclick: () => dialog.close() })
+    const submitBtn = el('button', { type: 'submit', class: 'btn primary', text: t`开始克隆` })
+    const errHint = el('p', { class: 'hint warn', hidden: true })
+
+    function syncSubmit() {
+      const src = sourceSelect.value
+      const hasMain = Boolean(mainSlot.getAudio())
+      const hasConsent = src !== 'gemini' || Boolean(consentSlot.getAudio())
+      submitBtn.disabled = !nameInput.value.trim() || !hasMain || !hasConsent
+    }
+
+    function syncSource() {
+      const src = sourceSelect.value
+      const ready = isSourceReady(src)
+      sourceHint.classList.toggle('warn', !ready)
+      sourceHint.textContent = ready
+        ? t`将把音频上传到该平台并自动把克隆出的音色写入音色列表。`
+        : src === 'gemini'
+          ? t`还没选 Gemini 供应商：请先在「朗读来源 → Gemini 朗读」里选好供应商。`
+          : t`还没填该平台的 API Key：请先在「朗读来源」里填好密钥。`
+      voiceIdRow.hidden = src !== 'minimax'
+      refTextRow.hidden = src === 'elevenlabs' || src === 'gemini'
+      consentSlot.box.hidden = src !== 'gemini'
+      syncSubmit()
+    }
+
+    sourceSelect.addEventListener('change', syncSource)
+    nameInput.addEventListener('input', syncSubmit)
+
+    const box = el('form', { class: 'dc-form' }, [
+      el('h3', { text: t`上传/录制音频克隆音色` }),
+      el('p', { class: 'hint', text: t`直接在网页上传或录制一段人声，一键克隆到所选平台，无需去控制台手动操作。` }),
+      el('label', { class: 'dc-field' }, [el('span', { text: t`目标平台` }), sourceSelect]),
+      sourceHint,
+      el('label', { class: 'dc-field' }, [el('span', { text: t`音色名称` }), nameInput]),
+      voiceIdRow,
+      refTextRow,
+      mainSlot.box,
+      consentSlot.box,
+      errHint,
+      el('div', { class: 'row end' }, [el('span', { class: 'grow' }), cancelBtn, submitBtn]),
+    ])
+
+    box.addEventListener('submit', async event => {
+      event.preventDefault()
+      errHint.hidden = true
+      const src = sourceSelect.value
+      const name = nameInput.value.trim()
+      const main = mainSlot.getAudio()
+      const consent = consentSlot.getAudio()
+      if (!name || !main || (src === 'gemini' && !consent)) return
+
+      submitBtn.disabled = true
+      submitBtn.textContent = t`正在克隆（可能需要几秒）…`
+      try {
+        const draft = form ? voiceDraft(form) : {}
+        const result = await api('/api/media/voices/clone', {
+          method: 'POST',
+          body: {
+            source: src,
+            name,
+            voiceId: src === 'minimax' ? voiceIdInput.value.trim() : '',
+            refText: refTextInput.value.trim(),
+            audio: main.base64,
+            audioType: main.type,
+            consentAudio: consent?.base64 || '',
+            consentType: consent?.type || 'audio/wav',
+            ...draft,
+          },
+        })
+
+        const voicesField = src === 'gemini' ? 'geminiTtsVoices' : `${src}Voices`
+        const line = result.voice?.name ? `${result.voice.id} ${result.voice.name}` : result.voice?.id
+        const existingText = form?.elements?.[voicesField]?.value ?? voiceListText(state.settings?.[voicesField])
+        const nextText = [existingText.trim(), line].filter(Boolean).join('\n')
+        if (form?.elements?.[voicesField]) form.elements[voicesField].value = nextText
+        const saved = await api('/api/media/settings', { method: 'PUT', body: { [voicesField]: nextText } })
+        if (saved?.media) {
+          state.settings = saved.media
+          announceSettings()
+        }
+        toast(t`音色「${result.voice?.name || name}」克隆成功，已添加到列表`, 6000)
+        dialog.close()
+        if ($('media-dialog').open) await openSettings()
+      } catch (error) {
+        errHint.hidden = false
+        errHint.textContent = error.message || t`克隆失败`
+      } finally {
+        submitBtn.textContent = t`开始克隆`
+        syncSubmit()
+      }
+    })
+
+    dialog.replaceChildren(box)
+    dialog.addEventListener('close', () => {
+      mainSlot.cleanup()
+      consentSlot.cleanup()
+    }, { once: true })
+    syncSource()
+    dialog.showModal()
   }
 
   // ─── 默认对白音色: what a card with no dialogue voice reads in ─────────
@@ -3638,10 +5449,10 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
   async function pullAccounts(sources, stillWanted) {
     const problems = []
     const lists = {}
-    await Promise.all(sources.filter(source => ACCOUNT_SOURCES.includes(source.id) && source.configured).map(async source => {
+    await Promise.all(sources.filter(source => ACCOUNT_SOURCES.includes(source.id) && source.configured && !['vertex','deepgram','qianwenPlan'].includes(source.id)).map(async source => {
       try {
         const { voices, changed } = await api('/api/media/voices/account', { method: 'POST', body: { source: source.id } })
-        if (changed) lists[`${source.id}Voices`] = voiceListText(voices)
+        if (changed) lists[voicesFieldOf(source.id)] = voices
       } catch (error) {
         problems.push(t`${source.label} 的账户音色没读到：${error.message}`)
       }
@@ -3722,7 +5533,7 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
       }
       answer = 'no'
       const picker = voicePickerFrom(choices, { name: 'pick', value: state.settings?.defaultVoice || newest || first(choices.groups), empty: t`选一个音色`, form: heard })
-      const select = picker.querySelector('select')
+      const select = picker.querySelector('input[name=pick]')
       const go = button(t`设为默认`, null, 'btn primary')
       const follow = () => { go.disabled = !select.value }
       select.addEventListener('change', follow)
@@ -3734,7 +5545,7 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
           state.settings = media
           answer = 'set'
           dialog.close()
-          toast(t`默认对白音色：${select.selectedOptions[0]?.text ?? ''}`)
+          toast(t`默认对白音色：${findVoiceInTree(choices.tree, select.value)?.v.label ?? select.value}`)
         } finally {
           follow()
         }
@@ -3770,7 +5581,17 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
   /** The voice settings and typed keys as the form shows them, for 试听 and saving. */
   function voiceDraft(form) {
     const value = name => form.elements[name]?.value ?? ''
-    const media = Object.fromEntries(VOICE_FIELDS.filter(name => form.elements[name]).map(name => [name, value(name)]))
+    const media = {}
+    for (const name of VOICE_FIELDS) {
+      const input = form.elements[name]
+      if (!input) continue
+      if (name.endsWith('CatalogModels')) {
+        if (input.value !== input.defaultValue || input.catalogChanged) media[name] = JSON.parse(input.value || '[]')
+      } else if (name.endsWith('Voices') && input.type === 'hidden') {
+        if (input.catalogRows && input.value === input.catalogText) media[name] = input.catalogRows
+        else if (input.value !== input.originalText) media[name] = input.value
+      } else media[name] = input.value
+    }
     const keys = Object.fromEntries(VOICE_SOURCES.filter(id => value(`${id}Key`).trim()).map(id => [id, value(`${id}Key`).trim()]))
     return { media, keys }
   }
@@ -3817,12 +5638,47 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
       el('p', { class: 'hint', text: t`模型留空时按供应商选：硅基流动 FunAudioLLM/SenseVoiceSmall（免费），Groq whisper-large-v3-turbo，OpenAI gpt-4o-mini-transcribe，其余 whisper-1。只有对话接口的供应商（DeepSeek、Anthropic 等）转不了。` }),
       providerWhere,
     ])
+    const localUrlInput = el('input', { name: 'sttUrl', value: media.sttUrl, spellcheck: 'false', placeholder: 'http://127.0.0.1:8000/v1' })
+    const localModelInput = el('input', { name: 'sttLocalModel', value: media.sttLocalModel, spellcheck: 'false', placeholder: t`服务要求时才填` })
+    const localStatus = el('span', { class: 'hint', text: t`正在检查本机服务…` })
+    const localStartBtn = el('button', { type: 'button', class: 'btn small', text: t`一键启动本机服务`, hidden: true })
+    const refreshLocalStatus = async () => {
+      try {
+        const s = await api(`/api/media/stt/local-status?url=${encodeURIComponent(localUrlInput.value.trim())}`)
+        if (s.running) {
+          localStatus.textContent = s.model ? t`本机服务运行中（${s.model}）` : t`本机服务运行中`
+          localStartBtn.hidden = true
+        } else if (s.available) {
+          localStatus.textContent = t`本机服务未启动（首次语音识别时也会自动拉起）`
+          localStartBtn.hidden = false
+        } else {
+          localStatus.textContent = ''
+          localStartBtn.hidden = true
+        }
+      } catch {
+        localStatus.textContent = ''
+        localStartBtn.hidden = true
+      }
+    }
+    localStartBtn.onclick = guard(async () => {
+      localStartBtn.disabled = true
+      localStatus.textContent = t`正在启动本机服务…`
+      try {
+        await api('/api/media/stt/local-start', { method: 'POST', body: { url: localUrlInput.value.trim() } })
+        toast(t`本机语音识别服务已就绪`)
+        await refreshLocalStatus()
+      } finally {
+        localStartBtn.disabled = false
+      }
+    })
+    refreshLocalStatus()
     const localBox = el('div', {}, [
       serviceLinks('stt:local', t`在这台电脑或局域网里跑 whisper，不用密钥：`),
       el('div', { class: 'grid' }, [
-        field(t`服务地址`, el('input', { name: 'sttUrl', value: media.sttUrl, spellcheck: 'false', placeholder: 'http://127.0.0.1:8000/v1' })),
-        field(t`模型`, el('input', { name: 'sttLocalModel', value: media.sttLocalModel, spellcheck: 'false', placeholder: t`服务要求时才填` })),
+        field(t`服务地址`, localUrlInput),
+        field(t`模型`, comboBox(el, { input: localModelInput, options: () => ['small', 'large-v3-turbo'] }).box),
       ]),
+      el('div', { class: 'select-with-action', style: 'margin: 6px 0' }, [localStartBtn, localStatus]),
       el('p', { class: 'hint', text: t`OpenAI 兼容的服务（speaches、LocalAI 等）填到 /v1，speaches 要填模型，例如 Systran/faster-whisper-small；whisper.cpp 的 server 填到 /inference。录音只发到这个地址，不经过云端；在手机上用时填电脑的局域网地址。` }),
     ])
     const browserBox = el('div', {}, [
@@ -3835,13 +5691,13 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
       el('p', { class: 'hint', text: t`录音不经过酒馆的服务端，由浏览器直接发给它自己的识别服务：Chrome 发给 Google，Edge 发给微软，Safari 发给苹果。` }),
       el('p', { class: 'hint', text: t`用不了浏览器识别的地方（手机应用、用 http 链接打开的手机浏览器）改用下面选的供应商转写；不选的话，那里点麦克风会先请你选。` }),
     ])
-    const language = field(t`说的语言`, el('select', { name: 'sttLanguage' }, [
+    const language = field(t`听写语言`, el('select', { name: 'sttLanguage' }, [
       option('', t`自动识别`, media.sttLanguage),
       option('zh', t`中文`, media.sttLanguage),
       option('en', 'English', media.sttLanguage),
       option('ja', '日本語', media.sttLanguage), // i18n-ignore: each language by its own name
       option('ko', '한국어', media.sttLanguage),
-    ]), t`选了语言转得更准、更快；whisper 自动识别时有时会把中文写成繁体。`)
+    ]), t`选择麦克风录音转成文字时使用的语言。`)
 
     // 试一试: one take with the form as it is (not saved yet), its text shown here.
     const heard = el('span', { class: 'hint stt-heard' })
@@ -3984,15 +5840,16 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
    * 试听: one sample sentence in a voice (a card's pick) or a source's first
    * voice, with the form's unsaved settings. Browser voices are spoken here.
    */
-  const previewVoice = guard(async (button, { voice = '', source = '', form, silent = false, gain = 1 }) => {
+  const previewVoice = guard(async (button, { voice = '', source = '', form, silent = false, gain = 1, language = '' }) => {
     stopPreview()
+    const sample = language === 'ja' ? zh`こんにちは。今日はどんなお話をしましょうか。` : language === 'en' ? 'Hello. What story shall we tell today?' : PREVIEW_LINE
     const draft = voiceDraft(form)
     const hereVoice = voice.startsWith(BROWSER) || (!voice && !source && !form.elements.ttsUrl?.value.trim())
     if (!voice && !source && silent) throw new Error(t`旁白没选音色：不读旁白`)
     if (hereVoice) {
       if (!speech) throw new Error(t`这个浏览器不能朗读`)
       await loadBrowserVoices()
-      const utterance = new SpeechSynthesisUtterance(PREVIEW_LINE)
+      const utterance = new SpeechSynthesisUtterance(sample)
       const picked = browserVoice(voice)
       utterance.lang = picked?.lang ?? 'zh-CN'
       if (picked) utterance.voice = picked
@@ -4007,7 +5864,7 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
       const res = await fetch('/api/media/voices/preview', {
         method: 'POST',
         headers: { 'content-type': 'application/json', 'x-agent-tavern': '1' },
-        body: JSON.stringify({ voice, source, text: PREVIEW_LINE, ...draft }),
+        body: JSON.stringify({ voice, source, text: sample, ...draft }),
       })
       if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || t`试听失败（${res.status}）`)
       const url = await levelledUrl(await res.blob(), gain)
@@ -4076,6 +5933,9 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
         ...(form.elements.comfyMode ? Object.fromEntries(['comfyMode', 'comfyTemplate', 'comfyModel', 'comfyClip', 'comfyClip2', 'comfyClipType', 'comfyVae', 'comfySampler', 'comfyScheduler'].map(name => [name, value(name)])) : {}),
         ...(form.elements.comfySteps ? { comfySteps: Number(value('comfySteps') || 24), comfyCfg: Number(value('comfyCfg') || 0) } : {}),
         ...(form.elements.comfyNegative ? { comfyNegative: value('comfyNegative') } : {}),
+        qwenImageProvider: value('qwenImageProvider'),
+        qwenImageModel: value('qwenImageModel'),
+        qwenReference: checked('qwenReference'),
         geminiImageProvider: value('geminiImageProvider'),
         geminiImageModel: value('geminiImageModel'),
         geminiReference: checked('geminiReference'),
@@ -4107,9 +5967,14 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
         ttsUrl: value('ttsUrl'),
         ...draftVoices,
         ...(form.elements.defaultVoice ? { defaultVoice: value('defaultVoice') } : {}),
+        ...(form.elements.npcVoices ? { npcVoices: JSON.parse(value('npcVoices') || '[]') } : {}),
         ...Object.fromEntries(Object.entries(keys).map(([id, key]) => [`${id}Key`, key])),
         autoRead: checked('autoRead'),
         ...sttDraft(form),
+        voiceConversationMode: value('voiceConversationMode') === 'realtime' ? 'realtime' : 'cascade',
+        realtimeProvider: value('realtimeProvider'),
+        realtimeModel: value('realtimeModel').trim(),
+        realtimeVoice: value('realtimeVoice').trim(),
       },
     })
     for (const id of VOICE_SOURCES) if (form.elements[`${id}Key`]) form.elements[`${id}Key`].value = ''
@@ -4137,7 +6002,7 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
     if (hasCard && cardId) {
       const saved = await api(`/api/cards/${cardId}/media`, {
         method: 'PUT',
-        body: { voice: value('voice'), narratorVoice: value('narratorVoice'), style: value('style'), styleNegative: value('styleNegative'), promptRules: value('cardPromptRules'), loras: readLoras(form), roster: collectRoster(form) },
+        body: { voice: value('voice'), narratorVoice: value('narratorVoice'), ...(form.elements.cardNpcVoices ? { npcVoices: form.elements.cardNpcVoices.value === 'null' ? null : JSON.parse(form.elements.cardNpcVoices.value || '[]') } : {}), style: value('style'), styleNegative: value('styleNegative'), promptRules: value('cardPromptRules'), loras: readLoras(form), roster: collectRoster(form) },
       })
       // Another card's settings (its ⋯) change nothing in the chat that is open.
       if (cardId === state.cardId) {
@@ -4175,5 +6040,79 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
     if (player.audio) player.audio.volume = value
   }
 
-  return { voiceVolume, setVoiceVolume, settings: () => state.settings, pictureWork, pictureFailure: nodeId => state.failures.get(nodeId)?.message ?? '', drawMoment, redraw, editPrompt, keepCg, openLibrary, toolsFor: mediaTools, menuFor, hasWardrobe, openWear, gallery, placePictures, openSettings, viewPicture, setCard, afterTurn, flags, readBeat, fillQuick, stopReading: () => player.stop(), toggleReading: () => player.toggle() }
+  async function setAutoFlag(key, on) {
+    if (key !== 'autoRead' && key !== 'autoImage') return
+    const view = await api('/api/media/settings', { method: 'PUT', body: { [key]: Boolean(on) } })
+    state.settings = view.media
+    state.ownBackends = view.ownBackends ?? state.ownBackends
+    announceSettings()
+    return state.settings
+  }
+
+  /**
+   * Standalone 3-level voice picker (cloud + browser + local bridge + preview)
+   * reusable outside media/settings dialogs (e.g. Actor Workbench).
+   */
+  async function createVoicePicker({ value = '', empty = t`跟随故事音色`, onChange = null, getLanguage = null } = {}) {
+    const [voiceInfo, browserVoices, providers, mediaView] = await Promise.all([
+      api('/api/media/voices').catch(() => state.voiceInfo ?? { sources: [] }),
+      loadBrowserVoices(),
+      api('/api/providers').then(info => info.providers, () => []),
+      state.settings ? Promise.resolve(null) : api('/api/media/settings').catch(() => null),
+    ])
+    if (voiceInfo) state.voiceInfo = voiceInfo
+    if (mediaView?.media) {
+      state.settings = mediaView.media
+      state.ownBackends = mediaView.ownBackends ?? state.ownBackends
+    }
+    const media = state.settings ?? {}
+    const choices = voiceChoices({ voiceInfo, browserVoices, media, providers })
+    const form = el('form', {}, [el('input', { type: 'hidden', name: 'ttsUrl', value: media.ttsUrl ?? '' })])
+    return voicePickerFrom(choices, {
+      name: 'voice',
+      value,
+      empty,
+      form,
+      fallback: media.defaultVoice,
+      onChange, getLanguage,
+    })
+  }
+
+  function castVoiceName(ref) {
+    if (!ref) return ''
+    const bare = stripVoiceModel(ref)
+    const prefix = bare.split(':')[0]
+    const legacy = state.voiceInfo?.sources?.find(s => s.id === 'qwen-bailian')?.voices?.find(v => v.legacyRef === ref)
+    if (legacy) return voiceDisplayName(legacy)
+    const source = state.voiceInfo?.sources?.find(s => s.id === prefix || s.legacyPrefix === prefix)
+    const canonical = source ? source.id + bare.slice(prefix.length) : bare
+    const item = source?.voices?.find(v => stripVoiceModel(v.ref) === canonical)
+    return item ? voiceDisplayName(item) : bare.split(':').slice(1).join(':') || bare
+  }
+
+  function defaultCastingLanguage(inChat) {
+    const plan = getReadingLanguages?.() || {}
+    return pickLanguage(inChat && plan.reading, inChat && plan.dialogue, plan.writing, locale)
+  }
+
+  function previewCastVoice(button, ref, language) {
+    const form = el('form', {}, [el('input', { type: 'hidden', name: 'ttsUrl', value: state.settings?.ttsUrl || '' })])
+    return previewVoice(button, { voice: ref || state.settings?.defaultVoice || '', form, language })
+  }
+
+  function createAiVoiceControl(options) {
+    return aiVoiceControl({
+      el, stream, toast, findVoice: findVoiceInTree,
+      defaultLanguage: () => defaultCastingLanguage(Boolean(options.chatId)),
+      defaultVoice: () => state.settings?.defaultVoice || '',
+      loadChoices: async () => {
+        if (options.choices) return options.choices
+        if (!state.settings) await loadSettings()
+        state.voiceInfo = state.voiceInfo || await api('/api/media/voices')
+        return voiceChoices({ voiceInfo: state.voiceInfo, media: state.settings })
+      },
+    }, options)
+  }
+
+  return { voiceVolume, setVoiceVolume, setAutoFlag, createVoicePicker, createAiVoiceControl, castVoiceName, previewCastVoice, voiceSources: () => state.voiceInfo?.sources ?? [], settings: () => state.settings, pictureWork, pictureFailure: nodeId => state.failures.get(nodeId)?.message ?? '', drawMoment, redraw, editPrompt, keepCg, openLibrary, toolsFor: mediaTools, menuFor, hasWardrobe, openWear, gallery, placePictures, openSettings, viewPicture, setCard, afterTurn, flags, readBeat, readOriginal, replaySlowly, playNarrator, applySettings, fillQuick, stopReading, toggleReading: () => player.toggle(), reading: () => player.reading(), holdReading: () => player.hold() }
 }

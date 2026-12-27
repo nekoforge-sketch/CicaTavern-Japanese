@@ -13,7 +13,7 @@
 import { spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { existsSync, realpathSync } from 'node:fs'
-import { mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import path from 'node:path'
 import { httpError } from './store.mjs'
@@ -60,13 +60,18 @@ const OUTPUT_TAIL = 8000
 export const codexHome = (env = process.env) => env.CODEX_HOME || path.join(homedir(), '.codex')
 
 /** The account's models as Codex last listed them (models_cache.json): [{ id, label }], by Codex's own order. */
-export async function codexModels(home = codexHome()) {
+export async function codexModels(home = codexHome(), includeEfforts = false) {
   try {
     const cache = JSON.parse(await readFile(path.join(home, 'models_cache.json'), 'utf8'))
     return (Array.isArray(cache?.models) ? cache.models : [])
       .filter(m => m && typeof m.slug === 'string' && m.slug && m.visibility !== 'hide')
       .sort((a, b) => (a.priority ?? 99) - (b.priority ?? 99))
-      .map(m => ({ id: m.slug, label: typeof m.display_name === 'string' && m.display_name ? m.display_name : m.slug }))
+      .map(m => ({
+        id: m.slug,
+        label: typeof m.display_name === 'string' && m.display_name ? m.display_name : m.slug,
+        ...(includeEfforts ? { reasoningEfforts: (Array.isArray(m.supported_reasoning_levels) ? m.supported_reasoning_levels : [])
+          .map(level => level?.effort).filter(effort => typeof effort === 'string' && /^[a-z][a-z0-9_-]{0,23}$/.test(effort)) } : {}),
+      }))
   } catch {
     return []
   }
@@ -166,7 +171,7 @@ export function codexError({ output = '', reply = '', model = '', code = null } 
 }
 
 /** End a run and whatever it started (on Windows, Codex runs under a Node wrapper). */
-function killTree(child) {
+export function killTree(child) {
   if (child.exitCode !== null || child.killed) return
   if (process.platform === 'win32') spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }).on('error', () => child.kill())
   else child.kill('SIGTERM')
@@ -234,6 +239,9 @@ export function codexGuide(platform = process.platform) {
  */
 export function createCodexDrawing({ store, proxy = () => null, command = null, home = codexHome(), timeout = TIMEOUT } = {}) {
   const workRoot = path.join(store.dirs.root, 'media', 'codex-work')
+  const windowsWorkRoot = process.platform === 'win32' && process.env.LOCALAPPDATA
+    ? path.join(process.env.LOCALAPPDATA, 'CicaTavern', 'codex-work')
+    : null
   const commandFor = () => command ?? findCodex()
   const signedIn = () => existsSync(path.join(home, 'auth.json'))
 
@@ -260,9 +268,16 @@ export function createCodexDrawing({ store, proxy = () => null, command = null, 
     const chosen = model || defaultModel(await codexModels(home))
     return alone(async () => {
       if (signal?.aborted) throw Object.assign(new Error(msg`已经停下了。`), { name: 'AbortError' })
-      const work = path.join(workRoot, `${Date.now()}-${randomBytes(4).toString('hex')}`)
-      await mkdir(work, { recursive: true })
+      // Use a per-user app directory on Windows, outside the story library.
+      if (windowsWorkRoot) await mkdir(windowsWorkRoot, { recursive: true })
+      const work = windowsWorkRoot
+        ? await mkdtemp(path.join(windowsWorkRoot, 'job-'))
+        : path.join(workRoot, `${Date.now()}-${randomBytes(4).toString('hex')}`)
+      const runtimeDb = path.join(work, 'sqlite')
       try {
+        // Keep this external CLI's runtime database in its writable job directory.
+        // CODEX_HOME still holds the user's existing sign-in and model settings.
+        await mkdir(runtimeDb, { recursive: true })
         const refs = []
         for (const [i, buffer] of references.slice(0, MAX_REFERENCES).entries()) {
           const file = path.join(work, `reference-${i + 1}.${buffer[0] === 0xff ? 'jpg' : 'png'}`)
@@ -270,7 +285,9 @@ export function createCodexDrawing({ store, proxy = () => null, command = null, 
           refs.push(file)
         }
         const last = path.join(work, 'last-message.txt')
-        const args = ['exec', '--skip-git-repo-check', '--ephemeral', '-C', work, '-o', last, ...refs.flatMap(file => ['-i', file]), '-m', chosen, '-']
+        const args = ['exec', '--skip-git-repo-check', '--ephemeral', '-C', work,
+          '-c', `sqlite_home=${JSON.stringify(runtimeDb.split(path.sep).join('/'))}`,
+          '-o', last, ...refs.flatMap(file => ['-i', file]), '-m', chosen, '-']
         const started = Date.now()
         const { code, output } = await runCodex(program, args, { input: codexInstruction(prompt, { size: CODEX_SIZES[shape] ?? CODEX_SIZES.square, references: refs.length }), cwd: work, env: environment(), signal, timeout })
         const reply = await readFile(last, 'utf8').catch(() => '')

@@ -8,6 +8,7 @@ import { randomUUID } from 'node:crypto'
 import { ADDED_PLACES, BASIC_ID, MAX_ADDED, VN_ID, choiceLetter, choicesOf, cleanBasic, cleanBuiltinEdits, cleanVn, isBuiltinPreset } from '../web/shared/basic.js'
 import { httpError } from './store.mjs'
 import { msg } from './i18n.mjs'
+import { hasSceneChoices, sceneChoiceHeading } from './scene-response.mjs'
 import { hiddenBlock } from './forge/bricks.mjs'
 
 export { BASIC_ID, VN_ID }
@@ -55,6 +56,9 @@ export function asksChoices(chat) {
   const builtin = chat?.presetId === '' || isBuiltinPreset(chat?.presetId)
   return builtin && String(chat?.systemPrompt ?? '').includes('<choices>')
 }
+
+// Edited/custom choice formats retain their original required blocks.
+export const conditionalChoices = chat => asksChoices(chat) && hasSceneChoices(chat.systemPrompt)
 
 /**
  * The turn's reminder opens with this on a built-in preset: carry on from where the last reply stopped, the player's
@@ -396,14 +400,14 @@ function formatRules(options) {
   order.push('角色卡要求的其他内容块（如变量更新），照卡里的格式写。')
   if (options.choices !== 'off') {
     order.push([
-      '结尾给出四个「{{user}}」接下来可以做的事：',
+      sceneChoiceHeading,
       '<choices>',
       'A. ……',
       'B. ……',
       'C. ……',
       'D. ……',
       '</choices>',
-      '每项一句话，只写「{{user}}」的行动或台词，不写结果；四项方向各不相同，至少一项出人意料。',
+      '每项一句话，只写「{{user}}」的行动或台词，不写结果；选项贴着当前场景，允许追问、拒绝或继续眼前的事。',
     ].join('\n'))
   }
   return ['回复依次包含：', ...order.map((item, i) => `${i + 1}. ${item}`)].join('\n')
@@ -541,7 +545,7 @@ export function lengthRule({ lengthMin = 0, lengthMax = 0 } = {}, maxTokens = 0)
 
 // 重写选项: a reply's four choices written again, its story left as it is (engine.rewriteChoices).
 const CHOICES_FORMAT = ['<choices>', 'A. ……', 'B. ……', 'C. ……', 'D. ……', '</choices>'].join('\n')
-const choicesRule = user => `每项一句话，只写「${user}」的行动或台词，不写结果；四项方向各不相同，至少一项出人意料。`
+const choicesRule = user => `每项一句话，只写「${user}」的行动或台词，不写结果；贴着眼前的对话或行动。只使用玩家在这一刻确实知道的事。日常选项直接做；有游戏规则、结果不确定且失败有实际代价时，才给对应风险行动标注检定。不要为了凑数编风险或透露后台消息。使用本轮对白的语言。`
 const ONLY_CHOICES = '只输出这一个 <choices>…</choices> 块，不要正文、解释或思考过程，也不要续写剧情。'
 const previousChoices = previous => (previous.length ? `原来的选项是：${previous.join('；')}。这次换一组不一样的。` : '')
 
@@ -549,7 +553,7 @@ const previousChoices = previous => (previous.length ? `原来的选项是：${p
 export function choicesInstruction(user, previous = []) {
   return [
     '（暂停扮演。这一条不是剧情，不要回应剧情，也不要续写。）',
-    `为你上一条回复的结尾重新写行动选项：四个「${user}」接下来可以做的事，格式和平时每轮结尾一样：`,
+    `请为上一条回复的结尾重新写行动选项。给出四个「${user}」接下来可以做的事，格式如下：`,
     CHOICES_FORMAT,
     choicesRule(user),
     previousChoices(previous),

@@ -3,8 +3,10 @@
 // other Host so a DNS-rebinding page cannot drive the API. A phone must present
 // the access token. Mutating requests must carry X-Agent-Tavern (a custom
 // header forces a CORS preflight we never approve).
-import { createHash, createHmac, randomBytes } from 'node:crypto'
+import { createHash, createHmac, randomBytes, randomInt } from 'node:crypto'
+import { once } from 'node:events'
 import { createServer } from 'node:http'
+import { settlementEvidence } from './turn-memory.mjs'
 import { createReadStream, createWriteStream, existsSync } from 'node:fs'
 import { copyFile, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { pipeline } from 'node:stream/promises'
@@ -12,9 +14,20 @@ import { homedir } from 'node:os'
 import path from 'node:path'
 import YAML from 'yaml'
 import { fileURLToPath } from 'node:url'
-import { backfillEntryPositions, cardSummary, keptScriptSwitch, cleanGroup, directCard, exportCard, greetingsOf, importOwnCard, normalizeCard, orderCards, organizeCard, parseCardFile, previousVersion, rawOfPicture, rulebookOf, sillyTavernCard, unwrapWorkspace, writeCardPng } from './cards.mjs'
+import { createOriginalBooks } from './original-books.mjs'
+import { createOriginalSemantic, listLocalEmbeddingModels, testLocalEmbedding } from './original-semantic.mjs'
+import { createOriginalGraph } from './original-graph.mjs'
+import { createOriginalBuild } from './original-build.mjs'
+import { createRelationshipWorldbooks } from './relationship-worldbooks.mjs'
+import { createRelationshipCanon } from './relationship-canon.mjs'
+import { createOriginalOpening } from './original-opening.mjs'
+import { forgedOriginalStart } from './original-forge.mjs'
+import { createRelationshipLinkBuild } from './relationship-link-build.mjs'
+import { originalEntrySource } from './original-visibility.mjs'
+import { originalCanonSnapshot, originalCardId, originalCharacter, originalAt, originalView, originalChange, originalRelationshipAt, originalRelationshipChange, originalRelationshipTarget, saveOriginalExtension, setOriginalAt } from './original-play.mjs'
+import { backfillEntryPositions, cardSummary, keptScriptSwitch, cleanDefaultCast, cleanGroup, directCard, exportCard, greetingsOf, importOwnCard, normalizeCard, orderCards, organizeCard, parseCardFile, previousVersion, rawOfPicture, rulebookOf, sillyTavernCard, unwrapWorkspace, writeCardPng } from './cards.mjs'
 import { memoryWorldFile } from './memory.mjs'
-import { chatRegexes, notePluginWrite, onPluginWriters, useWorkshopPlugins, useWorkshopRegex, workshopWriter, chatSummary, chatView as viewOfChat, childrenOf, createChat, deleteMessage, selectNode, activePath, rebuildPrompt, restoreFolded, rollbackTo, hideRound, memoryView, saveMemory, editCompaction, dropCompaction, exportStory, importStory, importSillyTavern, exportSillyTavern, forkChat, mountChange, switchOpening, booksForCard, playerOf, chatPicks, newChatPicks, switchPicks } from './chats.mjs'
+import { chatRegexes, notePluginWrite, onPluginWriters, useWorkshopPlugins, useWorkshopRegex, workshopWriter, chatSummary, chatView as viewOfChat, childrenOf, createActorChat, createActorGroupChat, createChat, deleteMessage, selectNode, activePath, rebuildPrompt, restoreFolded, rollbackTo, hideRound, memoryView, saveMemory, editCompaction, dropCompaction, exportStory, importStory, importSillyTavern, exportSillyTavern, forkChat, mountChange, switchOpening, booksForCard, playerPersonaFor, chatPicks, newChatPicks, switchPicks, pruneCastTransitions } from './chats.mjs'
 import { onSchemaProblem } from './schema.mjs'
 import { cardScriptsFor, onCardScriptProblem } from './card-scripts.mjs'
 import { dropInjections, injectPrompts, uninjectPrompts } from './injections.mjs'
@@ -23,6 +36,7 @@ import { compareVersions } from './update/release.mjs'
 import { cleanHideKeep } from '../web/shared/hide-floors.js'
 import { createSync } from './sync/index.mjs'
 import { TAVERN_EVENTS } from '../web/shared/th-api.js'
+import { modelEffortRef } from '../web/shared/model-efforts.js'
 import { bookByName, bookNames, chatBooks, createChatBook, fieldChange, parseUpdates, setFrameVars, thEntry, withChatChanges, writeChatBook } from './frames.mjs'
 import { editPreset, exportPreset, importOwnPreset, normalizePreset, presetDetail, presetSummary } from './presets.mjs'
 import { applyThPreset, presetPermissions, presetScriptsOf, scriptsAsSwitched, thPreset, withPresetScripts } from './preset-scripts.mjs'
@@ -39,14 +53,22 @@ import { createProxy, proxyOverride } from './proxy.mjs'
 import { createEngine } from './engine.mjs'
 import { waitsForRest } from './reply-end.mjs'
 import { createRulebooks } from './game.mjs'
+import { isCoC, newCoC, resourcesAt } from './coc7.mjs'
+import { storyTurns } from './recap.mjs'
+import { COC7, normalizeCocInput } from '../web/shared/game/coc7.js'
+import { rankNow, rulesOn, sheetOf, sheetOnPath } from '../web/shared/game/sheet.js'
 import { createMusic } from './music.mjs'
-import { APIS, CHAT_THINKING, draftProvider, exportProviders, importProviders, isProviderRef, listRemoteModelDetails, mergeDshProviders, normalizeProvider, providersFromDsh, providerChoices, providerError, publicProvider, refLabel } from './providers.mjs'
+import { APIS, CHAT_THINKING, complete, draftProvider, exportProviders, importProviders, isProviderRef, listRemoteModelDetails, mergeDshProviders, normalizeProvider, providersFromDsh, providerChoices, providerError, publicProvider, refLabel, textProviders } from './providers.mjs'
 import { initTemplates, templateSyntaxError } from './template.mjs'
 import { canonicalModel } from './models.mjs'
 import { createLedger } from './usage.mjs'
 import { cleanCardMedia, createMedia, drawChoiceOf } from './media.mjs'
 import { crcOf, zipParts } from './update/zip.mjs'
+import { createRealtimeVoice } from './voice/realtime.mjs'
+import { ensureLocalAsr, localAsrStatus } from './voice/local-asr.mjs'
 import { createCodexDrawing } from './codex-drawing.mjs'
+import { createAntigravityDrawing } from './antigravity-drawing.mjs'
+import { createLocalText } from './local-text.mjs'
 import { createAppearance, imageKind } from './appearance.mjs'
 import { createPalettes } from './palettes.mjs'
 import { createLooks } from './looks.mjs'
@@ -82,6 +104,7 @@ import { anchorOf, changeGuide } from './guide-text.mjs'
 import { changePlot, chatPlot, refreshPlot } from './plot.mjs'
 import { readEndings } from './plot-endings.mjs'
 import { cleanPlots } from '../web/shared/plot.js'
+import { cleanReplyPace } from './reply-pace.mjs'
 import { qrSvg } from './qr.mjs'
 import { lostPaths, setStatePath } from './state.mjs'
 import { ensureBook } from './forge/edit.mjs'
@@ -97,7 +120,9 @@ const pageScripts = list => (Array.isArray(list) ? withoutMarks(list) : list)
 const pageBody = body => (body && Array.isArray(body.scripts) ? { ...body, scripts: withoutMarks(body.scripts) } : body ?? {})
 import { skillsNamed } from '../web/shared/game/sheet.js'
 import { chatPackage, importChatPackage, savePackagePicture } from './transfer.mjs'
-import { createStore, defaultDataRoot, httpError, newId, PRIVACY_NOTICE, readJsonFile, writeJson } from './store.mjs'
+import { createLocks, createStore, defaultDataRoot, httpError, newId, PRIVACY_NOTICE, readJsonFile, writeJson } from './store.mjs'
+import { createLearning } from './learning.mjs'
+import { createLearningPreferences } from './learning-preferences.mjs'
 import { contextInfo } from './context.mjs'
 import { currentLanguage, localize, msg, pageIn, requestLanguage, withLanguage } from './i18n.mjs'
 import { createUpdater } from './update/index.mjs'
@@ -122,6 +147,9 @@ import { addEntries, AT_DEPTH, bookCounts, depthOf, editBook, editBookInfo, empt
 import { replaceMacros } from './prompt.mjs'
 import { accessCookie, hostAllowed, isLoopback, lanAddresses, loginPage, signedIn, tokensEqual } from './access.mjs'
 import { createDiagnostics } from './diagnostics.mjs'
+import { createButler } from './butler.mjs'
+import { createCardCast } from './card-cast.mjs'
+import { applySaveNpcs, applySavePc, detectAppearingCharacters, npcParticipantsFor, previewSaveNpcs, previewSavePc, rememberNpcParticipant } from './chat-cast-save.mjs'
 import { createFrameStorage } from './frame-storage.mjs'
 import { AVATAR_BYTES, avatarKind, createAvatarCache } from './workshop/avatars.mjs'
 import { relayRequest } from './relay.mjs'
@@ -141,6 +169,16 @@ const subscriptionBackend = existsSync(path.join(path.dirname(fileURLToPath(impo
 const KIND_OF = { personas: 'persona', styles: 'style' }
 
 const STATIC = {
+  '/learning/index.js': ['learning/index.js', 'text/javascript; charset=utf-8'],
+  '/learning/assistant.js': ['learning/assistant.js', 'text/javascript; charset=utf-8'],
+  '/learning/hub.js': ['learning/hub.js', 'text/javascript; charset=utf-8'],
+  '/learning/dictionary-panel.js': ['learning/dictionary-panel.js', 'text/javascript; charset=utf-8'],
+  '/learning/selection.js': ['learning/selection.js', 'text/javascript; charset=utf-8'],
+  '/learning/subtitles.js': ['learning/subtitles.js', 'text/javascript; charset=utf-8'],
+  '/learning/pronunciation.js': ['learning/pronunciation.js', 'text/javascript; charset=utf-8'],
+  '/learning/japanese-worker.js': ['learning/japanese-worker.js', 'text/javascript; charset=utf-8'],
+  '/learning/deinflect.js': ['learning/deinflect.js', 'text/javascript; charset=utf-8'],
+  '/learning/assets/kuromoji/kuromoji.js': ['learning/assets/kuromoji/kuromoji.js', 'text/javascript; charset=utf-8'],
   '/': ['index.html', 'text/html; charset=utf-8'],
   '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
   '/style.css': ['style.css', 'text/css; charset=utf-8'],
@@ -163,9 +201,14 @@ const STATIC = {
   '/usage.js': ['usage.js', 'text/javascript; charset=utf-8'],
   '/presets.js': ['presets.js', 'text/javascript; charset=utf-8'],
   '/providers.js': ['providers.js', 'text/javascript; charset=utf-8'],
+  '/minimax-voice-filters.js': ['minimax-voice-filters.js', 'text/javascript; charset=utf-8'],
+  '/ai-voice-pick.js': ['ai-voice-pick.js', 'text/javascript; charset=utf-8'],
+  '/model-picker.js': ['model-picker.js', 'text/javascript; charset=utf-8'],
+  '/reply-pace.js': ['reply-pace.js', 'text/javascript; charset=utf-8'],
   '/media.js': ['media.js', 'text/javascript; charset=utf-8'],
   '/history.js': ['history.js', 'text/javascript; charset=utf-8'],
   '/menu.js': ['menu.js', 'text/javascript; charset=utf-8'],
+  '/original-books.js': ['original-books.js', 'text/javascript; charset=utf-8'],
   '/select-sheet.js': ['select-sheet.js', 'text/javascript; charset=utf-8'],
   '/forge.js': ['forge.js', 'text/javascript; charset=utf-8'],
   '/update.js': ['update.js', 'text/javascript; charset=utf-8'],
@@ -188,6 +231,7 @@ const STATIC = {
   '/i18n/en.js': ['i18n/en.js', 'text/javascript; charset=utf-8'],
   '/i18n/zh-hant.js': ['i18n/zh-hant.js', 'text/javascript; charset=utf-8'],
   '/shared/i18n.js': ['shared/i18n.js', 'text/javascript; charset=utf-8'],
+  '/shared/model-efforts.js': ['shared/model-efforts.js', 'text/javascript; charset=utf-8'],
   '/shared/look.js': ['shared/look.js', 'text/javascript; charset=utf-8'],
   '/shared/stickers.js': ['shared/stickers.js', 'text/javascript; charset=utf-8'],
   '/shared/group.js': ['shared/group.js', 'text/javascript; charset=utf-8'],
@@ -211,11 +255,14 @@ const STATIC = {
   '/novel-vn.js': ['novel-vn.js', 'text/javascript; charset=utf-8'],
   '/shared/epub.js': ['shared/epub.js', 'text/javascript; charset=utf-8'],
   '/card-edit.js': ['card-edit.js', 'text/javascript; charset=utf-8'],
+  '/creation-dialog.js': ['creation-dialog.js', 'text/javascript; charset=utf-8'],
   '/card-check.js': ['card-check.js', 'text/javascript; charset=utf-8'],
+  '/cast-organize.js': ['cast-organize.js', 'text/javascript; charset=utf-8'],
   '/trial.js': ['trial.js', 'text/javascript; charset=utf-8'],
   '/talk.js': ['talk.js', 'text/javascript; charset=utf-8'],
   '/talk-dialog.js': ['talk-dialog.js', 'text/javascript; charset=utf-8'],
   '/shared/card-edit.js': ['shared/card-edit.js', 'text/javascript; charset=utf-8'],
+  '/shared/creation.js': ['shared/creation.js', 'text/javascript; charset=utf-8'],
   '/draw-choice.js': ['draw-choice.js', 'text/javascript; charset=utf-8'],
   '/card-permissions.js': ['card-permissions.js', 'text/javascript; charset=utf-8'],
   '/shared/frame-permissions.js': ['shared/frame-permissions.js', 'text/javascript; charset=utf-8'],
@@ -225,16 +272,22 @@ const STATIC = {
   '/shared/draw.js': ['shared/draw.js', 'text/javascript; charset=utf-8'],
   '/vn.js': ['vn.js', 'text/javascript; charset=utf-8'],
   '/shared/vn.js': ['shared/vn.js', 'text/javascript; charset=utf-8'],
+  '/shared/voice-repeat.js': ['shared/voice-repeat.js', 'text/javascript; charset=utf-8'],
+  '/shared/voice-narration.js': ['shared/voice-narration.js', 'text/javascript; charset=utf-8'],
   '/shared/art-styles.js': ['shared/art-styles.js', 'text/javascript; charset=utf-8'],
   '/stream-reveal.js': ['stream-reveal.js', 'text/javascript; charset=utf-8'],
   '/card-scripts.js': ['card-scripts.js', 'text/javascript; charset=utf-8'],
   '/shared/th-api.js': ['shared/th-api.js', 'text/javascript; charset=utf-8'],
   '/shared/reveal.js': ['shared/reveal.js', 'text/javascript; charset=utf-8'],
   '/shared/stage.js': ['shared/stage.js', 'text/javascript; charset=utf-8'],
+  '/shared/outfits.js': ['shared/outfits.js', 'text/javascript; charset=utf-8'],
   '/shared/zip.js': ['shared/zip.js', 'text/javascript; charset=utf-8'],
   '/shared/plugin-state.js': ['shared/plugin-state.js', 'text/javascript; charset=utf-8'],
   '/shared/hud.js': ['shared/hud.js', 'text/javascript; charset=utf-8'],
   '/shared/game/dice.js': ['shared/game/dice.js', 'text/javascript; charset=utf-8'],
+  '/shared/game/coc7.js': ['shared/game/coc7.js', 'text/javascript; charset=utf-8'],
+  '/coc7.js': ['coc7.js', 'text/javascript; charset=utf-8'],
+  '/coc7-roster.js': ['coc7-roster.js', 'text/javascript; charset=utf-8'],
   '/shared/game/marks.js': ['shared/game/marks.js', 'text/javascript; charset=utf-8'],
   '/shared/game/plight.js': ['shared/game/plight.js', 'text/javascript; charset=utf-8'],
   '/shared/game/guard.js': ['shared/game/guard.js', 'text/javascript; charset=utf-8'],
@@ -266,6 +319,7 @@ const STATIC = {
   '/settings-search.js': ['settings-search.js', 'text/javascript; charset=utf-8'],
   '/game-play.js': ['game-play.js', 'text/javascript; charset=utf-8'],
   '/vn-saves.js': ['vn-saves.js', 'text/javascript; charset=utf-8'],
+  '/vn-cg.js': ['vn-cg.js', 'text/javascript; charset=utf-8'],
   '/vn-hud.js': ['vn-hud.js', 'text/javascript; charset=utf-8'],
   '/zoom-view.js': ['zoom-view.js', 'text/javascript; charset=utf-8'],
   '/sprite-live.js': ['sprite-live.js', 'text/javascript; charset=utf-8'],
@@ -305,6 +359,10 @@ const STATIC = {
   '/look-pictures.js': ['look-pictures.js', 'text/javascript; charset=utf-8'],
   '/shared/blockwords.js': ['shared/blockwords.js', 'text/javascript; charset=utf-8'],
   '/dictation.js': ['dictation.js', 'text/javascript; charset=utf-8'],
+  '/voice-conversation.js': ['voice-conversation.js', 'text/javascript; charset=utf-8'],
+  '/voice-capture.js': ['voice-capture.js', 'text/javascript; charset=utf-8'],
+  '/actors.js': ['actors.js', 'text/javascript; charset=utf-8'],
+  '/butler.js': ['butler.js', 'text/javascript; charset=utf-8'],
   '/icon.png': ['icon.png', 'image/png'],
   '/favicon.ico': ['icon.ico', 'image/x-icon'],
   // A phone's home screen (Safari「添加到主屏幕」, Android「安装应用」): see /manifest.webmanifest.
@@ -325,7 +383,7 @@ const TEXT_EXPORT_TYPES = new Set(['text/plain', 'text/markdown', 'application/o
 // carries the card twice, as V2 "chara" and V3 "ccv3", as SillyTavern writes it): these take a file up to about 110 MB.
 // A card's CG comes the same way: a video CG (动态 CG) is up to 100 MB (card-cgs.mjs), about 134 MB as base64.
 const MAX_UPLOAD = 150 * 1024 * 1024
-const UPLOADS = /^\/api\/(?:cards\/(?:import|inspect)|worldbooks\/import|presets\/import|presets\/[\w-]+\/helper-scripts|cards\/[\w-]+\/cgs\/[\w-]+\/pictures)$/
+const UPLOADS = /^\/api\/(?:cards\/(?:import|inspect)|worldbooks\/import|presets\/import|presets\/[\w-]+\/helper-scripts|cards\/[\w-]+\/cgs\/[\w-]+\/pictures|actors\/import)$/
 
 /** `<provider>/<model>` stays as it is; subscription aliases become catalog ids. */
 const modelRef = ref => (isProviderRef(ref) ? ref : canonicalModel(ref))
@@ -483,6 +541,7 @@ function cardEditView(card) {
     cover: card.cover ?? null,
     statusBar: card.statusBar ?? null,
     greetings: greetingList(card),
+    ...(card.creation?.fields?.length ? { creation: card.creation } : {}),
     plots: card.plots ?? [],
   }
 }
@@ -532,16 +591,24 @@ function readCardUpload(body, packed = null) {
  * @param toolGuard - tests: where the file tools may go (tools/paths.mjs createGuard), instead of this computer's.
  * @param workshop - tests: { sources } in place of the official 工坊 source (server/workshop/index.mjs).
  */
-export function createApp({ dataRoot, proxy, onShutdown, idleExitMs = 0, edition = 'personal', accessToken = null, update = {}, toolGuard = null, workshop: workshopOptions = {}, sync: syncOptions = {} } = {}) {
+export function createApp({ dataRoot, isolatedPreview = false, store: customStore = null, proxy, onShutdown, idleExitMs = 0, edition = 'personal', accessToken = null, update = {}, voiceUrls = {}, toolGuard = null, workshop: workshopOptions = {}, sync: syncOptions = {} } = {}) {
   const features = { ...featuresOf(edition), direct: true }
+  if (isolatedPreview) {
+    if (!dataRoot) throw new TypeError('A dedicated preview data directory is required')
+    Object.assign(features, { appName: 'CicaTavern F1', isolatedPreview: true, lan: false, updates: null, dshImport: false, subscription: false, codexDrawing: false, xiaoya: false })
+  }
   // Which server process answers: a page waiting out a restart (设置 → 更多 → 更新) reloads when it changes.
   const instance = randomBytes(6).toString('hex')
   // A tree without the subscription backend (CicaTavern, the phone) has no subscription whatever the edition says.
   if (!subscriptionBackend) features.subscription = false
   // This install's own model backends (beside the subscription, in its folder): their providers join the saved ones.
   let localBackends = []
-  const store = createStore(dataRoot ?? defaultDataRoot(features.dataDir), { subscription: features.subscription, lan: features.lan, localProviders: () => localBackends.flatMap(backend => backend.providers()) })
+  const store = customStore ?? createStore(dataRoot ?? defaultDataRoot(features.dataDir), { subscription: features.subscription, lan: features.lan, localProviders: () => localBackends.flatMap(backend => backend.providers()) })
   if (features.subscription && subscriptionBackend?.createLocalBackends) localBackends = subscriptionBackend.createLocalBackends({ store })
+  if (features.codexDrawing) store.localTextProviders = createLocalText({
+    workRoot: path.join(process.env.LOCALAPPDATA || store.dirs.root, 'CicaTavern', 'text-work'),
+    getProviders: () => store.getProviders(),
+  })
   // 设置 → 更多 → 错误日志.
   const diagnostics = createDiagnostics(store.dirs.root, store, { version: VERSION, edition: features.edition, appName: features.appName })
   const frameStorage = createFrameStorage(path.join(store.dirs.root, 'frame-storage'))
@@ -584,11 +651,12 @@ export function createApp({ dataRoot, proxy, onShutdown, idleExitMs = 0, edition
     : null
   const rulebooks = createRulebooks(store)
   const music = createMusic(store)
+  const learningPreferences = createLearningPreferences(store)
   // 应用帮助 tells the assistant which version and platform the user is on.
   const platform = features.edition === 'android' ? '安卓' : process.platform === 'darwin' ? 'Mac' : process.platform === 'win32' ? 'Windows' : process.platform
   // 直连对话's tools (files): what waits for the player's yes is told to the open pages.
   const tools = createTools(store, { features, onPending: id => tellPages({ kind: 'tools', id }), guard: toolGuard })
-  const engine = createEngine(store, isolation, ledger, { subscription, rulebooks, app: { version: VERSION, platform }, tools })
+  const engine = createEngine(store, isolation, ledger, { subscription, rulebooks, learningPreferences, app: { version: VERSION, platform }, tools })
   // 多端同步 (server/sync/, plans/36): its own port when this device lets others connect; started with the server.
   const sync = createSync(store, {
     features, isRunning: chatId => engine.isRunning(chatId), version: VERSION,
@@ -597,12 +665,21 @@ export function createApp({ dataRoot, proxy, onShutdown, idleExitMs = 0, edition
     globals: { read: owned => plugins.portable(owned), write: (doc, owned) => plugins.takePortable(doc, owned) },
     onTrouble: error => diagnostics.record({ source: 'process', what: msg`多端同步`, message: msg`多端同步用不了：${error.message}` }),
     ...syncOptions,
+    ...(isolatedPreview && { timers: false }),
   })
   // Image backends of this computer's own, offered beside the usual ones: Codex where the user has it (codex-drawing.mjs).
   const ownBackends = features.codexDrawing ? [createCodexDrawing({ store, proxy: () => isolation.proxy })] : []
+  if (features.codexDrawing && process.env.CICA_ANTIGRAVITY_CLI) {
+    ownBackends.push(createAntigravityDrawing({ cli: process.env.CICA_ANTIGRAVITY_CLI }))
+  }
   // 抽图历史: the pictures a card's places had before they were drawn again (draw-history.mjs).
   const drawHistory = createDrawHistory(store, { keep: async () => (await media.settings()).drawHistory })
-  const media = createMedia(store, { proxy: () => isolation.proxy, askInContext: engine.askInContext, features, ownBackends, history: drawHistory })
+  const media = createMedia(store, { proxy: () => isolation.proxy, askInContext: engine.askInContext, features, ownBackends, history: drawHistory, voiceUrls })
+  const realtimeVoice = createRealtimeVoice({ media, providers: () => store.getProviders(), store, isRunning: engine.isRunning, onSaved: tidyAfterTurn })
+  const learning = createLearning({
+    store, sendJson, readBody, askHelper: engine.askHelper, preferences: learningPreferences,
+    rosterNames: async cardId => ((await store.getCard(cardId)).media?.roster ?? []).map(member => member.name).filter(name => typeof name === 'string'),
+  })
   const appearance = createAppearance(store)
   const palettes = createPalettes(store)
   // 我的题材包 (genre-packs.mjs, plans/19 第八节 4.3).
@@ -709,6 +786,8 @@ export function createApp({ dataRoot, proxy, onShutdown, idleExitMs = 0, edition
   }
   const saves = createSaves(store)
   const prompts = createPromptLibrary(store)
+  const butler = createButler(store, engine)
+  const cardCast = createCardCast(store)
   const gallery = createGallery(store, { scenes, media, cgs: cardCgs, rulebooks })
   // 使用空间 (设置 → 更多): what the data folder holds, by card and chat.
   const storage = createStorage(store, { summarize: chatSummary })
@@ -809,6 +888,7 @@ export function createApp({ dataRoot, proxy, onShutdown, idleExitMs = 0, edition
     writeChatState,
     history: drawHistory,
     lookPictures,
+    loadOriginalStart: opening => loadOriginalStart(opening),
   })
   // 剧情向导 (plans/21): the guide's own talk beside each chat.
   const guide = createGuide(store, { engine })
@@ -967,11 +1047,12 @@ export function createApp({ dataRoot, proxy, onShutdown, idleExitMs = 0, edition
    */
   async function frameInfoOf(chat) {
     const [card, settings] = await Promise.all([store.getCard(chat.cardId), store.getSettings()])
-    const [books, { persona }, assets, ui, library] = await Promise.all([booksForCard(store, card, settings), chatPicks(store, chat, card), cardAssets(card), frameUiOf(card), store.listBooks().catch(() => [])])
+    const [books, { persona }, assets, ui, library] = await Promise.all([booksForCard(store, card, settings, chat), chatPicks(store, chat, card), cardAssets(card), frameUiOf(card), chat.original ? [] : store.listBooks().catch(() => [])])
+    const activePersona = await playerPersonaFor(store, chat, card, persona)
     // 卡片界面代码: which version (its address changes with it, so frames keep it cached) and the libraries it uses.
     const frameUi = ui ? { v: ui.v, libs: ui.libs, idb: ui.idb } : null
     // The library's books by name too (library): Tavern Helper reads any imported book by name, used by the chat or not.
-    return { books: { ...bookNames(books, card, settings.globalBookIds ?? [], chat), library: library.map(book => book.name) }, vars: chat.frameVars ?? {}, globalVars: settings.globalVars ?? {}, persona: { description: playerOf(card, persona, chat.names.user).description ?? '' }, avatarKey: avatarKey(chat.cardId), assets, frameUi }
+    return { books: { ...bookNames(books, card, settings.globalBookIds ?? [], chat), library: library.map(book => book.name) }, vars: chat.frameVars ?? {}, globalVars: settings.globalVars ?? {}, persona: { description: activePersona.description ?? '' }, avatarKey: avatarKey(chat.cardId), assets, frameUi }
   }
 
   /**
@@ -1003,6 +1084,16 @@ export function createApp({ dataRoot, proxy, onShutdown, idleExitMs = 0, edition
     return assetIndexOf({ roster: card.media?.roster ?? [], sprites: drawn.sprites, expressions: drawn.expressions, outfits: drawn.outfits, scenes: places.scenes ?? [], groups: cgs.groups ?? [], images, game, art })
   }
 
+  async function tidyAfterTurn(chatId, nodeId) {
+    let started = false
+    const notify = () => tellPages({ kind: 'chat', id: chatId })
+    try {
+      await engine.tidyMemory(chatId, nodeId, { onStart: () => { started = true; notify() } })
+    } finally {
+      if (started) notify()
+    }
+  }
+
   async function streamTurn(res, chatId, args, { shared = false } = {}) {
     res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-store', 'x-accel-buffering': 'no' })
     const send = event => {
@@ -1024,13 +1115,10 @@ export function createApp({ dataRoot, proxy, onShutdown, idleExitMs = 0, edition
       send({ type: 'done', nodeId, chat: shared ? shareStates(view) : view, ...(cut ? { cut: { stopped: cut.stopped, message: said } } : {}), ...(trace() ? { perf: traceReport() } : {}) })
       await noteTurn(what, chat, chat.nodes[nodeId]).catch(() => {})
       if (cut) return res.end()
-      // 边玩边整理 (长期记忆), on its own once the turn is in: the pages hear when it starts and when it ends.
-      let tidyStarted = false
-      engine
-        .tidyMemory(chatId, nodeId, { onStart: () => { tidyStarted = true; tellPages({ kind: 'chat', id: chatId }) } })
-        .then(() => { if (tidyStarted) tellPages({ kind: 'chat', id: chatId }) })
+      void tidyAfterTurn(chatId, nodeId).catch(() => {})
     } catch (error) {
-      send({ type: 'error', status: error.status ?? 500, message: localize(error.message), ...(error.contextFull ? { contextFull: true } : {}) })
+      send({ type: 'error', status: error.status ?? 500, message: localize(error.message),
+        ...(error.contextFull ? { contextFull: true } : {}), ...(error.searchDisabled ? { searchDisabled: true } : {}) })
       // Stopped by the player (499) is no error. One without a status is this app's own mistake: its stack too.
       // In the log before the stream ends.
       if (error.status !== 499) {
@@ -1047,7 +1135,7 @@ export function createApp({ dataRoot, proxy, onShutdown, idleExitMs = 0, edition
     const settings = await store.getSettings()
     // A story that stops midway is written on first (the block comes with the rest of it); so is one still cut at the
     // output limit with no update block in it, which may not have got to its end.
-    if (settings.autoFillUpdate === false || waitsForRest(node?.api?.truncated) || (node?.api?.truncated === true && !node.updateUnread) || !(await engine.missesUpdate(chat, node))) return chat
+    if (settings.autoFillUpdate === false || node?.cocCheck || waitsForRest(node?.api?.truncated) || (node?.api?.truncated === true && !node.updateUnread) || !(await engine.missesUpdate(chat, node))) return chat
     send({ type: 'filling' })
     try {
       return await engine.fillUpdate(chatId, nodeId)
@@ -1064,7 +1152,7 @@ export function createApp({ dataRoot, proxy, onShutdown, idleExitMs = 0, edition
   async function autoChoices(chatId, chat, nodeId, send, what) {
     const node = chat.nodes[nodeId]
     const settings = await store.getSettings()
-    if (settings.autoFillChoices === false || node?.api?.truncated || !engine.missesChoices(chat, node)) return chat
+    if (node?.api?.truncated || !engine.missesChoices(chat, node, settings.autoFillChoices)) return chat
     send({ type: 'choosing' })
     try {
       return await engine.rewriteChoices(chatId, nodeId, { auto: true })
@@ -1097,7 +1185,7 @@ export function createApp({ dataRoot, proxy, onShutdown, idleExitMs = 0, edition
 
   /** The model a chat's turns go to, as the model menu names it. */
   async function turnModel(chatId) {
-    const [chat, settings, providers] = await Promise.all([store.getChat(chatId).catch(() => null), store.getSettings(), store.getProviders()])
+    const [chat, settings, providers] = await Promise.all([store.getChat(chatId).catch(() => null), store.getSettings(), textProviders(store)])
     const ref = chat?.model || settings.model
     return refLabel(ref, providers) ?? ref
   }
@@ -1138,7 +1226,7 @@ export function createApp({ dataRoot, proxy, onShutdown, idleExitMs = 0, edition
   async function frameBook(chatId, body) {
     const chat = await store.getChat(chatId)
     const [card, settings] = await Promise.all([store.getCard(chat.cardId), store.getSettings()])
-    const books = [...await booksForCard(store, card, settings), ...chatBooks(chat)]
+    const books = await booksForCard(store, card, settings, chat)
     if (body.action === 'create') {
       if (engine.isRunning(chatId)) throw httpError(409, msg`正在生成，先停止`)
       const created = createChatBook(chat, body.name, books)
@@ -1148,7 +1236,11 @@ export function createApp({ dataRoot, proxy, onShutdown, idleExitMs = 0, edition
     // A book of the library the chat does not use is read by name too, as Tavern Helper reads any imported book (诡秘之主
     // reads its companion books so); it stays out of the prompt, and what the card writes to it is this chat's.
     const wanted = String(body.name ?? '').trim()
-    const base = bookByName(books, body.name, card) ?? (wanted && body.action !== 'bind' ? (await store.listBooks()).find(book => book.name === wanted) ?? null : null)
+    let base = bookByName(books, body.name, card)
+    if (!base && wanted && body.action !== 'bind' && !chat.original) {
+      base = (await store.listBooks()).find(book => book.name === wanted)
+      if (base && isCoC(chat)) base = { ...base, entries: base.entries.filter(entry => !entry.content?.includes('<judge_rules>')) }
+    }
     if (!base) throw httpError(404, msg`这个对话没有用名为「${String(body.name ?? '')}」的世界书`)
     // Tavern Helper's rebindChatWorldbook: a card that makes one of the books this chat reads its chat book. In
     // SillyTavern a chat book that is also the character's is read once, so nothing in the prompt changes; the name
@@ -1229,7 +1321,8 @@ export function createApp({ dataRoot, proxy, onShutdown, idleExitMs = 0, edition
     }
     if (typeof body.replace === 'string' && body.replace) {
       const old = await store.getCard(body.replace)
-      Object.assign(card, { id: old.id, media: old.media, worldbookIds: old.worldbookIds ?? [], hasAvatar: Boolean(avatar) || old.hasAvatar, group: old.group ?? '', archived: old.archived === true, pinned: old.pinned === true, favorite: old.favorite === true, ...keptScriptSwitch(old) })
+      const keptCast = cleanDefaultCast(pack ? old.defaultCast ?? card.defaultCast : card.defaultCast ?? old.defaultCast)
+      Object.assign(card, { id: old.id, media: old.media, worldbookIds: old.worldbookIds ?? [], hasAvatar: Boolean(avatar) || old.hasAvatar, group: old.group ?? '', archived: old.archived === true, pinned: old.pinned === true, favorite: old.favorite === true, ...keptScriptSwitch(old), ...(keptCast ? { defaultCast: keptCast } : {}) })
       // 开场页的图 stays, unless the file brings one of its own.
       if (coverArt) await writeCoverArt(card, coverArt)
       else if (old.coverArt) card.coverArt = old.coverArt
@@ -1331,6 +1424,268 @@ export function createApp({ dataRoot, proxy, onShutdown, idleExitMs = 0, edition
     if (typeof body?.pack !== 'string' || !body.pack) return null
     if (packUpload?.token !== body.pack) throw httpError(410, msg`上传的文件已经过期，请重新选一次`)
     return packUpload.pack
+  }
+
+  const originalBooks = createOriginalBooks(store.dirs.root)
+  const originalSemantic = createOriginalSemantic(store.dirs.root, {
+    getConfig: async () => (await store.getSettings()).localEmbedding,
+  })
+  const originalGraph = createOriginalGraph(store.dirs.root, originalBooks)
+  const originalBuild = createOriginalBuild(store.dirs.root, originalBooks, originalGraph)
+  const originalWriteLock = createLocks()
+  const originalSingleAnalysis = new Set()
+  const relationshipWorldbooks = createRelationshipWorldbooks(store, originalBooks, originalGraph)
+  const relationshipCanon = createRelationshipCanon(store.dirs.root, originalBooks, originalGraph)
+  const originalOpening = createOriginalOpening(store.dirs.root, originalBooks, relationshipCanon, originalSemantic)
+  async function loadOriginalStart(opening) {
+    const version = await relationshipCanon.version(opening.bookId, opening.versionId)
+    return forgedOriginalStart(opening, version)
+  }
+  const relationshipLinkBuild = createRelationshipLinkBuild(store.dirs.root, originalBooks, originalGraph, relationshipCanon)
+  const askOriginal = request => engine.askHelper(null, request, {
+    missing: msg`原作分析需要供应商模型，请先在顶栏选择一个模型`,
+  })
+
+  // A build pins the provider endpoint and model for its entire batch. Keys stay
+  // in the provider store; the persisted job contains only its public identity.
+  async function originalBuildModel(ref, expectedChannel) {
+    const [settings, providers] = await Promise.all([store.getSettings(), textProviders(store)])
+    const choices = providerChoices(providers)
+    const model = ref || [settings.media?.helperModel, settings.model].find(value => choices.some(choice => choice.id === modelEffortRef(value)))
+    const split = typeof model === 'string' ? model.indexOf('/') : -1
+    const provider = providers.find(value => value.id === model?.slice(0, split))
+    if (split < 1 || !provider || !choices.some(choice => choice.id === modelEffortRef(model))) {
+      throw httpError(400, msg`构建需要已配置的供应商模型，请先选择模型。`)
+    }
+    const endpoint = provider.api === 'local-cli' ? null : new URL(provider.baseURL)
+    const channel = provider.api + ' ' + (endpoint ? endpoint.origin + endpoint.pathname : provider.id)
+    if (expectedChannel && channel !== expectedChannel) {
+      throw httpError(409, msg`原构建渠道的地址或接口已改变，请选择模型后开始新批次。`)
+    }
+    // Build accounting and source validation rely on exactly these messages and
+    // one result from the pinned model. Only sampling/thinking knobs may vary.
+    const allowed = {
+      temperature: true, top_p: true, top_k: true, min_p: true, seed: true,
+      presence_penalty: true, frequency_penalty: true, repetition_penalty: true, stop: true,
+      max_tokens: true, max_completion_tokens: true, max_output_tokens: true,
+      enable_thinking: true, thinking_budget: true, reasoning_effort: true,
+      reasoning: { effort: true, summary: true }, thinking: { type: true, budget_tokens: true },
+      chat_template_kwargs: { enable_thinking: true, thinking_budget: true },
+      generationConfig: { temperature: true, topP: true, topK: true, seed: true, stopSequences: true,
+        maxOutputTokens: true, responseMimeType: true,
+        thinkingConfig: { thinkingBudget: true, includeThoughts: true, thinkingLevel: true } },
+    }
+    const unsupported = (value, schema, prefix = '') => Object.entries(value ?? {}).flatMap(([key, item]) => {
+      const field = prefix + key
+      if (!Object.hasOwn(schema, key)) return [field]
+      if (schema[key] === true) return item && typeof item === 'object' && !Array.isArray(item) ? [field] : []
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return [field]
+      return unsupported(item, schema[key], field + '.')
+    })
+    const rejected = unsupported(provider.extraBody, allowed)
+    if (rejected.length) throw httpError(400, msg`构建不支持这些供应商额外参数：${rejected.join(', ')}。请为构建选择仅含采样或思考参数的配置。`)
+    // textProviders returns a fresh connection carrying callable local adapters.
+    // Pin this batch's sampling settings while retaining those adapters.
+    const fixed = { ...provider, effortSettings: () => settings }
+    const modelId = model.slice(split + 1)
+    return {
+      model, channel,
+      ask: (request, { signal } = {}) => complete(fixed, modelId, {
+        ...request, signal: signal ?? request.signal, singleAttempt: true, retry429: false,
+      }, { proxy: isolation.proxy }),
+    }
+  }
+
+  async function withOriginalGraph(snapshot, relationship = false) {
+    const known = relationship ? await originalGraph.knowledgeAt(snapshot, snapshot.characters.map(person => person.name)).catch(error => {
+      if (error.status !== 404) throw error
+      return null
+    }) : null
+    const characters = await Promise.all(snapshot.characters.map(async ({ graphKnowledge: saved, ...person }) => {
+      const graphKnowledge = known ? known.get(person.name) ?? [] : await originalGraph.materialAt(snapshot, person.name).catch(error => {
+        if (error.status !== 404) throw error
+        // An existing opening can be played even when its source was not copied.
+        return Array.isArray(saved) ? saved.filter(row => Number.isSafeInteger(row.at) && row.at <= snapshot.end) : []
+      })
+      return graphKnowledge.length ? { ...person, graphKnowledge } : person
+    }))
+    return { ...snapshot, characters }
+  }
+
+  async function originalSnapshot(bookId, sectionId, eventId, side, relationship = false) {
+    const result = await originalBooks.snapshot(bookId, sectionId, eventId, side, askOriginal, originalGraph.event)
+    return { ...result, snapshot: await withOriginalGraph(result.snapshot, relationship) }
+  }
+
+  async function publishedCanon(bookId, versionId) {
+    if (versionId) return relationshipCanon.version(bookId, versionId)
+    const draft = await relationshipCanon.read(bookId)
+    return draft.publishedVersionId ? relationshipCanon.version(bookId, draft.publishedVersionId) : null
+  }
+
+  function canonSelection(canon, sectionId, eventId) {
+    const event = canon.events.find(row => row.id === eventId || row.aliasEventIds?.includes(eventId))
+    if (!event || event.sectionId !== sectionId && !event.sourceOccurrences?.some(row => row.sectionId === sectionId && row.id === eventId)) {
+      throw httpError(400, msg`请在关系世界书里选择一个已分析的事件。`)
+    }
+    return event
+  }
+
+  async function previewOriginal(bookId, sectionId, body = {}) {
+    const canon = body.relationship === true ? await publishedCanon(bookId, body.versionId) : null
+    if (canon) {
+      const event = canonSelection(canon, sectionId, body.eventId)
+      return { snapshot: originalCanonSnapshot(canon, { eventId: event.id, side: body.side }), cached: true, versionId: canon.versionId }
+    }
+    return originalSnapshot(bookId, sectionId, body.eventId, body.side, body.relationship === true)
+  }
+
+  async function startFromOriginal(bookId, { sectionId, eventId, side, character, relationship, playerName, playerPersonId = '', versionId } = {}, receipt = null) {
+    const timeline = relationship === true ? await publishedCanon(bookId, versionId) ?? await relationshipWorldbooks.read(bookId) : null
+    if (timeline?.versionId) {
+      const event = canonSelection(timeline, sectionId, eventId)
+      sectionId = event.sectionId
+      eventId = event.id
+    }
+    if (timeline && !timeline.events.some(event => event.id === eventId && event.sectionId === sectionId)) {
+      throw httpError(400, msg`请在关系世界书里选择一个已分析的事件。`)
+    }
+    const player = timeline ? String(playerName ?? '').trim().replace(/\s+/g, ' ').slice(0, 40) : ''
+    const { snapshot, cached } = timeline?.versionId
+      ? { snapshot: originalCanonSnapshot(timeline, { eventId, side }), cached: true }
+      : await originalSnapshot(bookId, sectionId, eventId, side, Boolean(timeline))
+    const name = originalCharacter(snapshot, character === player ? '' : character)
+    if (playerPersonId && (!snapshot.characters.some(person => person.id === playerPersonId && person.name === player) || name === playerPersonId)) {
+      throw httpError(400, msg`请选择预览中可用的对话人物。`)
+    }
+    const characterLabel = snapshot.characters.find(person => person.id === name || person.name === name)?.name ?? name
+    const id = originalCardId(snapshot, name, timeline ? { relationship: true, playerName: player, ...(playerPersonId ? { playerPersonId } : {}), ...(timeline.versionId ? { versionId: timeline.versionId } : {}) } : undefined)
+    const { book } = await originalBooks.search(bookId, { limit: 1 })
+    const scene = snapshot.overview || msg`你来到了选定的原作事件。`
+    const label = side === 'before' ? msg`事件前` : msg`事件后`
+    const candidate = {
+      ...normalizeCard({
+        name: [book.name, label, characterLabel].filter(Boolean).join(' · '),
+        first_mes: scene,
+      }),
+      id,
+      originalStart: { snapshot, character: name, ...(timeline ? { relationship: timeline, playerName: player, playerPersonId } : {}) },
+    }
+
+    let created = false
+    const chat = await store.withCard(id, async () => {
+      if (receipt) {
+        const existing = await store.getChat(receipt.chatId).catch(error => { if (error.status !== 404) throw error; return null })
+        if (existing) {
+          if (existing.originalOpeningId !== receipt.previewId || existing.cardId !== id) throw httpError(409, msg`开局记录不一致，请重新核对。`)
+          return existing
+        }
+      }
+      try { await store.getCard(id) } catch (error) {
+        if (error.status !== 404) throw error
+        await store.saveCard(candidate)
+        created = true
+      }
+      try { return await createChat(store, id, 0, null, { originalSnapshot: snapshot, originalRelationship: timeline,
+        ...(receipt ? { originalChatId: receipt.chatId, originalOpeningId: receipt.previewId } : {}) }) } catch (error) {
+        if (created) await store.deleteCard(id)
+        throw error
+      }
+    })
+    return { cardId: id, chatId: chat.id, cached }
+  }
+
+  async function prepareOriginalFollow(chat, path) {
+    const state = originalAt(chat, path)
+    const canon = originalRelationshipAt(chat, state)
+    if (!canon?.versionId || !/^s\d+$/.test(state.snapshot.sectionId)) return {}
+    const current = Number(state.snapshot.sectionId.slice(1)) + 1
+    const covered = new Set(canon.coverage.sectionIds)
+    let prepared = current
+    while (covered.has('s' + prepared)) prepared++
+    const info = { enabled: Boolean(state.follow), current, prepared, total: canon.coverage.total, status: 'ready' }
+    if (!state.follow || prepared >= Math.min(current + 3, info.total)) return { info }
+    const limit = Math.min(current + 3, info.total)
+    try {
+      const result = await relationshipCanon.extend(canon, prepared, limit - 1)
+      if (result.conflict) return { info: { ...info, status: 'review' } }
+      prepared = result.through + 1
+      info.prepared = prepared
+      info.reviewCount = result.reviewCount ?? 0
+      if (prepared < limit) {
+        info.status = await originalWriteLock(canon.bookId, async () => {
+          if (originalSingleAnalysis.has(canon.bookId)) return 'building'
+          const job = await originalBuild.read(canon.bookId)
+          if (job.inFlight) return 'building'
+          const batch = job.batches.at(-1)
+          if (batch?.purpose === 'follow' && batch.from <= prepared + 1 && batch.to >= prepared + 1 &&
+              batch.startedAt >= state.follow.startedAt && job.status !== 'idle' && job.stopReason?.code !== 'PROCESS_INTERRUPTED') return 'paused'
+          const model = await originalBuildModel(state.follow.model, state.follow.channel)
+          await originalBuild.start(canon.bookId, { from: prepared + 1, to: limit, maxCalls: 6, maxTokens: 120000,
+            model: model.model, channel: model.channel, purpose: 'follow' }, model.ask)
+          return 'building'
+        })
+      }
+      return { info, manifest: result.manifest }
+    } catch (error) {
+      info.status = 'paused'
+      return { info }
+    }
+  }
+
+  async function originalProgressView(chat, path) {
+    const { info, manifest } = await prepareOriginalFollow(chat, path)
+    const status = originalView(chat, path, manifest)
+    return info ? { ...status, follow: info } : status
+  }
+
+  async function changeOriginalProgress(id, body) {
+    const { action, sectionId, eventId, side, nodeId, character, note } = body
+    const before = await store.getChat(id)
+    if (!before.original) throw httpError(404, msg`这个对话没有原作进度`)
+    const path = activePath(before)
+    const expected = path.at(-1).id
+    if (nodeId && nodeId !== expected) throw httpError(409, msg`对话分支已切换，请重新打开原作进度`)
+    const old = originalAt(before, path)
+    const relationship = originalRelationshipAt(before, old)
+    let next, extension
+    if (action === 'follow') {
+      if (!relationship?.versionId || typeof body.enabled !== 'boolean') throw httpError(400, msg`请选择是否开启本局自动补建。`)
+      let follow
+      if (body.enabled) {
+        const job = await originalBuild.read(relationship.bookId)
+        const model = await originalBuildModel(job.model || undefined, job.channel || undefined)
+        follow = { model: model.model, channel: model.channel, startedAt: new Date().toISOString() }
+      }
+      next = { ...old, follow: follow ?? null }
+    } else {
+      const prepared = action === 'next' && old.follow ? (await prepareOriginalFollow(before, path)).manifest : null
+      const target = relationship ? originalRelationshipTarget(before, old, action, body, prepared ?? relationship)
+        : action === 'advance' ? { sectionId, eventId, side } : null
+      if (prepared && target && !relationship.events.some(event => event.id === target.eventId)) extension = prepared
+      const graph = extension ?? relationship
+      const snapshot = target && !graph?.versionId
+        ? (await originalSnapshot(old.snapshot.bookId, target.sectionId, target.eventId, target.side, Boolean(graph))).snapshot : null
+      const name = snapshot ? originalCharacter(snapshot, character ?? (snapshot.characters.some(person => person.name === old.character) ? old.character : '')) : old.character
+      const fields = { snapshot, character: action === 'character' ? character : name, personId: body.personId, note,
+        eventId: target?.eventId ?? eventId, proposalId: body.proposalId, shareWithCurrent: body.shareWithCurrent === true }
+      next = graph ? originalRelationshipChange(before, old, action, fields, graph) : originalChange(old, action, fields)
+    }
+
+    const saved = await store.withChat(id, async () => {
+      const chat = await store.getChat(id)
+      const active = activePath(chat)
+      if (engine.isRunning(id) || active.at(-1).id !== expected || JSON.stringify(originalAt(chat, active)) !== JSON.stringify(old)) {
+        throw httpError(409, msg`本局已变化，请重新打开原作进度`)
+      }
+      if (next !== old) {
+        if (extension) saveOriginalExtension(chat, relationship, extension)
+        setOriginalAt(chat, active, next)
+        await store.saveChat(chat)
+      }
+      return { chat, active }
+    })
+    return originalProgressView(saved.chat, saved.active)
   }
 
   /** 删除 a card (its chats stay), as the card's ⋯ menu does; 工坊's 删除 too. */
@@ -1931,14 +2286,14 @@ export function createApp({ dataRoot, proxy, onShutdown, idleExitMs = 0, edition
       // Each with its context window and when 自动压缩 would compact there (context.mjs).
       const choices = [
         ...(useSubscription ? subscription.choices().map(m => ({ ...m, group: msg`Claude 订阅`, subscription: true })) : []),
-        ...providerChoices(await store.getProviders()),
+        ...providerChoices(await textProviders(store)),
       ].map(choice => ({ ...choice, context: contextInfo(choice.id, { settings, learned }) }))
       // 设置 → 模型's 思考 and 努力程度: what a chat's 思考 follows until it picks its own.
       return { choices, defaultModel: modelRef(settings.model), accountError, subscription: useSubscription, reasoning: { thinking: settings.thinking, effort: settings.effort } }
     }],
     ['GET', /^\/api\/usage$/, async (_, __, url) => {
       const days = Math.min(Math.max(Number(url.searchParams.get('days')) || 7, 1), 90)
-      const [summary, providers] = await Promise.all([ledger.summary({ days, chats: (await store.listChats()).map(chatSummary) }), store.getProviders()])
+      const [summary, providers] = await Promise.all([ledger.summary({ days, chats: (await store.listChats()).map(chatSummary) }), textProviders(store)])
       for (const row of summary.byModel) row.label = refLabel(row.model, providers) ?? row.label
       return summary
     }],
@@ -2056,6 +2411,8 @@ export function createApp({ dataRoot, proxy, onShutdown, idleExitMs = 0, edition
       if (saved.proxy !== before) await network.apply(saved.proxy)
       return withStamp(saved, stamp)
     }],
+    ['POST', /^\/api\/local-embedding\/models$/, (_, body) => listLocalEmbeddingModels(body)],
+    ['POST', /^\/api\/local-embedding\/test$/, (_, body) => testLocalEmbedding(body)],
     // 场景图库 (scenes.mjs): a card's backgrounds for the visual novel mode; drawing is a slow call below.
     ['GET', /^\/api\/cards\/([\w-]+)\/scenes$/, ([id]) => scenes.list(id)],
     ['POST', /^\/api\/cards\/([\w-]+)\/scenes$/, ([id], body) => scenes.add(id, body ?? {})],
@@ -2102,6 +2459,9 @@ export function createApp({ dataRoot, proxy, onShutdown, idleExitMs = 0, edition
     ['PUT', /^\/api\/cards\/([\w-]+)\/sprites\/([\w-]+)\/outfits\/([\w-]+)$/, async ([id, entryId, outfitId], body) => scenes.setOutfit(id, entryId, outfitId, body?.image, styleAsked(body))],
     ['DELETE', /^\/api\/cards\/([\w-]+)\/sprites\/([\w-]+)\/outfits\/([\w-]+)$/, ([id, entryId, outfitId], _, url) => scenes.removeOutfit(id, entryId, outfitId, styleAsked(url))],
     ['DELETE', /^\/api\/cards\/([\w-]+)\/sprites\/([\w-]+)\/expressions\/(\w+)$/, ([id, entryId, expression], _, url) => scenes.removeExpression(id, entryId, expression, styleAsked(url))],
+    ['PUT', /^\/api\/cards\/([\w-]+)\/sprites\/([\w-]+)\/outfits$/, ([id, entryId], body) => scenes.setNamedOutfit(id, entryId, body?.name, body?.image)],
+    ['PUT', /^\/api\/cards\/([\w-]+)\/sprites\/([\w-]+)\/outfits\/([a-f0-9]{12})\/expressions\/(\w+)$/, ([id, entryId, outfitId, expression], body) => scenes.setOutfitExpression(id, entryId, outfitId, expression, body?.image)],
+    ['DELETE', /^\/api\/cards\/([\w-]+)\/sprites\/([\w-]+)\/outfits\/([a-f0-9]{12})\/expressions\/(\w+)$/, ([id, entryId, outfitId, expression]) => scenes.removeOutfitExpression(id, entryId, outfitId, expression)],
     // 抽图历史 (draw-history.mjs): a card's old pictures by place (the pictures are
     // GET …/history/:file). One taken back takes the place of the one there now,
     // which is kept instead; the card's own picture is taken back by the page
@@ -2138,7 +2498,13 @@ export function createApp({ dataRoot, proxy, onShutdown, idleExitMs = 0, edition
     ['DELETE', /^\/api\/cards\/([\w-]+)\/look-pictures\/([\w-]+)$/, ([id, name]) => lookPictures.remove(id, `--pic-${name}`)],
     // 建角页的图: which options have one ({ label: [option] }), and { label, option, image (a small data URL, or null to
     // take it off) } put on the card's form.
-    ['GET', /^\/api\/cards\/([\w-]+)\/creation\/pictures$/, async ([id]) => ({ pictures: Object.fromEntries(Object.entries(creationOf((await store.getCard(id)).regexScripts)?.pics ?? {}).map(([label, list]) => [label, Object.keys(list)])) })],
+    ['GET', /^\/api\/cards\/([\w-]+)\/creation\/pictures$/, async ([id], _, url) => {
+      const pictures = creationOf((await store.getCard(id)).regexScripts)?.pics ?? {}
+      return {
+        pictures: Object.fromEntries(Object.entries(pictures).map(([label, list]) => [label, Object.keys(list)])),
+        ...(url.searchParams.get('data') === '1' ? { images: pictures } : {}),
+      }
+    }],
     ['PUT', /^\/api\/cards\/([\w-]+)\/creation\/picture$/, ([id], body) => oneAtATime(`creation:${id}`, async () => {
       // One option at a time: several pictures come in together (备齐门面图), each a change to the same card.
       const card = await store.getCard(id)
@@ -2153,6 +2519,7 @@ export function createApp({ dataRoot, proxy, onShutdown, idleExitMs = 0, edition
     // 游戏规则 (game.mjs): a card's rule book.
     ['GET', /^\/api\/cards\/([\w-]+)\/game$/, ([id]) => rulebooks.read(id)],
     ['PUT', /^\/api\/cards\/([\w-]+)\/game$/, ([id], body) => rulebooks.change(id, body)],
+    ['POST', /^\/api\/cards\/([\w-]+)\/game\/coc7\/suggest$/, ([id], body) => forge.suggestCardCombat(id, typeof body?.chatId === 'string' ? body.chatId : '', body?.source)],
     // 辅助模型配置: a proposal the rule window shows; taking it is a PUT like any other.
     ['POST', /^\/api\/cards\/([\w-]+)\/game\/suggest$/, ([id], body) => engine.suggestRules(id, typeof body?.chatId === 'string' ? body.chatId : '')],
     // 按角色定开局: a chat's player read from who they are, rolled again, or back to the card's own opening.
@@ -2492,8 +2859,139 @@ export function createApp({ dataRoot, proxy, onShutdown, idleExitMs = 0, edition
     ['DELETE', /^\/api\/prompts\/([\w-]+)$/, ([id]) => prompts.remove(id)],
     // Creating a card by talking it through (forge/): the model calls run in the
     // background; the page polls GET /api/forge/:id while one is going.
+    ['GET', /^\/api\/original-books$/, async () => ({ books: await originalBooks.list() })],
+    ['POST', /^\/api\/original-books$/, (_, body) => originalBooks.importBook(body ?? {})],
+    ['GET', /^\/api\/original-books\/([\w-]+)\/relationships$/, ([id]) => relationshipWorldbooks.read(id)],
+    ['PUT', /^\/api\/original-books\/([\w-]+)\/relationships$/, ([id], body) => relationshipWorldbooks.save(id, body ?? {})],
+    ['GET', /^\/api\/original-books\/([\w-]+)\/canon$/, ([id]) => relationshipCanon.read(id)],
+    ['POST', /^\/api\/original-books\/([\w-]+)\/opening\/locate$/, ([id], body) => originalOpening.locate(id, body ?? {})],
+    ['POST', /^\/api\/original-books\/([\w-]+)\/opening\/preview$/, ([id], body) => originalOpening.preview(id, body ?? {})],
+    ['POST', /^\/api\/original-books\/([\w-]+)\/opening\/cancel$/, ([id], body) => originalOpening.cancel(id, body?.previewId)],
+    ['POST', /^\/api\/original-books\/([\w-]+)\/opening\/confirm$/, ([id], body) => originalOpening.confirm(id, body ?? {}, (choice, receipt) => startFromOriginal(id, choice, receipt))],
+    ['GET', /^\/api\/original-books\/([\w-]+)\/entry-inventory$/, async ([id], _, url) => {
+      const draft = await relationshipCanon.read(id)
+      const requested = url.searchParams.get('bookId')
+      const mounts = requested ? [requested] : (await relationshipWorldbooks.read(id)).mounts.map(row => row.bookId)
+      const books = []
+      for (const bookId of [...new Set(mounts)]) {
+        const book = await store.getBook(bookId)
+        books.push({ id: book.id, name: book.name, entries: book.entries.map(entry => {
+          const source = originalEntrySource(book.id, entry)
+          return { entryId: source.entryId, title: source.title, text: source.text, sourceHash: source.sourceHash,
+            policy: draft.entryVisibility?.find(row => row.bookId === book.id && row.entryId === source.entryId) ?? null }
+        }) })
+      }
+      return { bookId: id, books }
+    }],
+    ['GET', /^\/api\/original-books\/([\w-]+)\/link-build$/, ([id]) => relationshipLinkBuild.read(id)],
+    ['POST', /^\/api\/original-books\/([\w-]+)\/link-build$/, async ([id], body) => {
+      if (body?.action === 'pause') return relationshipLinkBuild.pause(id)
+      if (body?.action === 'start') {
+        const target = await originalBuildModel(body.model)
+        return relationshipLinkBuild.start(id, { ...body, model: target.model, channel: target.channel }, target.ask)
+      }
+      if (body?.action === 'resume' || body?.action === 'retry') {
+        const job = await relationshipLinkBuild.read(id)
+        const target = await originalBuildModel(job.model, job.channel)
+        const limits = { maxCalls: body.maxCalls, maxTokens: body.maxTokens }
+        return body.action === 'resume' ? relationshipLinkBuild.resume(id, target.ask, limits) : relationshipLinkBuild.retry(id, target.ask, limits)
+      }
+      throw httpError(400, msg`请选择开始、暂停、继续或重试失败分段。`)
+    }],
+    ['GET', /^\/api\/original-books\/([\w-]+)\/canon\/versions\/([\w-]+)$/, ([id, versionId]) => relationshipCanon.version(id, versionId)],
+    ['POST', /^\/api\/original-books\/([\w-]+)\/canon$/, async ([id], body) => {
+      if (body?.action === 'sync') return relationshipCanon.sync(id, { config: await relationshipWorldbooks.read(id) })
+      if (body?.action === 'revise') {
+        for (const operation of Array.isArray(body.operations) ? body.operations : []) {
+          if (operation?.type !== 'entryVisibility') continue
+          const value = operation.entry
+          const book = await store.getBook(value?.bookId)
+          const entry = book.entries.find(row => String(row.uid) === String(value?.entryId))
+          if (!entry || originalEntrySource(book.id, entry).sourceHash !== value.reviewedSourceHash) {
+            throw httpError(409, msg`条目内容已变化，请重新读取并审核可见范围。`)
+          }
+        }
+        return relationshipCanon.revise(id, { revision: body.revision, operations: body.operations })
+      }
+      if (body?.action === 'publish') return relationshipCanon.publish(id, { revision: body.revision, config: await relationshipWorldbooks.read(id) })
+      if (body?.action === 'propose') {
+        const target = await originalBuildModel(body.model)
+        return relationshipCanon.propose(id, { revision: body.revision, sectionIds: body.sectionIds, model: target.model }, target.ask)
+      }
+      throw httpError(400, '请选择同步、修订或发布图谱。')
+    }],
+    ['GET', /^\/api\/original-books\/([\w-]+)\/build\/options$/, async ([id]) => {
+      await originalBooks.indexSections(id)
+      const [settings, providers] = await Promise.all([store.getSettings(), textProviders(store)])
+      const choices = providerChoices(providers)
+      return { choices, defaultModel: [settings.media?.helperModel, settings.model].map(modelEffortRef).find(ref => choices.some(choice => choice.id === ref)) ?? '' }
+    }],
+    ['GET', /^\/api\/original-books\/([\w-]+)\/build$/, ([id]) => originalBuild.read(id)],
+    ['POST', /^\/api\/original-books\/([\w-]+)\/build$/, async ([id], body) => {
+      if (body?.action === 'pause') return originalBuild.pause(id)
+      return originalWriteLock(id, async () => {
+        if (originalSingleAnalysis.has(id)) throw httpError(409, msg`这本原作正在单段分析，请等待完成后再构建。`)
+        if (body?.action === 'start') {
+          const target = await originalBuildModel(body.model)
+          return originalBuild.start(id, { from: body.from, to: body.to, maxCalls: body.maxCalls,
+            maxTokens: body.maxTokens, model: target.model, channel: target.channel }, target.ask)
+        }
+        if (body?.action === 'resume' || body?.action === 'retry') {
+          const job = await originalBuild.read(id)
+          const target = await originalBuildModel(job.model, job.channel)
+          return body.action === 'resume' ? originalBuild.resume(id, target.ask) : originalBuild.retry(id, target.ask)
+        }
+        throw httpError(400, msg`请选择开始、暂停、继续或重试失败分段。`)
+      })
+    }],
+    ['GET', /^\/api\/original-books\/([\w-]+)\/semantic\/index$/, ([id]) => originalSemantic.status(id)],
+    ['POST', /^\/api\/original-books\/([\w-]+)\/semantic\/index$/, ([id], body) => {
+      if (body?.action === 'start') return originalSemantic.start(id)
+      if (body?.action === 'stop') return originalSemantic.stop(id)
+      throw httpError(400, msg`请选择建立或暂停原作索引。`)
+    }],
+    ['GET', /^\/api\/original-books\/([\w-]+)\/semantic\/search$/, ([id], _, url) => originalSemantic.search(id, {
+      query: url.searchParams.get('q') ?? '',
+      limit: Number(url.searchParams.get('limit') ?? 12),
+    })],
+    ['POST', /^\/api\/original-books\/([\w-]+)\/semantic\/locate$/, ([id], body) => originalSemantic.locate(id, {
+      query: body?.q ?? '',
+      limit: body?.limit ?? 12,
+    }, askOriginal)],
+    ['GET', /^\/api\/original-books\/([\w-]+)\/sections$/, ([id], _, url) => originalBooks.search(id, {
+      query: url.searchParams.get('q') ?? '',
+      offset: Number(url.searchParams.get('offset') ?? 0),
+      limit: Number(url.searchParams.get('limit') ?? 60),
+    })],
+    ['GET', /^\/api\/original-books\/([\w-]+)\/sections\/([\w-]+)$/, ([id, sectionId]) => originalBooks.section(id, sectionId)],
+    ['GET', /^\/api\/original-books\/([\w-]+)\/sections\/([\w-]+)\/graph$/, ([id, sectionId]) => originalGraph.read(id, sectionId)],
+    ['POST', /^\/api\/original-books\/([\w-]+)\/sections\/([\w-]+)\/graph$/, async ([id, sectionId]) => {
+      await originalWriteLock(id, async () => {
+        const build = await originalBuild.read(id)
+        if (build.inFlight || ['queued', 'running', 'pausing'].includes(build.status)) {
+          throw httpError(409, msg`这本原作正在构建，请先暂停全本构建再单独分析。`)
+        }
+        if (originalSingleAnalysis.has(id)) throw httpError(409, msg`这本原作正在单段分析，请等待完成后再构建。`)
+        originalSingleAnalysis.add(id)
+      })
+      try { return await originalGraph.analyze(id, sectionId, askOriginal) }
+      finally { originalSingleAnalysis.delete(id) }
+    }],
+    ['POST', /^\/api\/original-books\/([\w-]+)\/sections\/([\w-]+)\/events$/, ([id, sectionId], body) => originalBooks.events(id, sectionId, askOriginal, { focus: body?.focus })],
+    ['POST', /^\/api\/original-books\/([\w-]+)\/sections\/([\w-]+)\/snapshot$/, ([id, sectionId], body) => previewOriginal(id, sectionId, body ?? {})],
+    ['POST', /^\/api\/original-books\/([\w-]+)\/start$/, ([id], body) => startFromOriginal(id, body ?? {})],
+    ['GET', /^\/api\/chats\/([\w-]+)\/original$/, async ([id]) => {
+      const chat = await store.getChat(id)
+      if (!chat.original) throw httpError(404, msg`这个对话没有原作进度`)
+      return originalProgressView(chat, activePath(chat))
+    }],
+    ['POST', /^\/api\/chats\/([\w-]+)\/original$/, ([id], body) => changeOriginalProgress(id, body ?? {})],
     ['GET', /^\/api\/forge$/, () => forge.list()],
-    ['POST', /^\/api\/forge$/, (_, body) => forge.create(body ?? {})],
+    ['POST', /^\/api\/forge$/, async (_, body) => {
+      const opening = body?.originalOpening
+      const selected = opening ? await originalOpening.forForge(String(opening.bookId ?? ''), opening) : null
+      return forge.create(body ?? {}, selected)
+    }],
     ['POST', /^\/api\/forge\/ideas$/, (_, body) => forge.ideas(body ?? {})],
     // 穿书: what the books picked come to at each detail, before there is a draft (forge/crossbook.mjs).
     ['POST', /^\/api\/forge\/crossbook$/, (_, body) => forge.crossbookEstimate(body ?? {})],
@@ -2505,6 +3003,7 @@ export function createApp({ dataRoot, proxy, onShutdown, idleExitMs = 0, edition
     ['DELETE', /^\/api\/forge\/([\w-]+)\/references\/([\w-]+)$/, ([id, reference]) => forge.dropReference(id, reference)],
     ['GET', /^\/api\/forge\/([\w-]+)$/, ([id]) => forge.get(id)],
     ['PUT', /^\/api\/forge\/([\w-]+)$/, ([id], body) => forge.update(id, body ?? {})],
+    ['POST', /^\/api\/forge\/([\w-]+)\/coc7\/suggest$/, ([id], body) => forge.suggestDraftCombat(id, body?.source)],
     ['DELETE', /^\/api\/forge\/([\w-]+)$/, ([id]) => forge.remove(id)],
     ['POST', /^\/api\/forge\/([\w-]+)\/say$/, ([id], body) => forge.say(id, body ?? {})],
     ['POST', /^\/api\/forge\/([\w-]+)\/retry$/, ([id], body) => forge.retry(id, body ?? {})],
@@ -2512,6 +3011,7 @@ export function createApp({ dataRoot, proxy, onShutdown, idleExitMs = 0, edition
     ['POST', /^\/api\/forge\/([\w-]+)\/undo$/, ([id]) => forge.undo(id)],
     ['POST', /^\/api\/forge\/([\w-]+)\/plan$/, ([id], body) => forge.plan(id, body ?? {})],
     ['POST', /^\/api\/forge\/([\w-]+)\/revise$/, ([id], body) => forge.revise(id, body ?? {})],
+    ['POST', /^\/api\/forge\/([\w-]+)\/fill-bricks$/, ([id], body) => forge.fillBricks(id, body ?? {})],
     ['POST', /^\/api\/forge\/([\w-]+)\/write$/, ([id], body) => forge.write(id, body ?? {})],
     ['POST', /^\/api\/forge\/([\w-]+)\/rewrite$/, ([id], body) => forge.rewrite(id, body ?? {})],
     ['POST', /^\/api\/forge\/([\w-]+)\/preview$/, ([id], body) => forge.preview(id, body ?? {})],
@@ -2533,6 +3033,11 @@ export function createApp({ dataRoot, proxy, onShutdown, idleExitMs = 0, edition
         }
       }
       return result
+    }],
+    ['POST', /^\/api\/forge\/([\w-]+)\/actors$/, ([id], body) => forge.saveDraftActors(id, body ?? {})],
+    ['POST', /^\/api\/forge\/([\w-]+)\/worldbook$/, async ([id], body) => {
+      const res = await forge.extractWorldbook(id, body ?? {})
+      return { ...res, book: { ...bookSummary(res.book), global: false } }
     }],
     ['POST', /^\/api\/forge\/([\w-]+)\/stop$/, ([id]) => forge.stop(id)],
     // 定制外观 in the plan's status bar: a look a model writes, a draft beside the draft till it is put on (PUT /api/forge/:id look).
@@ -2596,13 +3101,16 @@ export function createApp({ dataRoot, proxy, onShutdown, idleExitMs = 0, edition
     ['POST', /^\/api\/cards\/import$/, async (_, body) => {
       const pack = uploadedPack(body)
       if (pack?.kind === 'bundle') throw httpError(400, msg`这个压缩包要在导入窗口里选好再导入`)
-      const saved = await importCard(body, pack)
-      if (!pack) return saved
-      // What the zip brought beside the card: pictures, 正则集, settings (a CharX: its 表情 and backgrounds).
-      const arrived = pack.kind === 'charx' ? await bundles.restoreCharx(saved.id, pack) : await cardPacks.restore(saved.id, pack)
-      clearTimeout(packUpload?.timer)
-      packUpload = null
-      return { ...cardSummary(await store.getCard(saved.id)), ...(saved.updated ? { updated: saved.updated } : {}), ...(saved.inherited ? { inherited: saved.inherited } : {}), arrived }
+      const apply = async () => {
+        const saved = await importCard(body, pack)
+        if (!pack) return saved
+        // What the zip brought beside the card: pictures, 正则集, settings.
+        const arrived = pack.kind === 'charx' ? await bundles.restoreCharx(saved.id, pack) : await cardPacks.restore(saved.id, pack)
+        clearTimeout(packUpload?.timer)
+        packUpload = null
+        return { ...cardSummary(await store.getCard(saved.id)), ...(saved.updated ? { updated: saved.updated } : {}), ...(saved.inherited ? { inherited: saved.inherited } : {}), arrived }
+      }
+      return typeof body.replace === 'string' && body.replace ? store.withCard(body.replace, apply) : apply()
     }],
     // An 整合包 looked through (POST /api/card-packs, kind 'bundle'), imported as ticked in its window.
     ['POST', /^\/api\/card-bundles\/import$/, async (_, body) => {
@@ -2738,6 +3246,7 @@ export function createApp({ dataRoot, proxy, onShutdown, idleExitMs = 0, edition
         regexScriptList: withUniqueIds(normalizeScripts(card.regexScripts)),
         statusBar: card.statusBar ?? null,
         cover: card.cover ?? null,
+        ...(card.creation?.fields?.length ? { creation: card.creation } : {}),
       }
     }],
     ['GET', /^\/api\/cards\/([\w-]+)\/export$/, async ([id]) => {
@@ -2903,14 +3412,14 @@ export function createApp({ dataRoot, proxy, onShutdown, idleExitMs = 0, edition
       return { session: done.session, applied: done.applied ?? 0, prefix: done.prefix, [kind === 'theme' ? 'settings' : kind]: await views[kind](), ...holder }
     }],
     // Groups, the archive, 置顶 and 收藏: where a card sits in the list. Nothing else about it changes.
-    ['PUT', /^\/api\/cards\/([\w-]+)\/organize$/, async ([id], body) => {
+    ['PUT', /^\/api\/cards\/([\w-]+)\/organize$/, async ([id], body) => store.withCard(id, async () => {
       const card = organizeCard(await store.getCard(id), { group: body?.group, archived: body?.archived, pinned: body?.pinned, favorite: body?.favorite })
       await store.saveCard(card)
       return cardSummary(card)
-    }],
+    })],
     // 脚本 (the card's ⋯, plans/19 第八节 2): off, none of the card's code runs (its scripts here and on the page, its
     // HTML is shown as text); on again. A card the workshop marked malicious goes on only with `confirm`.
-    ['PUT', /^\/api\/cards\/([\w-]+)\/scripts$/, async ([id], body) => {
+    ['PUT', /^\/api\/cards\/([\w-]+)\/scripts$/, async ([id], body) => store.withCard(id, async () => {
       const card = await store.getCard(id)
       const on = body?.on === true
       if (on && card.scriptsLock && body?.confirm !== true) throw httpError(409, msg`这张卡被工坊标为恶意内容，确定要打开脚本吗`)
@@ -2918,7 +3427,7 @@ export function createApp({ dataRoot, proxy, onShutdown, idleExitMs = 0, edition
       if (on) delete card.scriptsLock
       await store.saveCard(card)
       return cardSummary(card)
-    }],
+    })],
     // Rename a group, or dissolve it (`to` empty): its cards move with it.
     ['POST', /^\/api\/cards\/groups$/, async (_, body) => {
       const from = cleanGroup(body?.from)
@@ -2927,9 +3436,13 @@ export function createApp({ dataRoot, proxy, onShutdown, idleExitMs = 0, edition
       let moved = 0
       for (const card of await store.listCards()) {
         if ((card.group ?? '') !== from) continue
-        card.group = to
-        await store.saveCard(card)
-        moved++
+        await store.withCard(card.id, async () => {
+          const latest = await store.getCard(card.id)
+          if ((latest.group ?? '') !== from) return
+          latest.group = to
+          await store.saveCard(latest)
+          moved++
+        })
       }
       // Renamed, the group keeps its place (merged into another, the higher of the two); dissolved, it leaves the order.
       const order = await store.getGroupOrder()
@@ -2937,13 +3450,29 @@ export function createApp({ dataRoot, proxy, onShutdown, idleExitMs = 0, edition
       return { moved }
     }],
     ['PUT', /^\/api\/cards\/([\w-]+)\/worldbooks$/, async ([id], body) => {
-      const card = await store.getCard(id)
-      card.worldbookIds = Array.isArray(body.ids) ? body.ids.filter(x => typeof x === 'string') : []
-      await store.saveCard(card)
+      const card = await store.withCard(id, async () => {
+        const current = await store.getCard(id)
+        current.worldbookIds = Array.isArray(body.ids) ? body.ids.filter(x => typeof x === 'string') : []
+        await store.saveCard(current)
+        return current
+      })
       // The open chat (`chatId`) of this card keeps the constant entries it started with until its prefix is rebuilt.
       const chat = typeof body.chatId === 'string' ? await store.getChat(body.chatId).catch(() => null) : null
       return { ...cardSummary(card), prefixChange: chat?.cardId === card.id ? await mountChange(store, chat, card) : null }
     }],
+    ['PUT', /^\/api\/cards\/([\w-]+)\/defaults$/, async ([id], body) => store.withCard(id, async () => {
+      const card = await store.getCard(id)
+      if (body?.defaultCast !== undefined) {
+        const cleaned = cleanDefaultCast(body.defaultCast)
+        if (cleaned) card.defaultCast = cleaned
+        else delete card.defaultCast
+      }
+      if (Array.isArray(body?.worldbookIds)) {
+        card.worldbookIds = [...new Set(body.worldbookIds.filter(x => typeof x === 'string' && x.trim()).map(x => x.trim()))]
+      }
+      await store.saveCard(card)
+      return { card: cardSummary(card) }
+    })],
 
     // A card's own worldbook entry by entry (worldbook.mjs editBook); chats know it as card-<id>.
     ['GET', /^\/api\/cards\/([\w-]+)\/book$/, async ([id]) => {
@@ -2951,7 +3480,7 @@ export function createApp({ dataRoot, proxy, onShutdown, idleExitMs = 0, edition
       if (!card.book) throw httpError(404, msg`这张卡没有自带世界书`)
       return bookView(card.book, `card-${card.id}`)
     }],
-    ['PUT', /^\/api\/cards\/([\w-]+)\/book$/, async ([id], body) => {
+    ['PUT', /^\/api\/cards\/([\w-]+)\/book$/, async ([id], body) => store.withCard(id, async () => {
       const card = await store.getCard(id)
       // A card without a book of its own gets one with its first entry (修改角色卡).
       if (!card.book && body?.add) ensureBook(card)
@@ -2959,7 +3488,7 @@ export function createApp({ dataRoot, proxy, onShutdown, idleExitMs = 0, edition
       const { prefix, added } = editBook(card.book, body ?? {})
       await store.saveCard(card)
       return { ...bookView(card.book, `card-${card.id}`), prefix, added, card: cardSummary(card) }
-    }],
+    })],
     // A card's own worldbook out of the card: as SillyTavern's world file (导出), or as an
     // imported book of its own (抽出, named `name`) that other cards can mount or every
     // chat can use (全局). The card keeps its own.
@@ -3240,24 +3769,364 @@ export function createApp({ dataRoot, proxy, onShutdown, idleExitMs = 0, edition
       for (const head of heads) if (head.trial && !forge.trialRunning(head.cardId)) await store.deleteChat(head.id).catch(() => {})
       return heads.filter(head => !head.trial).map(head => head.summary)
     }],
-    ['POST', /^\/api\/chats$/, async (_, body) => chatView(await createChat(store, String(body.cardId), Number(body.greetingIndex) || 0, { plotId: typeof body.plotId === 'string' ? body.plotId : '' }))],
-    // A card's welcome page switching the first message to another of its openings (before the first turn), or to
-    // one it wrote itself (`text`: an opening it had the model write).
+    ['POST', /^\/api\/chats$/, async (_, body) => {
+      const cardId = String(body.cardId)
+      const story = await store.getCard(cardId)
+      if (/^original-[0-9a-f]{24}$/.test(cardId)) {
+        const card = story
+        if (card.originalStart?.snapshot) {
+          const saved = card.originalStart.relationship
+          if (saved?.versionId) {
+            const { eventId, side } = card.originalStart.snapshot
+            const snapshot = originalCanonSnapshot(saved, { eventId, side })
+            return chatView(await createChat(store, cardId, 0, null, { originalSnapshot: snapshot, originalRelationship: saved }))
+          }
+          const timeline = saved ? await relationshipWorldbooks.read(saved.bookId).catch(error => {
+            if (error.status !== 404) throw error
+            return saved
+          }) : null
+          const originalRelationship = timeline?.events.some(event => event.id === card.originalStart.snapshot.eventId) ? timeline : saved
+          const snapshot = await withOriginalGraph(card.originalStart.snapshot, Boolean(originalRelationship))
+          return chatView(await createChat(store, cardId, 0, null, { originalSnapshot: snapshot, originalRelationship }))
+        }
+      }
+      const castOptions = {
+        plotId: story.originalOpening ? '' : typeof body.plotId === 'string' ? body.plotId : '',
+        actorIds: Array.isArray(body.actorIds) ? body.actorIds : story.originalOpening ? story.defaultCast?.actorIds ?? [] : [],
+        playerActorId: typeof body.playerActorId === 'string' ? body.playerActorId : story.originalOpening ? story.defaultCast?.playerActorId ?? '' : '',
+        extraBookIds: Array.isArray(body.extraBookIds) ? body.extraBookIds : [],
+        ...(body.creation !== undefined ? { creation: body.creation } : {}),
+        ...(typeof body.creationToken === 'string' && body.creationToken.trim() ? { creationToken: body.creationToken.trim() } : {}),
+      }
+      if (story.originalOpening) castOptions.forgedOriginal = await loadOriginalStart(story.originalOpening)
+      const book = cardId === DIRECT_CARD ? null : await rulebooks.read(cardId)
+      if (book?.system === COC7) {
+        let cocInput = body.coc7
+        if (!cocInput && castOptions.playerActorId) {
+          const pc = await store.actors.get(castOptions.playerActorId).catch(() => null)
+          if (pc?.sheets?.coc7) {
+            cocInput = normalizeCocInput({ ...pc.sheets.coc7, name: pc.name })
+          }
+        }
+        return chatView(await createChat(store, cardId, Number(body.greetingIndex) || 0, newCoC(cocInput ?? book.coc7Start), castOptions))
+      }
+      if (body.coc7 != null) throw httpError(409, msg`请先在角色卡的游戏规则里选 CoC7`)
+      return chatView(await createChat(store, cardId, Number(body.greetingIndex) || 0, null, { ...castOptions, rulebook: book }))
+    }],
+    // Standalone Actors (NPC + PC) and cross-story chat / adventure settlement
+    ['GET', /^\/api\/actors$/, async () => ({ actors: await store.actors.list() })],
+    ['POST', /^\/api\/actors$/, async (_, body) => ({ actor: await store.actors.save(null, body) })],
+    ['POST', /^\/api\/actors\/avatar\/draw$/, (_, body) => media.drawActorAvatar(body?.profile, body?.description, AbortSignal.timeout(600000), drawChoiceOf(body))],
+    ['POST', /^\/api\/actors\/import$/, (_, body) => store.actors.importPackage(body?.package, { onConflict: body?.onConflict })],
+    ['POST', /^\/api\/actors\/batch-group$/, async (_, body) => store.actors.batchGroup(body ?? {})],
+    ['GET', /^\/api\/actors\/([\w-]+)$/, async ([id]) => ({ actor: await store.actors.get(id) })],
+    ['GET', /^\/api\/actors\/([\w-]+)\/usage$/, async ([id]) => {
+      await store.actors.get(id)
+      const [cards, heads] = await Promise.all([store.listCards(), store.chatHeads(null, chatSummary)])
+      const usedCards = cards
+        .filter(c => !c.direct && (c.defaultCast?.playerActorId === id || (c.defaultCast?.actorIds ?? []).includes(id)))
+        .map(c => ({ id: c.id, name: c.name, role: c.defaultCast?.playerActorId === id ? 'pc' : 'npc' }))
+      const usedChats = heads
+        .filter(h => !h.trial && (h.summary.playerActorId === id || (h.summary.actorIds ?? []).includes(id)))
+        .map(h => ({ id: h.id, cardId: h.summary.cardId, title: h.summary.title, updatedAt: h.summary.updatedAt, isActorChat: Boolean(h.summary.isActorChat) }))
+      return { cards: usedCards, chats: usedChats }
+    }],
+    ['PUT', /^\/api\/actors\/([\w-]+)$/, async ([id], body) => ({ actor: await store.actors.save(id, body) })],
+    ['DELETE', /^\/api\/actors\/([\w-]+)$/, async ([id]) => store.actors.remove(id)],
+    ['POST', /^\/api\/actors\/([\w-]+)\/avatar$/, async ([id], body) => {
+      const b64 = String(body?.data ?? '').trim()
+      if (!b64) throw httpError(400, msg`缺少图片数据`)
+      const buf = Buffer.from(b64, 'base64')
+      if (buf.length > MAX_AVATAR) throw httpError(413, msg`图片太大`)
+      return { actor: await store.actors.saveAvatar(id, buf, String(body?.type ?? 'image/png')) }
+    }],
+    ['POST', /^\/api\/actors\/([\w-]+)\/sprites$/, async ([id], body) => {
+      const b64 = String(body?.data ?? '').trim()
+      if (!b64) throw httpError(400, msg`缺少立绘数据`)
+      const buf = Buffer.from(b64, 'base64')
+      if (buf.length > MAX_AVATAR) throw httpError(413, msg`立绘太大`)
+      return { actor: await store.actors.saveSprite(id, String(body?.name ?? 'sprite'), buf, String(body?.type ?? 'image/png')) }
+    }],
+    ['DELETE', /^\/api\/actors\/([\w-]+)\/sprites\/([^/]+)$/, async ([id, file]) => {
+      let name
+      try { name = decodeURIComponent(file) } catch { throw httpError(400, msg`无效的文件名`) }
+      return { actor: await store.actors.removeSprite(id, name) }
+    }],
+    ['POST', /^\/api\/actors\/group-chat$/, async (_, body) => chatView(await createActorGroupChat(store, body ?? {}))],
+    ['POST', /^\/api\/actors\/([\w-]+)\/chat$/, async ([id], body) => chatView(await createActorChat(store, id, { playerActorId: typeof body?.playerActorId === 'string' ? body.playerActorId : '', extraBookIds: Array.isArray(body?.extraBookIds) ? body.extraBookIds : [] }))],
+    // Global AI Butler ("全局 AI 管家"): system Q&A, live diagnostics, and action proposal preview cards
+    ['GET', /^\/api\/butler\/status$/, () => butler.status()],
+    ['POST', /^\/api\/butler\/ask$/, (_, body) => butler.ask(body ?? {})],
+    ['POST', /^\/api\/butler\/apply$/, (_, body) => butler.apply(body ?? {})],
+    ['POST', /^\/api\/actors\/assistant$/, async (_, body) => {
+      const messages = Array.isArray(body?.messages) ? body.messages.filter(m => (m?.role === 'user' || m?.role === 'assistant') && typeof m?.content === 'string' && m.content.trim()).slice(-12) : []
+      if (!messages.length) throw httpError(400, msg`请输入你想创建或修改的人物要求`)
+      const draft = body?.draft && typeof body.draft === 'object' ? body.draft : {}
+      const activeSheet = String(body?.activeSheet || 'none')
+      const replyText = await engine.askHelper(null, {
+        system: [
+          '你是 CicaTavern 的独立人物卡创作与修改助手。用户会和你多轮沟通来新建或修改人物细节。',
+          '请始终只输出合法 JSON（不要 markdown 代码块），格式如下：',
+          '{"reply":"用中文回复用户：简述你补充/修改了什么，或提出1个简短的细化建议","patch":{"name":"...","aliases":["..."],"summary":"一句话定位","appearance":"外貌","personality":"性格","speechStyle":"说话风格与口癖","background":"背景故事","sheets":{}}}',
+          '规则：',
+          '1. patch 里只放需要创建或修改的字段；未提及的字段不要乱改。',
+          `2. 当前规则卡面为 "${activeSheet}"：`,
+          '   - 若为 "coc7"（或用户要求 CoC7），可输出 patch.sheets.coc7 = { attributes:{str,con,dex,app,pow,int,siz,edu}, hp, mp, san, luck, skills:{"技能名":数值}, items:["物品：效果"] }；',
+          '   - 若为 "native"（或用户要求原生RPG/技能装备），可输出 patch.sheets.native = { rank:"境界/等级", attributes:"属性概括", skills:["技能名：效果说明"], equipment:["装备名：属性/效果"], items:["物品：效果"], statuses:["状态：效果"] }；',
+          '   - 若为 "none"，patch.sheets 可省略。',
+          `3. 当前人物草稿：${JSON.stringify(draft).slice(0, 2200)}`,
+        ].join('\n'),
+        messages,
+      })
+      const raw = String(replyText ?? '').trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim()
+      const start = raw.indexOf('{')
+      const end = raw.lastIndexOf('}')
+      if (start >= 0 && end > start) {
+        const candidate = raw.slice(start, end + 1)
+        for (const suffix of ['', '}', '}}']) {
+          try {
+            const parsed = JSON.parse(candidate + suffix)
+            return {
+              reply: String(parsed?.reply || '已为你生成/调整人物设定，可点击下方按钮应用到表单。'),
+              patch: parsed?.patch && typeof parsed.patch === 'object' ? parsed.patch : null,
+            }
+          } catch {}
+        }
+      }
+      return { reply: raw || '已收到，请继续描述你想调整的细节。', patch: null }
+    }],
+    ['POST', /^\/api\/cards\/([\w-]+)\/unpack-actor$/, async ([id]) => {
+      // Phase 1: story menu extraction is read-only preview; reject legacy write requests without touching actors.
+      await store.getCard(id)
+      throw httpError(409, msg`此旧入口已停用，请刷新页面后选择「整理登场人物」`)
+    }],
+    ['GET', /^\/api\/cards\/([\w-]+)\/cast-organize$/, ([id], _, url) => cardCast.preview(id, { draftId: url.searchParams.get('draftId') ?? '' })],
+    ['POST', /^\/api\/cards\/([\w-]+)\/cast-organize$/, ([id], body) => cardCast.apply(id, body)],
+    ['DELETE', /^\/api\/cards\/([\w-]+)\/cast-organize\/pending$/, ([id]) => cardCast.clearPending(id)],
+    ['POST', /^\/api\/chats\/([\w-]+)\/settle$/, async ([id]) => {
+      const chat = await store.getChat(id)
+      const active = activePath(chat)
+
+      const actorIds = [...new Set([...(chat.playerActorId ? [chat.playerActorId] : []), ...(chat.actorIds ?? [])])]
+      const [actors, card, allBooks] = await Promise.all([
+        store.actors.getMany(actorIds),
+        store.getCard(chat.cardId).catch(() => null),
+        store.listBooks(),
+      ])
+      const rulebook = chat.cardId !== DIRECT_CARD ? await rulebooks.read(chat.cardId).catch(() => null) : null
+      const ruleSystem = chat.coc7 ? 'coc7' : (rulebook && rulesOn(rulebook) ? 'native' : 'story')
+      const tip = active.at(-1)
+      const nativeSheet = ruleSystem === 'native' ? sheetOf(rulebook, sheetOnPath(active), tip?.state ?? chat.nodes?.root?.state) : null
+      const { byActor, transcript } = settlementEvidence(active, actors)
+      const legacyViewpoint = !active.some(node => node.memoryViewpoint)
+      if (!actors.length && (!transcript.trim() || card?.direct)) {
+        return { storyTitle: chat.title, ruleSystem, items: [], worldEvents: [], worldbooks: allBooks.map(bookSummary), defaultBookId: '__new__', hasCardBook: Boolean(card && !card.direct) }
+      }
+      const playerKey = chat.playerActorId || 'player'
+      const playerName = chat.names?.user || '玩家'
+      let parsedByActor = {}
+      let parsedWorldEvents = []
+      const witnessed = a => byActor.get(a.id)
+      try {
+        const actorBrief = actors.length
+          ? actors.map(a => {
+              const prevRel = a.relations?.[playerKey] || a.relations?.player
+              const relText = prevRel?.impression ? `已有对「${playerName}」印象：${prevRel.impression}` : '尚无印象'
+              const ruleTags = [a.sheets?.coc7 ? `CoC7(SAN:${a.sheets.coc7.san},HP:${a.sheets.coc7.hp})` : '', a.sheets?.native ? `原生RPG(阶位:${a.sheets.native.rank || '未定'})` : ''].filter(Boolean).join('/')
+              const evidence = witnessed(a)
+              return `- actorId=${a.id} | 名字=${a.name} | 定位=${a.kind === 'pc' ? '玩家角色' : 'NPC'}${ruleTags ? ` | 规则=${ruleTags}` : ''} | ${relText}\n可核对的个人经历：${JSON.stringify({ records: evidence.facts.map(r => [r.id, r.basis, r.state, r.note, r.quote]), excerpts: evidence.extracts })}`
+            }).join('\n')
+          : '（本局暂无独立人物卡，仅提炼重要世界/剧情既定事实词条）'
+        const ruleHint = nativeSheet
+          ? `\n当前原生RPG主角面板：阶位=${rankNow(nativeSheet, rulebook) || '未定'} | 技能=${(nativeSheet.skills ?? []).join('、') || '无'} | 已有物品=${(nativeSheet.things ?? []).map(x => x.name).slice(0, 12).join('、') || '无'}`
+          : ''
+        const replyText = await engine.askHelper(chat, {
+          system: [
+            '你是跑团与剧情结算助手。请根据剧情总结参演人物经历成长，以及可沉淀为世界书的既定重要事实/设定变更，只输出合法 JSON（不要 markdown 代码块），格式：',
+            '{"items":[{"actorId":"...","summary":"本场经历一句话摘要(40-100字)","changes":"状态/装备/心理变化","keywords":["地点/人名/道具等2-4个关键词"],"importance":2,"relation":{"bond":"关系定位如伙伴/搭档/宿敌","attitude":"态度如信任/警惕/亲近","impression":"合并旧印象与本场新变化后的最新印象(<=120字)"},"sanDelta":0,"hpDelta":0,"luckDelta":0,"addItems":[],"newRank":"","addSkills":[],"addEquipment":[],"addStatuses":[]}],"worldEvents":[{"comment":"词条标题(<=24字)","keys":["触发关键词1","关键词2"],"content":"已发生的重要历史/人物命运/设定变化(40-160字)"}]}',
+            '注意：1) 玩家角色(pc)的 relation 可留空对象 {}；2) 数值/阶位/技能/装备/状态仅在剧情明确变化时填写，否则填0、""或[]；3) worldEvents 提炼 0-3 条真正会影响后续故事的持久事实，琐事不要写。',
+            '每人的摘要只写个人原话、个人记录或其亲历的事；仅被提及和缺席均不能算知情。保留长期承诺、来源及已改变的后果。未见证的事件只列入世界事纪。找不到依据的人省略。',
+          ].join('\n'),
+          messages: [{ role: 'user', content: `故事：${chat.title}\n规则体系：${ruleSystem}\n玩家名：${playerName}${ruleHint}\n参演人物与个人依据：\n${actorBrief}\n\n本分支早中晚的剧情摘录：\n${transcript}` }],
+        })
+        const raw = String(replyText ?? '').trim()
+        const jsonMatch = raw.match(/\{[\s\S]*\}/)
+        if (jsonMatch) {
+          const parsed = JSON.parse(jsonMatch[0])
+          for (const row of parsed?.items ?? []) {
+            if (row?.actorId) parsedByActor[row.actorId] = row
+          }
+          parsedWorldEvents = Array.isArray(parsed?.worldEvents) ? parsed.worldEvents : []
+        }
+      } catch { /* Verified personal records can still be offered for review. */ }
+      const mountedFirst = (chat.extraBookIds ?? []).find(bid => allBooks.some(b => b.id === bid))
+        || (card?.worldbookIds ?? []).find(bid => allBooks.some(b => b.id === bid))
+        || '__new__'
+      return {
+        storyTitle: chat.title,
+        sourceNodeId: tip?.id,
+        ruleSystem,
+        playerKey,
+        playerName,
+        hasCardBook: Boolean(card && !card.direct),
+        defaultBookId: mountedFirst,
+        worldbooks: allBooks.map(bookSummary),
+        items: actors.map(a => {
+          const evidence = witnessed(a)
+          const hasEvidence = evidence.facts.length || evidence.extracts.length || (legacyViewpoint && a.id === chat.playerActorId)
+          const ai = hasEvidence ? parsedByActor[a.id] ?? {} : {}
+          const prevRel = a.relations?.[playerKey] || a.relations?.player || {}
+          return {
+            actorId: a.id,
+            name: a.name,
+            kind: a.kind,
+            hasCoc7: Boolean(a.sheets?.coc7),
+            hasNative: Boolean(a.sheets?.native),
+            summary: String(ai.summary || evidence.facts.map(r => r.note).slice(-3).join('。')).trim(),
+            changes: String(ai.changes || '').trim(),
+            keywords: Array.isArray(ai.keywords) ? ai.keywords.map(k => String(k).trim()).filter(Boolean).slice(0, 6) : [],
+            importance: Math.max(1, Math.min(3, Math.round(Number(ai.importance) || 2))),
+            pinned: false,
+            relation: a.kind === 'pc' ? null : {
+              bond: String(ai.relation?.bond ?? prevRel.bond ?? '').trim(),
+              attitude: String(ai.relation?.attitude ?? prevRel.attitude ?? '').trim(),
+              impression: String(ai.relation?.impression ?? prevRel.impression ?? '').trim(),
+            },
+            sanDelta: Number(ai.sanDelta) || 0,
+            hpDelta: Number(ai.hpDelta) || 0,
+            luckDelta: Number(ai.luckDelta) || 0,
+            addItems: Array.isArray(ai.addItems) ? ai.addItems.map(s => String(s).trim()).filter(Boolean) : [],
+            newRank: typeof ai.newRank === 'string' ? ai.newRank.trim().slice(0, 60) : '',
+            addSkills: Array.isArray(ai.addSkills) ? ai.addSkills.map(s => String(s).trim()).filter(Boolean) : [],
+            addEquipment: Array.isArray(ai.addEquipment) ? ai.addEquipment.map(s => String(s).trim()).filter(Boolean) : [],
+            addStatuses: Array.isArray(ai.addStatuses) ? ai.addStatuses.map(s => String(s).trim()).filter(Boolean) : [],
+          }
+        }),
+        worldEvents: parsedWorldEvents
+          .map(ev => ({
+            comment: String(ev?.comment ?? '').trim().slice(0, 60),
+            keys: Array.isArray(ev?.keys) ? ev.keys.map(k => String(k).trim()).filter(Boolean).slice(0, 6) : [],
+            content: String(ev?.content ?? '').trim().slice(0, 1200),
+          }))
+          .filter(ev => ev.content),
+      }
+    }],
+    ['POST', /^\/api\/chats\/([\w-]+)\/settle\/apply$/, async ([id], body) => {
+      const chat = await store.getChat(id)
+      if (body?.sourceNodeId && activePath(chat).at(-1)?.id !== body.sourceNodeId) throw httpError(409, msg`对话分支已变化，请重新预览结算。`)
+      const items = Array.isArray(body?.items) ? body.items : []
+      const playerKey = String(body?.playerKey || chat.playerActorId || 'player')
+      const playerName = String(body?.playerName || chat.names?.user || '玩家')
+      const updated = []
+      for (const item of items) {
+        if (!item?.actorId || !String(item.summary ?? '').trim()) continue
+        const sheetDelta = {}
+        const hasAddItems = Array.isArray(item.addItems) && item.addItems.length
+        if (item.sanDelta || item.hpDelta || item.luckDelta || hasAddItems) {
+          sheetDelta.coc7 = { sanDelta: item.sanDelta, hpDelta: item.hpDelta, luckDelta: item.luckDelta, addItems: item.addItems }
+        }
+        const hasNativeDelta = Boolean(
+          String(item.newRank ?? '').trim()
+          || hasAddItems
+          || (Array.isArray(item.addSkills) && item.addSkills.length)
+          || (Array.isArray(item.addEquipment) && item.addEquipment.length)
+          || (Array.isArray(item.addStatuses) && item.addStatuses.length)
+        )
+        if (hasNativeDelta) {
+          sheetDelta.native = {
+            rank: item.newRank,
+            addItems: item.addItems,
+            addSkills: item.addSkills,
+            addEquipment: item.addEquipment,
+            addStatuses: item.addStatuses,
+          }
+        }
+        const relationUpdate = item.relation && (item.relation.impression || item.relation.bond || item.relation.attitude)
+          ? { targetKey: playerKey, label: playerName, ...item.relation }
+          : null
+        updated.push(await store.actors.appendChronicle(item.actorId, {
+          ...(body.sourceNodeId ? { sourceChatId: chat.forkedFrom?.storyId || chat.forkedFrom?.chatId || chat.id, sourceNodeId: body.sourceNodeId } : {}),
+          storyTitle: String(body?.storyTitle || chat.title || '').slice(0, 80),
+          summary: String(item.summary).trim(),
+          changes: String(item.changes ?? '').trim(),
+          keywords: Array.isArray(item.keywords) ? item.keywords : [],
+          importance: Number(item.importance) || 2,
+          pinned: Boolean(item.pinned),
+        }, sheetDelta, relationUpdate))
+      }
+      const worldEvents = (Array.isArray(body?.worldEvents) ? body.worldEvents : [])
+        .map(ev => ({
+          comment: String(ev?.comment ?? '').trim().slice(0, 60) || String(body?.storyTitle || chat.title || msg`剧终纪事`).slice(0, 40),
+          keys: Array.isArray(ev?.keys) ? ev.keys.map(k => String(k).trim()).filter(Boolean).slice(0, 8) : [],
+          content: String(ev?.content ?? '').trim().slice(0, 2000),
+        }))
+        .filter(ev => ev.content)
+      let worldCount = 0
+      let worldBookId = null
+      let worldBookCreated = false
+      if (worldEvents.length) {
+        const target = String(body?.worldTarget || '__new__')
+        if (target === 'card' && chat.cardId !== DIRECT_CARD) {
+          const card = await store.getCard(chat.cardId)
+          card.book ??= emptyBook(`${card.name} 内嵌世界书`)
+          for (const ev of worldEvents) {
+            editBook(card.book, { add: { keys: ev.keys, comment: ev.comment, content: ev.content, enabled: true } })
+            worldCount++
+          }
+          await store.saveCard(card)
+          worldBookId = `card-${card.id}`
+        } else {
+          let book
+          if (target === '__new__') {
+            book = emptyBook(String(body?.newBookName || `${chat.title} · 纪事`).trim().slice(0, 60) || `${chat.title} · 纪事`)
+            worldBookCreated = true
+          } else {
+            book = await store.getBook(target)
+          }
+          for (const ev of worldEvents) {
+            editBook(book, { add: { keys: ev.keys, comment: ev.comment, content: ev.content, enabled: true } })
+            worldCount++
+          }
+          const saved = await store.saveBook(book)
+          worldBookId = saved.id
+        }
+      }
+      return { ok: true, count: updated.length, worldCount, worldBookId, worldBookCreated }
+    }],
+    ['POST', /^\/api\/chats\/([\w-]+)\/cast\/save-pc\/preview$/, ([id], body) => previewSavePc({
+      store,
+      rulebooks,
+      engine,
+      chatId: id,
+      nodeId: typeof body?.nodeId === 'string' ? body.nodeId : null,
+    })],
+    ['POST', /^\/api\/chats\/([\w-]+)\/cast\/save-pc$/, ([id], body) => applySavePc({
+      store,
+      rulebooks,
+      chatId: id,
+      body,
+    })],
+    ['POST', /^\/api\/chats\/([\w-]+)\/cast\/save-npcs\/preview$/, ([id], body) => previewSaveNpcs({
+      store,
+      engine,
+      chatId: id,
+      nodeId: typeof body?.nodeId === 'string' ? body.nodeId : null,
+      focusName: typeof body?.focusName === 'string' ? body.focusName : '',
+    })],
+    ['POST', /^\/api\/chats\/([\w-]+)\/cast\/save-npcs$/, ([id], body) => applySaveNpcs({
+      store,
+      chatId: id,
+      body,
+    })],
+    ['POST', /^\/api\/chats\/([\w-]+)\/coc7$/, async ([id], body) => chatView(await engine.resolveCoC(id, body))],
+    // A card's welcome page switching the first message to another of its openings (before the first turn).
     ['POST', /^\/api\/chats\/([\w-]+)\/opening$/, ([id], body) => {
       // The first turn being written answers the opening it was sent with.
       if (engine.isRunning(id)) throw httpError(409, msg`正在生成，先停止`)
       const text = typeof body?.text === 'string' ? body.text : undefined
-      return store.withChat(id, async () => {
-        const chat = await switchOpening(store, await store.getChat(id), Number(body?.index), text)
-        // An opening a plugin's frame wrote: kept on it (专门复核 W1).
-        const by = text !== undefined ? await writersOf(body?.by) : null
-        const opening = by ? activePath(chat).find(node => node.role === 'assistant') : null
-        if (opening) {
-          notePluginWrite(chat, by, opening.id)
-          return chatView(await store.saveChat(chat))
-        }
-        return chatView(chat)
-      })
+      return store.withChat(id, async () => chatView(await switchOpening(store, await store.getChat(id), Number(body?.index), {
+        text, creation: body?.creation, by: text !== undefined ? await writersOf(body?.by) : null,
+      })))
     }],
     // `frameInfo=1`: what its card's frames read too (frame-info), from the same reading of a long chat's file.
     ['GET', /^\/api\/chats\/([\w-]+)$/, async ([id], _, url) => {
@@ -3273,23 +4142,318 @@ export function createApp({ dataRoot, proxy, onShutdown, idleExitMs = 0, edition
       const pluginWriters = (await store.getSettings()).pluginWriters ?? {}
       return { ...view, running: engine.isRunning(id), ...tidyState(id), ...frameInfo, pluginWriters, pluginWritersStamp }
     }],
+    ['GET', /^\/api\/chats\/([\w-]+)\/console$/, async ([id]) => {
+      const chat = await store.getChat(id)
+      const card = await store.getCard(chat.cardId).catch(() => null)
+      const rulebook = chat.cardId !== DIRECT_CARD ? await rulebooks.read(chat.cardId).catch(() => null) : null
+      const active = activePath(chat)
+      const tip = active.at(-1)
+      const mem = memoryView(chat)
+      const previewEntries = (entries, limit = 30) => (entries ?? []).slice(0, limit).map(e => ({
+        uid: e.uid,
+        title: e.comment || (e.keys?.length ? e.keys.slice(0, 2).join('、') : msg`未命名条目`),
+        enabled: e.enabled !== false,
+        constant: Boolean(e.constant),
+        keys: (e.keys ?? []).slice(0, 4),
+      }))
+      const cardSet = new Set(card?.worldbookIds ?? [])
+      const mountedIds = [...new Set([...(card?.worldbookIds ?? []), ...(chat.extraBookIds ?? [])])]
+      const mountedBooks = await Promise.all(mountedIds.map(bid => store.getBook(bid).catch(() => null)))
+      const mountedBookPreviews = mountedBooks.filter(Boolean).map(b => ({
+        id: b.id,
+        name: b.name,
+        source: cardSet.has(b.id) ? 'card' : 'extra',
+        entryCount: (b.entries ?? []).length,
+        entriesPreview: previewEntries(b.entries, 15),
+      }))
+      const nativeSheet = !isCoC(chat) && rulebook && rulesOn(rulebook)
+        ? sheetOf(rulebook, sheetOnPath(active), tip?.state ?? chat.nodes?.root?.state)
+        : null
+      const allActors = store.actors ? await store.actors.list().catch(() => []) : []
+      const actorMap = new Map(allActors.map(a => [a.id, a]))
+      const activeActors = (chat.actorIds ?? []).map(aid => actorMap.get(aid)).filter(Boolean)
+      const appearing = detectAppearingCharacters({ chat, card, activeActors, allActors })
+      return {
+        chat: { ...chatView(chat), running: engine.isRunning(id) },
+        card: card ? {
+          id: card.id,
+          name: chat.isActorChat ? (chat.title || msg`自由对话`) : card.name,
+          direct: Boolean(card.direct),
+          creatorNotes: card.creatorNotes || '',
+          scenario: chat.isActorChat ? (chat.actorScenario || (chat.actorIds?.length > 1 ? msg`跨故事自由群聊` : msg`跨故事自由私聊`)) : (card.scenario || ''),
+          description: card.description || '',
+          system: rulebook?.system || '',
+          roster: card.media?.roster ?? [],
+          defaultCast: card.defaultCast ?? null,
+          bookEntriesCount: (card.book?.entries ?? []).length,
+          bookEntriesPreview: previewEntries(card.book?.entries, 30),
+          worldbookIds: card.worldbookIds ?? [],
+        } : null,
+        mountedBookPreviews,
+        turns: storyTurns(active),
+        memoryCount: mem?.entries?.length ?? 0,
+        memoryPreview: (mem?.entries ?? []).slice(-4),
+        tipState: tip?.state && Object.keys(tip.state).length ? tip.state : (chat.nodes?.root?.state ?? {}),
+        cocState: isCoC(chat) ? resourcesAt(chat, tip) : null,
+        gameState: nativeSheet ? {
+          rank: rankNow(nativeSheet, rulebook),
+          level: nativeSheet.level ?? 1,
+          life: nativeSheet.life,
+          maxLife: nativeSheet.maxLife,
+          energy: nativeSheet.energy,
+          maxEnergy: nativeSheet.maxEnergy,
+          energyName: rulebook.energyName || msg`气力`,
+          attributes: nativeSheet.attributes,
+          skills: nativeSheet.skills ?? [],
+          things: (nativeSheet.things ?? []).slice(0, 20),
+          conditions: (nativeSheet.conditions ?? []).map(c => c.name),
+        } : null,
+        appearingCharacters: appearing.list,
+        npcParticipants: npcParticipantsFor(chat, appearing.list, activeActors, card?.media?.roster),
+        departedNames: appearing.departedNames,
+        pendingTransitions: appearing.pendingTransitions,
+      }
+    }],
+    ['PUT', /^\/api\/chats\/([\w-]+)\/voice-narration$/, ([id], body) => {
+      const mode = body?.mode
+      if (!['legacy', 'dialogue', 'smart'].includes(mode)) throw httpError(400, msg`旁白模式无效`)
+      return store.withChat(id, async () => {
+        const chat = await store.getChat(id)
+        if ((chat.voiceNarrationMode ?? 'legacy') !== mode) {
+          if (mode === 'legacy') delete chat.voiceNarrationMode
+          else chat.voiceNarrationMode = mode
+          await store.saveChat(chat)
+        }
+        return { voiceNarrationMode: mode }
+      })
+    }],
+    ['PUT', /^\/api\/chats\/([\w-]+)\/reply-pace$/, ([id], body) => {
+      const pace = cleanReplyPace(body?.pace)
+      if (pace === undefined) throw httpError(400, msg`回复节奏设置无效。固定字数请填写 1 到 8000 的整数。`)
+      return store.withChat(id, async () => {
+        const chat = await store.getChat(id)
+        if (JSON.stringify(chat.replyPace ?? null) !== JSON.stringify(pace)) {
+          if (pace) chat.replyPace = pace
+          else delete chat.replyPace
+          await store.saveChat(chat)
+        }
+        return { replyPace: pace }
+      })
+    }],
     ['PUT', /^\/api\/chats\/([\w-]+)$/, ([id], body) => store.withChat(id, async () => {
       const chat = await store.getChat(id)
+      const sceneDepartures = Array.isArray(body.sceneDepartures) ? body.sceneDepartures.filter(d => d && typeof d.name === 'string' && d.name.trim()) : []
+      const participantChanges = Array.isArray(body.npcParticipationChanges) ? body.npcParticipationChanges : []
+      const preserveParticipation = body.preserveNpcParticipation === true
+      const castChanged = body.actorIds !== undefined || body.playerActorId !== undefined || body.extraBookIds !== undefined || sceneDepartures.length > 0
+      if ((castChanged || participantChanges.length) && engine.isRunning(id)) throw httpError(409, msg`正在生成，先停止`)
+      const beforePcId = chat.playerActorId || ''
+      const beforePcName = chat.names?.user || ''
+      const beforeNpcIds = [...(chat.actorIds ?? [])]
+      const activeBefore = activePath(chat)
+      const baseNodeId = activeBefore.at(-1)?.id || 'root'
       if (typeof body.title === 'string' && body.title.trim()) chat.title = body.title.trim().slice(0, 80)
       // A chat's own model; empty follows the global default. Caches are per model,
       // so switching costs one full cache write on the next turn.
-      if (body.model !== undefined) chat.model = body.model ? modelRef(body.model) : null
-      // 联网: the provider searches the web for this chat's turns when the model asks (models that can).
-      if (body.webSearch !== undefined) chat.webSearch = Boolean(body.webSearch)
+      if (body.model !== undefined) {
+        const model = body.model ? modelRef(body.model) : null
+        if (model !== chat.model) chat.thinking = null
+        chat.model = model
+      }
+      // The player can try any connection from the globe; keep the switch off when there is no search adapter.
+      if (body.webSearch !== undefined) {
+        chat.webSearch = false
+        if (body.webSearch) {
+          const ref = chat.model || (await store.getSettings()).model
+          chat.webSearch = providerChoices(await textProviders(store)).some(choice => choice.id === ref && choice.search)
+        }
+      }
       // 应用帮助 (直连对话): the assistant answers about the app from its help docs and source (help.mjs).
       if (body.appHelp !== undefined) chat.appHelp = Boolean(body.appHelp)
       // 群聊显示 (plans/27): how the chat shows its replies, kept with it.
       if (body.group !== undefined) chat.group = body.group ? { on: true } : null
       // Its own 思考 for its replies (providers.mjs chatReasoning); empty follows the provider and the settings.
-      if (body.thinking !== undefined) chat.thinking = CHAT_THINKING.includes(body.thinking) ? body.thinking : null
+      if (body.thinking !== undefined) {
+        const ref = chat.model || (await store.getSettings()).model
+        const allowed = isProviderRef(ref)
+          ? providerChoices(await textProviders(store)).find(choice => choice.id === modelEffortRef(ref))?.reasoningEfforts ?? []
+          : CHAT_THINKING
+        if (body.thinking && !allowed.includes(body.thinking)) throw httpError(400, '所选模型不支持这个思考强度。')
+        chat.thinking = body.thinking || null
+      }
+      if (body.playerActorId !== undefined) {
+        const pcId = typeof body.playerActorId === 'string' ? body.playerActorId.trim() : ''
+        if (pcId) chat.playerActorId = pcId
+        else delete chat.playerActorId
+      }
+      if (body.actorIds !== undefined) {
+        const ids = Array.isArray(body.actorIds)
+          ? [...new Set(body.actorIds.map(s => String(s ?? '').trim()).filter(s => s && s !== chat.playerActorId))]
+          : []
+        if (ids.length) chat.actorIds = ids
+        else delete chat.actorIds
+      } else if (body.playerActorId !== undefined && chat.playerActorId && Array.isArray(chat.actorIds)) {
+        const filtered = chat.actorIds.filter(aid => aid !== chat.playerActorId)
+        if (filtered.length) chat.actorIds = filtered
+        else delete chat.actorIds
+      }
+      if (body.extraBookIds !== undefined) {
+        const bookIds = Array.isArray(body.extraBookIds) ? [...new Set(body.extraBookIds.map(s => String(s ?? '').trim()).filter(Boolean))] : []
+        if (bookIds.length) chat.extraBookIds = bookIds
+        else delete chat.extraBookIds
+      }
+      const afterPcId = chat.playerActorId || ''
+      const afterNpcIds = chat.actorIds ?? []
+      const npcChanged = body.actorIds !== undefined || (body.playerActorId !== undefined && beforeNpcIds.length !== afterNpcIds.length)
+      const pcChanged = body.playerActorId !== undefined && beforePcId !== afterPcId
+      let participationAffectsPrefix = false
+      if (npcChanged || pcChanged || sceneDepartures.length || participantChanges.length) {
+        const [card, allActors] = await Promise.all([
+          chat.cardId !== DIRECT_CARD ? store.getCard(chat.cardId).catch(() => null) : Promise.resolve(null),
+          store.actors ? store.actors.list().catch(() => []) : Promise.resolve([]),
+        ])
+        const actorMap = new Map(allActors.map(a => [a.id, a]))
+        const beforeActors = beforeNpcIds.map(aid => actorMap.get(aid)).filter(Boolean)
+        const appearing = detectAppearingCharacters({ chat, card, activeActors: beforeActors, allActors })
+        const appearingByNorm = new Map(appearing.list.map(it => [it.name.trim().toLowerCase(), it]))
+        const roster = card?.media?.roster
+        const participantsBefore = npcParticipantsFor(chat, appearing.list, beforeActors, roster)
+        const afterActors = afterNpcIds.map(aid => actorMap.get(aid)).filter(Boolean)
+        if (preserveParticipation && npcChanged) {
+          // A card can be detached without removing its character from the story.
+          for (const npc of participantsBefore) if (npc.boundToChat) rememberNpcParticipant(chat, npc)
+          for (const npc of npcParticipantsFor(chat, appearing.list, afterActors, roster)) {
+            if (npc.boundToChat) rememberNpcParticipant(chat, npc)
+          }
+        }
+        const reasons = body.transitionReasons && typeof body.transitionReasons === 'object' ? body.transitionReasons : {}
+        const clipReason = v => (typeof v === 'string' ? v.trim().slice(0, 200) : '')
+        const now = new Date().toISOString()
+        chat.castTransitions ??= []
+        const activeIds = new Set(activeBefore.map(n => n.id))
+        const settledIds = new Set()
+        for (const n of activeBefore) for (const tid of n.settledTransitions ?? []) settledIds.add(tid)
+        const removePending = pred => {
+          chat.castTransitions = chat.castTransitions.filter(tr => !(activeIds.has(tr.baseNodeId) && !settledIds.has(tr.id) && pred(tr)))
+        }
+        const addedNpcIds = afterNpcIds.filter(aid => !beforeNpcIds.includes(aid))
+        for (const aid of addedNpcIds) {
+          const actor = actorMap.get(aid)
+          const name = actor?.name || aid
+          const key = name.trim().toLowerCase()
+          if (preserveParticipation && participantsBefore.some(npc => npc.actorId === aid)) continue
+          const hadSameTurnLeave = chat.castTransitions.some(tr => tr.baseNodeId === baseNodeId && !settledIds.has(tr.id) && (tr.kind === 'npc_leave' || tr.kind === 'scene_depart') && (tr.actorId === aid || tr.name.trim().toLowerCase() === key))
+          if (hadSameTurnLeave) {
+            removePending(tr => tr.baseNodeId === baseNodeId && (tr.kind === 'npc_leave' || tr.kind === 'scene_depart') && (tr.actorId === aid || tr.name.trim().toLowerCase() === key))
+            continue
+          }
+          removePending(tr => tr.kind === 'npc_join' && (tr.actorId === aid || tr.name.trim().toLowerCase() === key))
+          chat.castTransitions.push({
+            id: `tr_${newId()}`,
+            baseNodeId,
+            kind: 'npc_join',
+            actorId: aid,
+            name,
+            summary: String(actor?.summary ?? '').trim().slice(0, 140),
+            reason: clipReason(reasons[`join:${aid}`] ?? reasons[aid]),
+            inSceneAtChange: Boolean(appearingByNorm.get(key)?.inScene),
+            createdAt: now,
+          })
+        }
+        const removedNpcIds = preserveParticipation ? [] : beforeNpcIds.filter(aid => !afterNpcIds.includes(aid) && aid !== afterPcId)
+        for (const aid of removedNpcIds) {
+          const actor = actorMap.get(aid)
+          const name = actor?.name || aid
+          const key = name.trim().toLowerCase()
+          const hadSameTurnJoin = chat.castTransitions.some(tr => tr.baseNodeId === baseNodeId && !settledIds.has(tr.id) && tr.kind === 'npc_join' && (tr.actorId === aid || tr.name.trim().toLowerCase() === key))
+          if (hadSameTurnJoin) {
+            removePending(tr => tr.baseNodeId === baseNodeId && tr.kind === 'npc_join' && (tr.actorId === aid || tr.name.trim().toLowerCase() === key))
+            continue
+          }
+          removePending(tr => (tr.kind === 'npc_leave' || tr.kind === 'scene_depart') && (tr.actorId === aid || tr.name.trim().toLowerCase() === key))
+          chat.castTransitions.push({
+            id: `tr_${newId()}`,
+            baseNodeId,
+            kind: 'npc_leave',
+            actorId: aid,
+            name,
+            summary: '',
+            reason: clipReason(reasons[`leave:${aid}`] ?? reasons[aid]),
+            inSceneAtChange: Boolean(appearingByNorm.get(key)?.inScene),
+            createdAt: now,
+          })
+        }
+        for (const dep of sceneDepartures) {
+          const name = String(dep.name).trim().slice(0, 60)
+          const key = name.toLowerCase()
+          const actorId = typeof dep.actorId === 'string' && dep.actorId.trim() ? dep.actorId.trim() : (appearingByNorm.get(key)?.actorId || undefined)
+          const reason = clipReason(dep.reason)
+          removePending(tr => (tr.kind === 'scene_depart' || tr.kind === 'npc_leave' || (tr.kind === 'npc_join' && tr.baseNodeId === baseNodeId)) && tr.name.trim().toLowerCase() === key)
+          chat.castTransitions.push({
+            id: `tr_${newId()}`,
+            baseNodeId,
+            kind: 'scene_depart',
+            ...(actorId ? { actorId } : {}),
+            name,
+            summary: '',
+            reason,
+            inSceneAtChange: Boolean(appearingByNorm.get(key)?.inScene ?? true),
+            createdAt: now,
+          })
+        }
+        if (participantChanges.length) {
+          const participants = new Map(npcParticipantsFor(chat, appearing.list, [...beforeActors, ...afterActors], roster).map(npc => [npc.id, npc]))
+          for (const change of participantChanges) {
+            const npc = participants.get(change?.id)
+            if (!npc || typeof change.active !== 'boolean') {
+              throw httpError(409, msg`当前对话进度或分支已变更，请刷新预览后重试`)
+            }
+            if (npc.active === change.active) continue
+            const reason = clipReason(change.reason)
+            npc.active = change.active
+            npc.reason = reason
+            rememberNpcParticipant(chat, npc)
+            if (afterNpcIds.includes(npc.actorId)) participationAffectsPrefix = true
+            chat.castTransitions = chat.castTransitions.filter(tr => tr.npcId !== npc.id)
+            chat.castTransitions.push({
+              id: `tr_${newId()}`,
+              baseNodeId,
+              kind: change.active ? 'npc_rejoin' : 'npc_remove',
+              npcId: npc.id,
+              actorId: npc.actorId,
+              name: npc.name,
+              reason,
+              createdAt: now,
+            })
+          }
+        }
+        if (pcChanged || (body.pcTransition && typeof body.pcTransition === 'object')) {
+          const beforeActor = beforePcId ? actorMap.get(beforePcId) : null
+          const afterActor = afterPcId ? actorMap.get(afterPcId) : null
+          const pcMode = body.pcTransition?.mode === 'switch' ? 'pc_switch' : (afterPcId ? 'pc_bind' : 'pc_unbind')
+          const reason = clipReason(body.pcTransition?.reason)
+          if (pcChanged || reason || pcMode === 'pc_switch') {
+            removePending(tr => tr.kind === 'pc_bind' || tr.kind === 'pc_unbind' || tr.kind === 'pc_switch')
+            chat.castTransitions.push({
+              id: `tr_${newId()}`,
+              baseNodeId,
+              kind: pcMode,
+              ...(afterPcId ? { actorId: afterPcId } : {}),
+              name: afterActor?.name || beforePcName || msg`主角`,
+              previousName: beforeActor?.name || beforePcName || '',
+              summary: String(afterActor?.summary ?? '').trim().slice(0, 140),
+              reason,
+              inSceneAtChange: true,
+              createdAt: now,
+            })
+          }
+        }
+        pruneCastTransitions(chat)
+      }
+      if (castChanged || participationAffectsPrefix) await rebuildPrompt(store, chat)
       return { ...chatView(await store.saveChat(chat)), running: engine.isRunning(id) }
     })],
-    ['DELETE', /^\/api\/chats\/([\w-]+)$/, async ([id]) => {
+    ['DELETE', /^\/api\/chats\/([\w-]+)$/, ([id]) => store.withChat(id, async () => {
       if (engine.isRunning(id)) throw httpError(409, msg`正在生成，先停止`)
       await store.deleteChat(id)
       await guide.drop(id).catch(() => {})
@@ -3298,7 +4462,7 @@ export function createApp({ dataRoot, proxy, onShutdown, idleExitMs = 0, edition
       await prompts.adoptChat(id).catch(() => {})
       await media.removeChatMedia(id)
       return { ok: true }
-    }],
+    })],
     ['POST', /^\/api\/chats\/([\w-]+)\/select$/, ([id], body) => store.withChat(id, async () => {
       if (engine.isRunning(id)) throw httpError(409, msg`正在生成，先停止`)
       const chat = await store.getChat(id)
@@ -3333,6 +4497,7 @@ export function createApp({ dataRoot, proxy, onShutdown, idleExitMs = 0, edition
     ['PUT', /^\/api\/chats\/([\w-]+)\/plot$/, ([id], body) => store.withChat(id, async () => {
       const chat = await store.getChat(id)
       const active = activePath(chat)
+      if (chat.original && body?.action !== 'stop') throw httpError(409, msg`原作局由「原作进度」推进，不能同时启用剧本。`)
       if (body?.action === 'use') {
         if (engine.isRunning(id)) throw httpError(409, msg`正在生成，先停止`)
         const card = await store.getCard(chat.cardId)
@@ -3539,7 +4704,7 @@ export function createApp({ dataRoot, proxy, onShutdown, idleExitMs = 0, edition
       return { ...chatView(await store.saveChat(chat)), lost }
     })],
     ['POST', /^\/api\/chats\/([\w-]+)\/preview$/, ([id], body) =>
-      engine.previewTurn(id, { parentId: String(body.parentId), input: body.input, marks: turnMarks(body.marks) })],
+      engine.previewTurn(id, { parentId: String(body.parentId), input: body.input, marks: turnMarks(body.marks), outfits: body.outfits === true })],
     // 楼层渲染: { nodeId, texts } → { texts, errors? }, the EJS in what a card's display regex made
     // for one message, rendered at that message; nothing the templates write is kept (engine.renderForDisplay).
     ['POST', /^\/api\/chats\/([\w-]+)\/display-render$/, ([id], body) => engine.renderForDisplay(id, body ?? {})],
@@ -3771,6 +4936,9 @@ export function createApp({ dataRoot, proxy, onShutdown, idleExitMs = 0, edition
     const url = requestUrl(req)
     if (!url) return sendJson(res, 400, { error: msg`地址不对` })
     if (!(await allow(req, res, url))) return
+    if (isolatedPreview && (url.pathname.startsWith('/api/sync/') || url.pathname === '/api/media/stt/local-start')) {
+      return sendJson(res, 403, { error: msg`隔离试用版已停用设备同步和本机转写服务。` })
+    }
     res.logFailures = true
     if (!presence.size) armIdle()
     if (req.method === 'GET' && url.pathname === '/api/presence') return holdPresence(req, res)
@@ -4199,6 +5367,34 @@ export function createApp({ dataRoot, proxy, onShutdown, idleExitMs = 0, edition
       return res.end(data)
     }
 
+    if (req.method === 'GET' && url.pathname === '/api/media/stt/local-status') {
+      if (isolatedPreview) return sendJson(res, 200, { available: false, running: false, model: '', device: '' })
+      const current = await media.settings()
+      return sendJson(res, 200, await localAsrStatus(url.searchParams.get('url') || current.sttUrl))
+    }
+
+    const actorExport = /^\/api\/actors\/([\w-]+)\/export$/.exec(url.pathname)
+    if (req.method === 'GET' && actorExport) {
+      const bundle = await store.actors.exportPackage(actorExport[1], { includeHistory: url.searchParams.get('includeHistory') === '1' })
+      const data = Buffer.from(JSON.stringify(bundle))
+      const filename = encodeURIComponent((bundle.actor.name + '.tavernactor').toWellFormed())
+        .replace(/[!'()*]/g, char => '%' + char.charCodeAt(0).toString(16).toUpperCase())
+      res.writeHead(200, {
+        'content-type': 'application/json; charset=utf-8',
+        'content-length': data.length,
+        'cache-control': 'no-store',
+        'content-disposition': 'attachment; filename="actor.tavernactor"; filename*=UTF-8\'\'' + filename,
+      })
+      return res.end(data)
+    }
+
+    const actorAsset = /^\/api\/actors\/([\w-]+)\/files\/(.+)$/.exec(url.pathname)
+    if (req.method === 'GET' && actorAsset) {
+      const { buffer, mime } = await store.actors.readAsset(actorAsset[1], decodeURIComponent(actorAsset[2]))
+      res.writeHead(200, { 'content-type': mime, 'cache-control': 'max-age=3600' })
+      return res.end(buffer)
+    }
+
     const picture = /^\/api\/media\/([\w-]+)\/([\w.-]+)$/.exec(url.pathname)
     if (req.method === 'GET' && picture) {
       const data = await media.readImage(picture[1], picture[2]).catch(() => null)
@@ -4284,9 +5480,16 @@ export function createApp({ dataRoot, proxy, onShutdown, idleExitMs = 0, edition
       })
       return controller.signal
     }
+    if (await learning(req, res, url, cancelOnClose)) return
     if (req.method === 'POST' && url.pathname === '/api/tts') {
       const body = await readBody(req)
-      const audio = await media.speak({ text: body.text, voice: typeof body.voice === 'string' ? body.voice : '', stable: body.stable === true, fresh: body.fresh === true }, cancelOnClose())
+      const audio = await media.speak({
+        text: body.text,
+        voice: typeof body.voice === 'string' ? body.voice : '',
+        language: typeof body.language === 'string' ? body.language : undefined,
+        stable: body.stable === true,
+        fresh: body.fresh === true,
+      }, cancelOnClose())
       res.writeHead(200, { 'content-type': audio.mime, 'cache-control': 'no-store' })
       return res.end(audio.buffer)
     }
@@ -4302,9 +5505,67 @@ export function createApp({ dataRoot, proxy, onShutdown, idleExitMs = 0, edition
     if (req.method === 'POST' && url.pathname === '/api/media/voices/account') {
       const body = await readBody(req)
       const source = typeof body.source === 'string' ? body.source : ''
-      return sendJson(res, 200, await media.accountVoices({ source, media: body.media, keys: body.keys }, cancelOnClose()))
+      return sendJson(res, 200, await media.accountVoices({ source, media: body.media, keys: body.keys, includeSystem: body.includeSystem === true, refreshCatalog: body.refreshCatalog === true }, cancelOnClose()))
+    }
+    if (req.method === 'POST' && url.pathname === '/api/media/voices/models') {
+      const body = await readBody(req)
+      const source = typeof body.source === 'string' ? body.source : ''
+      return sendJson(res, 200, await media.voiceModels({ source, media: body.media, keys: body.keys }, cancelOnClose()))
+    }
+    if (req.method === 'POST' && url.pathname === '/api/media/voices/auto-pick') {
+      const body = await readBody(req)
+      const signal = cancelOnClose()
+      const pick = onBatch => media.autoPickVoices(body, signal, id => forge.get(id), onBatch)
+      if (!req.headers.accept?.includes('text/event-stream')) return sendJson(res, 200, await pick())
+      res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-store', 'x-accel-buffering': 'no' })
+      const send = event => { if (!res.destroyed) res.write('data: ' + JSON.stringify(event) + '\n\n') }
+      let model
+      try {
+        const result = await pick(batch => { model = batch.model; send({ type: 'progress', ...batch }) })
+        send({ type: 'done', result })
+      } catch (error) {
+        if (!signal.aborted) {
+          const status = error.status ?? 500
+          const message = localize(error.message)
+          send({ type: 'error', status, message })
+          await diagnostics.record({ source: 'request', what: 'POST /api/media/voices/auto-pick', status, message, model }).catch(() => {})
+        }
+      }
+      return res.end()
+    }
+    if (req.method === 'POST' && url.pathname === '/api/media/voices/pick-npc') {
+      const body = await readBody(req)
+      const text = name => (typeof body[name] === 'string' ? body[name] : '')
+      return sendJson(res, 200, await media.pickNpcVoice({ chatId: text('chatId'), speaker: text('speaker'), context: text('context'), pool: body.pool }, cancelOnClose()))
+    }
+    // 克隆音色: upload audio to a cloud TTS provider and return { source, voice, ref }.
+    if (req.method === 'POST' && url.pathname === '/api/media/voices/clone') {
+      const body = await readBody(req, 32 * 1024 * 1024)
+      const text = name => (typeof body[name] === 'string' ? body[name] : '')
+      return sendJson(res, 200, await media.cloneVoice({
+        source: text('source'),
+        name: text('name'),
+        voiceId: text('voiceId'),
+        refText: text('refText'),
+        audio: text('audio'),
+        audioType: text('audioType') || 'audio/wav',
+        consentAudio: text('consentAudio'),
+        consentType: text('consentType') || 'audio/wav',
+        media: body.media,
+        keys: body.keys,
+      }, cancelOnClose()))
     }
     // 语音输入: a recording (base64 + its type) as text for the input box; with `media`, the settings form's values (试一试).
+    if (req.method === 'POST' && url.pathname === '/api/media/stt/local-start') {
+      const body = await readBody(req)
+      const current = await media.settings()
+      const targetUrl = (typeof body.url === 'string' && body.url.trim()) || current.sttUrl || 'http://127.0.0.1:18766/v1'
+      try {
+        return sendJson(res, 200, await ensureLocalAsr(targetUrl, cancelOnClose()))
+      } catch (error) {
+        throw httpError(502, String(error.message || error))
+      }
+    }
     if (req.method === 'POST' && url.pathname === '/api/media/transcribe') {
       const body = await readBody(req)
       const names = Array.isArray(body.names) ? body.names.filter(name => typeof name === 'string') : []
@@ -4358,6 +5619,16 @@ export function createApp({ dataRoot, proxy, onShutdown, idleExitMs = 0, edition
     if (req.method === 'POST' && spriteDraw) {
       const body = await readBody(req)
       return sendJson(res, 200, await scenes.drawSprite(spriteDraw[1], spriteDraw[2], cancelOnClose(), drawChoiceOf(body)))
+    }
+    const namedOutfitDraw = /^\/api\/cards\/([\w-]+)\/sprites\/([\w-]+)\/outfits\/draw$/.exec(url.pathname)
+    if (req.method === 'POST' && namedOutfitDraw) {
+      const body = await readBody(req)
+      return sendJson(res, 200, await scenes.drawNamedOutfit(namedOutfitDraw[1], namedOutfitDraw[2], body?.name, cancelOnClose(), drawChoiceOf(body), body?.redraw === true))
+    }
+    const outfitFaceDraw = /^\/api\/cards\/([\w-]+)\/sprites\/([\w-]+)\/outfits\/([a-f0-9]{12})\/expressions\/(\w+)\/draw$/.exec(url.pathname)
+    if (req.method === 'POST' && outfitFaceDraw) {
+      const body = await readBody(req)
+      return sendJson(res, 200, await scenes.drawOutfitExpression(...outfitFaceDraw.slice(1), cancelOnClose(), drawChoiceOf(body)))
     }
     // 用辅助模型判断表情 (视觉小说): the helper labels a reply's lines.
     if (req.method === 'POST' && url.pathname === '/api/vn/expressions') {
@@ -4604,7 +5875,7 @@ export function createApp({ dataRoot, proxy, onShutdown, idleExitMs = 0, edition
       // 读小说: a book's chat is read, not written in.
       if (isBookChat(await store.getChat(turn[1]).catch(() => null))) return sendJson(res, 409, { error: msg`这是读小说的对话，不能在这里写；想接着这个故事玩，可以照这部小说做一张卡` })
       const args = turn[2] === 'turn'
-        ? { parentId: String(body.parentId), input: body.input, marks: turnMarks(body.marks), game: body.game ?? null, files: body.files, by: await turnWriters(body.by) }
+        ? { parentId: String(body.parentId), input: body.input, marks: turnMarks(body.marks), outfits: body.outfits === true, game: body.game ?? null, files: body.files, voiceTurn: body.voiceTurn === true, by: await turnWriters(body.by) }
         : turn[2] === 'continue' ? { continueId: String(body.nodeId) } : { userNodeId: String(body.userNodeId) }
       return streamTurn(res, turn[1], args, { shared: req.headers[SHARED_STATES_HEADER] === '1' })
     }
@@ -4660,18 +5931,68 @@ export function createApp({ dataRoot, proxy, onShutdown, idleExitMs = 0, edition
             // Not an answer a route chose (httpError): where in this app it went wrong.
             if (!error.status) res.errorStack = error.stack
             if (error.detail) res.errorDetail = error.detail
-            sendJson(res, error.status ?? 500, { error: error.message, ...(error.contextFull ? { contextFull: true } : {}), ...(error.needsChoice ? { needsChoice: true, ...(error.modsOnly ? { modsOnly: true } : {}) } : {}), ...(error.needsConfirm ? { needsConfirm: true, more: error.more } : {}), ...(error.blocks ? { blocks: error.blocks } : {}), ...(error.needsAdult ? { needsAdult: true } : {}), ...(error.needsAbyss ? { needsAbyss: true } : {}), ...(error.cancelled ? { cancelled: true } : {}) })
+            sendJson(res, error.status ?? 500, {
+              error: error.message,
+              ...(error.contextFull ? { contextFull: true } : {}),
+              ...(Array.isArray(error.missingBricks) ? { missingBricks: error.missingBricks } : {}),
+              ...(error.creationRequired ? { creationRequired: true, ...(error.creation ? { creation: error.creation } : {}), ...(error.greetingIndex !== undefined ? { greetingIndex: error.greetingIndex } : {}) } : {}),
+              ...(error.code ? { code: error.code } : {}),
+              ...(error.matches ? { matches: error.matches } : {}),
+              ...(error.revision !== undefined ? { revision: error.revision } : {}),
+              ...(error.needsChoice ? { needsChoice: true, ...(error.modsOnly ? { modsOnly: true } : {}) } : {}),
+              ...(error.needsConfirm ? { needsConfirm: true, more: error.more } : {}),
+              ...(error.blocks ? { blocks: error.blocks } : {}),
+              ...(error.needsAdult ? { needsAdult: true } : {}),
+              ...(error.needsAbyss ? { needsAbyss: true } : {}),
+              ...(error.cancelled ? { cancelled: true } : {}),
+            })
           })
           // Answering the error failed too: that request goes, the server stays.
           .catch(() => res.destroy())
       })
+      server.on('upgrade', (req, socket, head) => {
+        const url = requestUrl(req)
+        if (!url || url.pathname !== '/api/voice/realtime') {
+          socket.write('HTTP/1.1 404 Not Found\r\n\r\n')
+          socket.destroy()
+          return
+        }
+        const fakeRes = {
+          headersSent: false,
+          setHeader() {},
+          writeHead() { this.headersSent = true },
+          end() {
+            if (!socket.destroyed) {
+              socket.write('HTTP/1.1 403 Forbidden\r\n\r\n')
+              socket.destroy()
+            }
+          },
+        }
+        Promise.resolve()
+          .then(async () => {
+            uiLanguage ??= (await store.getSettings()).uiLanguage
+            return withLanguage(requestLanguage(uiLanguage, req), async () => {
+              if (!(await allow(req, fakeRes, url))) return
+              await realtimeVoice(req, socket, head)
+            })
+          })
+          .catch(() => {
+            if (!socket.destroyed) socket.destroy()
+          })
+      })
       // Node's default gives a request five minutes to arrive whole: a backup of gigabytes sent from a phone over
       // WiFi (备份与换设备) takes longer. Headers still have to come within their own limit.
       server.requestTimeout = 2 * 60 * 60 * 1000
-      await new Promise((resolve, reject) => {
-        server.once('error', reject)
-        server.listen(port, host, resolve)
-      })
+      // Some Windows ephemeral ranges contain ports rejected by fetch. Only auto-selection may retry.
+      for (let attempt = 0; ; attempt++) {
+        try {
+          server.listen(port === 0 ? randomInt(49152, 65536) : port, host)
+          await once(server, 'listening')
+          break
+        } catch (error) {
+          if (port !== 0 || attempt >= 15 || !['EADDRINUSE', 'EACCES'].includes(error.code)) throw error
+        }
+      }
       access.port = server.address().port
       await sync.start(access.port)
       server.on('close', () => sync.stop().catch(() => {}))

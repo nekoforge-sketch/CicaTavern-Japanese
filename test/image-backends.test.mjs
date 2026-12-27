@@ -33,7 +33,7 @@ async function fake(t) {
       if (json.contents[0].parts.at(-1).text.includes('refuse me')) return send(200, { candidates: [{ finishReason: 'IMAGE_SAFETY', content: { parts: [{ text: 'I cannot draw that.' }] } }] })
       return send(200, { candidates: [{ content: { parts: [{ text: 'Here it is.' }, { inlineData: { mimeType: 'image/png', data: PNG.toString('base64') } }] } }] })
     }
-    if (req.url === '/v1beta/models/gemini-2.5-flash-preview-tts:generateContent') {
+    if (['/v1beta/models/gemini-2.5-flash-preview-tts:generateContent', '/v1beta/models/gemini-2.5-pro-preview-tts:generateContent'].includes(req.url)) {
       return send(200, { candidates: [{ content: { parts: [{ inlineData: { mimeType: 'audio/L16;codec=pcm;rate=24000', data: Buffer.alloc(480).toString('base64') } }] } }] })
     }
     if (req.url === '/sdapi/v1/txt2img') return send(200, { images: [PNG.toString('base64')], parameters: {}, info: '{}' })
@@ -154,4 +154,19 @@ test('Gemini speech: a voice source through the Gemini provider; emotions become
   // Read once: the second time comes from the cache.
   await media.speak({ text: '[开心地] 太好了！', voice: 'gemini:Kore' })
   assert.equal(server.seen.length, 1)
+})
+
+test('Gemini speech keeps a per-voice preview model out of voiceName and partitions the cache', async t => {
+  const { server, store, media, google } = await setup(t)
+  await store.saveSettings({ media: cleanMedia({ ttsUrl: '', geminiTtsProvider: google.id }) })
+  const text = '一緒に帰ろう。'
+  const voice = 'gemini:Kore@gemini-2.5-pro-preview-tts'
+  for (const ref of ['gemini:Kore', voice, voice]) await media.speak({ text, voice: ref })
+  assert.deepEqual(server.seen.map(c => [c.url, c.json.generationConfig.speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName]), [
+    ['/v1beta/models/gemini-2.5-flash-preview-tts:generateContent', 'Kore'],
+    ['/v1beta/models/gemini-2.5-pro-preview-tts:generateContent', 'Kore'],
+  ])
+  await media.previewVoice({ voice, text })
+  assert.equal(server.seen.at(-1).url, '/v1beta/models/gemini-2.5-pro-preview-tts:generateContent')
+  assert.equal(server.seen.at(-1).json.generationConfig.speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName, 'Kore')
 })

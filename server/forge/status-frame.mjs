@@ -8,7 +8,7 @@
 // is served from, once.
 import { readFileSync } from 'node:fs'
 import english from '../../web/i18n/en.js'
-import { paletteColors, scopedSkinCss, skinClass } from '../../web/shared/status.js'
+import { paletteColors, scopedSkinCss, skinBgClass, skinBgCss, skinClass } from '../../web/shared/status.js'
 
 const WEB = new URL('../../web/', import.meta.url)
 const read = name => readFileSync(new URL(name, WEB), 'utf8').replace(/\r\n/g, '\n')
@@ -16,7 +16,7 @@ const read = name => readFileSync(new URL(name, WEB), 'utf8').replace(/\r\n/g, '
 // Where shared/status.js stops being about drawing (the bricks, the palette and the look's own parser follow).
 const STATUS_END = '// ─── 玩法积木'
 // What the drawing code takes from the rest of shared/status.js: worked out here, and handed over as values.
-const GIVEN = ['paletteColors', 'scopedSkinCss', 'skinClass']
+const GIVEN = ['paletteColors', 'scopedSkinCss', 'skinBgClass', 'skinBgCss', 'skinClass']
 
 /** A module's code with no imports or exports, what it imported and what it exported. Whole-line comments go. */
 function unwrapped(source) {
@@ -86,7 +86,7 @@ function frameParts() {
     return taken(names.filter(name => !GIVEN.includes(name)), 'S')
   }).join('')
   // The colors and the look's class are worked out on this side; its rules are in the page's styles already.
-  const given = 'const paletteColors=()=>COLORS,skinClass=()=>SCOPE,scopedSkinCss=()=>"";'
+  const given = 'const paletteColors=()=>COLORS,skinClass=()=>SCOPE,scopedSkinCss=()=>"",skinBgClass=()=>BG_SCOPE,skinBgCss=()=>"";'
   const script = [scoped('V', '', vars), scoped('I', '', i18n), scoped('S', statusHead, status), scoped('B', pageHead + given, page), FRAME_EL].join('\n')
   // The texts the bar says, for a card in English: the page's own table, cut to what web/status.js uses.
   const said = [...new Set([...read('status.js').matchAll(/\bt`((?:[^`\\]|\\.)*)`/g)].map(found => {
@@ -149,13 +149,14 @@ export function themeRules(theme) {
 export function skinnedFrame(spec, { english: inEnglish = false, load }) {
   const { script, said, styles } = frameParts()
   const scope = spec.skin ? skinClass(spec.skin.css) : ''
+  const bgScope = spec.skin?.bg ? skinBgClass(scope, spec.skin.bg) : ''
   // The rules stay out of the layout the script reads: they are in the styles, scoped as the page scopes them.
   const { skin, ...layout } = spec
-  const shown = skin ? { ...layout, skin: { ...(skin.name ? { name: skin.name } : {}), ...(skin.base ? { base: skin.base } : {}), css: '' } } : layout
+  const shown = skin ? { ...layout, skin: { ...(skin.name ? { name: skin.name } : {}), ...(skin.base ? { base: skin.base } : {}), css: '', ...(skin.bg ? { bg: skin.bg } : {}) } } : layout
   const data = value => JSON.stringify(value).replace(/</g, '\\u003c')
   const dict = inEnglish ? englishTexts(said) : 'null'
   const code = safe([
-    `const SPEC=${data(shown)},COLORS=${data(spec.palette ? paletteColors(spec.palette) : null)},SCOPE=${data(scope)},DICT=${dict};`,
+    `const SPEC=${data(shown)},COLORS=${data(spec.palette ? paletteColors(spec.palette) : null)},SCOPE=${data(scope)},BG_SCOPE=${data(bgScope)},DICT=${dict};`,
     script,
     // A bar with nothing to show yet leaves the frame empty, as the page leaves the reply without one. It is drawn
     // into a place of its own: Tavern Helper puts the whole page inside its own body, styles and all, so emptying the
@@ -168,7 +169,7 @@ export function skinnedFrame(spec, { english: inEnglish = false, load }) {
   // The look's rules are cleaned of anything that is not a rule; a tag's end in a string would still close the sheet.
   // Of the themes' rules only the bar's own go: each theme's are many and long (文艺杂志 draws its ornaments in them).
   const themed = styles.split('\n').filter(line => !/\.theme-[a-z]/.test(line) || (spec.theme && line.includes(`.theme-${spec.theme}`))).join('\n')
-  const style = [FRAME_VARS, themed, '.status-bar{margin:8px 0}', skin ? scopedSkinCss(skin.css, scope, Boolean(skin.base)) : ''].join('\n').replace(/<\/(?=style)/gi, '<\\/')
+  const style = [FRAME_VARS, themed, '.status-bar{margin:8px 0}', skin ? scopedSkinCss(skin.css, scope, Boolean(skin.base)) : '', spec.skin?.bg ? skinBgCss(spec.skin.bg, bgScope, spec.skin.css) : ''].join('\n').replace(/<\/(?=style)/gi, '<\\/')
   // What would end the script or the code block the page sits in, or what SillyTavern reads as a macro.
   if (/\{\{|<\/script|```/i.test(code) || /\{\{|```/.test(style)) throw new Error('status frame: the page holds what SillyTavern would read as its own')
   return { style, script: code }

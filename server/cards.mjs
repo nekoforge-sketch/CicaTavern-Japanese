@@ -10,6 +10,7 @@ import { risuScripts } from '../web/shared/risu.js'
 import { DIRECT_CARD } from '../web/shared/basic.js'
 import { cleanPath, cleanStatusSpec, withoutLookRule } from '../web/shared/status.js'
 import { COVER_HIDE_SCRIPT, COVER_MARK, COVER_SCRIPT, cleanCover } from '../web/shared/cover.js'
+import { CREATION_TAG, cleanNativeCreation } from '../web/shared/creation.js'
 import { msg } from './i18n.mjs'
 import { cleanPlots } from '../web/shared/plot.js'
 import { usesMvu } from './mvu.mjs'
@@ -211,10 +212,22 @@ function ownCardFields(card) {
     cover: cleanCover(card.cover),
     userName: str(card.userName).trim().slice(0, 24),
     readOnly: cleanReadOnly(card.readOnly),
+    ...(cleanDefaultCast(card.defaultCast) ? { defaultCast: cleanDefaultCast(card.defaultCast) } : {}),
+    ...(card.creation?.fields?.length ? { hasCreation: true } : {}),
+    ...(cleanNativeCreation(card.creation) ? { creation: cleanNativeCreation(card.creation) } : {}),
     // 剧本 (web/shared/plot.js), and the one a new chat starts on unless the player picks another.
     plots: cleanPlots(card.plots),
     defaultPlot: typeof card.defaultPlot === 'string' ? card.defaultPlot : '',
   }
+}
+
+/** Normalize optional default cast `{ playerActorId, actorIds }` pinned on a story card. */
+export function cleanDefaultCast(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const playerActorId = typeof raw.playerActorId === 'string' ? raw.playerActorId.trim().slice(0, 64) : ''
+  const actorIds = [...new Set((Array.isArray(raw.actorIds) ? raw.actorIds : []).map(x => (typeof x === 'string' ? x.trim().slice(0, 64) : '')).filter(Boolean))].slice(0, 16)
+  if (!playerActorId && !actorIds.length) return null
+  return { ...(playerActorId ? { playerActorId } : {}), ...(actorIds.length ? { actorIds } : {}) }
 }
 
 /** 只读变量: the paths of the variables a card keeps as they are, whatever a reply writes (创作角色卡 marks them). */
@@ -255,16 +268,28 @@ export function normalizeCard(raw) {
   const extensions = data.extensions && typeof data.extensions === 'object' ? data.extensions : {}
   const book = data.character_book ? normalizeBook(data.character_book, `${data.name} 内嵌世界书`) : null
   const openings = Array.isArray(data.alternate_greetings) ? data.alternate_greetings.filter(g => typeof g === 'string') : []
-  const covered = str(data.first_mes).startsWith(COVER_MARK) && Boolean(cleanCover(extensions.cicatavern?.cover))
+  let firstMes = str(data.first_mes)
+  let alternateGreetings = openings
+  const covered = firstMes.startsWith(COVER_MARK) && Boolean(cleanCover(extensions.cicatavern?.cover))
+  if (covered) {
+    firstMes = alternateGreetings[0] ?? ''
+    alternateGreetings = alternateGreetings.slice(1)
+  }
+  const creation = cleanNativeCreation(extensions.cicatavern?.creation)
+  // Native creation cards open directly on story greetings inside CicaTavern, stripping synthetic <CreationPage/>.
+  if (creation && firstMes.includes(CREATION_TAG)) {
+    firstMes = alternateGreetings[0] ?? ''
+    alternateGreetings = alternateGreetings.slice(1)
+  }
   return {
     id: newId(),
     name: str(data.name).trim(),
     description: str(data.description),
     personality: str(data.personality),
     scenario: str(data.scenario),
-    // A card that went out with its cover as the first opening (forge/cover-frame.mjs) comes back with its own openings.
-    firstMes: covered ? openings[0] ?? '' : str(data.first_mes),
-    alternateGreetings: covered ? openings.slice(1) : openings,
+    // A card that went out with its cover/creation page as the first opening comes back with its own openings.
+    firstMes,
+    alternateGreetings,
     mesExample: str(data.mes_example),
     systemPrompt: str(data.system_prompt),
     postHistoryInstructions: str(data.post_history_instructions),
@@ -291,6 +316,8 @@ export function normalizeCard(raw) {
     userName: str(extensions.cicatavern?.user_name).trim().slice(0, 24),
     // The variables a card creator card marks read-only.
     readOnly: cleanReadOnly(extensions.cicatavern?.read_only),
+    ...(cleanDefaultCast(extensions.cicatavern?.default_cast) ? { defaultCast: cleanDefaultCast(extensions.cicatavern.default_cast) } : {}),
+    ...(creation ? { creation } : {}),
     // 剧本 a card brought (web/shared/plot.js): someone else's, so played blind unless the player says otherwise.
     plots: cleanPlots(extensions.cicatavern?.plots).map(plot => ({ ...plot, source: 'imported' })),
     defaultPlot: str(extensions.cicatavern?.default_plot),
@@ -375,6 +402,7 @@ function stEntry(entry, base = {}) {
       // 聊天中 @深度 as set here (worldbook.mjs depthOf); the old 紧挨着回复 of an entry not set again since.
       ...(Number.isFinite(entry.extra?.depth) ? { depth: entry.extra.depth } : {}),
       ...(entry.extra?.cicaSend === 'near' ? { cica_send: 'near' } : {}),
+      ...(entry.extra?.cicaCarriedSource ? { cica_carried_source: true } : {}),
     },
   }
   // A world-file style entry keeps its own names for the same things.
@@ -398,7 +426,8 @@ export function sillyTavernCard(card, base = null) {
     extensions.regex_scripts = withoutMarks(card.regexScripts.map((script, i) => ({ ...plain(before.find(s => s?.id && String(s.id) === script.id) ?? before[i]), ...script })))
   }
   extensions.depth_prompt = { depth: 4, role: 'system', ...plain(extensions.depth_prompt), prompt: card.depthPrompt ?? '' }
-  const own = { ...plain(extensions.cicatavern), ...(card.statusBar ? { status_bar: card.statusBar } : {}), ...(card.cover ? { cover: card.cover } : {}), ...(card.userName ? { user_name: card.userName } : {}), ...(card.readOnly?.length ? { read_only: card.readOnly } : {}), ...(card.game ? { game: card.game } : {}), ...(card.plots?.length ? { plots: card.plots.map(({ source: _source, ...plot }) => plot) } : {}), ...(card.plots?.length && card.defaultPlot ? { default_plot: card.defaultPlot } : {}) }
+  const creation = cleanNativeCreation(card.creation)
+  const own = { ...plain(extensions.cicatavern), ...(card.statusBar ? { status_bar: card.statusBar } : {}), ...(card.cover ? { cover: card.cover } : {}), ...(card.userName ? { user_name: card.userName } : {}), ...(card.readOnly?.length ? { read_only: card.readOnly } : {}), ...(card.defaultCast ? { default_cast: card.defaultCast } : {}), ...(card.game ? { game: card.game } : {}), ...(creation ? { creation } : {}), ...(card.plots?.length ? { plots: card.plots.map(({ source: _source, ...plot }) => plot) } : {}), ...(card.plots?.length && card.defaultPlot ? { default_plot: card.defaultPlot } : {}) }
   if (Object.keys(own).length) extensions.cicatavern = own
   const data = {
     ...from,
@@ -452,6 +481,7 @@ export function cardSummary(card) {
   return {
     id: card.id,
     name: card.name,
+    ...(card.direct ? { direct: true } : {}),
     creator: card.creator,
     tags: card.tags,
     hasAvatar: card.hasAvatar,
@@ -463,6 +493,8 @@ export function cardSummary(card) {
     bookEnabled: card.book?.entries.filter(e => e.enabled !== false).length ?? 0,
     bookConstant: card.book?.entries.filter(e => e.enabled !== false && e.constant).length ?? 0,
     worldbookIds: card.worldbookIds,
+    ...(cleanDefaultCast(card.defaultCast) ? { defaultCast: cleanDefaultCast(card.defaultCast) } : {}),
+    ...(card.creation?.fields?.length ? { hasCreation: true } : {}),
     creatorNotes: card.creatorNotes.slice(0, 400),
     // Cards imported before 0.2 stored only a count.
     regexScripts: Array.isArray(card.regexScripts) ? card.regexScripts.length : Number(card.regexScripts) || 0,

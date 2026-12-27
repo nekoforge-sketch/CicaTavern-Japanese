@@ -28,6 +28,11 @@ const FISH_VOICE = '0123456789abcdef0123456789abcdef'
 const RELEASE = mediaDefaults({ xiaoya: false })
 
 /** Change some media settings as the settings form would. */
+function voiceKeyState(hints = {}) {
+  return Object.fromEntries(['fish', 'minimax', 'moss', 'qwen', 'qianwen', 'qianwenPayg', 'qianwenPlan', 'elevenlabs', 'deepgram']
+    .map(id => [id, { hasKey: Boolean(hints[id]), keyHint: hints[id] || '', environment: false }]))
+}
+
 async function saveMedia(store, patch) {
   await store.saveSettings({ media: cleanMedia(patch, (await store.getSettings()).media ?? RELEASE, RELEASE) })
 }
@@ -45,6 +50,15 @@ async function fakeVoices(t) {
     const send = (status, body, type = 'application/json') => {
       res.writeHead(status, { 'content-type': type })
       res.end(Buffer.isBuffer(body) ? body : JSON.stringify(body))
+    }
+    if (req.url.startsWith('/eleven/v2/voices?')) {
+      if (req.headers['xi-api-key'] !== FISH_KEY) return send(401, { message: 'wrong account' })
+      return send(200, { voices: [{ voice_id: 'LocalTrialVoice01234', name: 'Test catalogue' }], has_more: false })
+    }
+    if (req.url === '/eleven/v1/models') return send(502, { message: 'models temporarily unavailable' })
+    if (req.url === '/independent/api/v1/services/aigc/multimodal-generation/generation') {
+      if (req.headers.authorization !== 'Bearer ' + FISH_KEY) return send(401, { message: 'wrong key' })
+      return send(200, { output: { audio: { data: WAV.toString('base64') } } })
     }
     if (req.url === '/v1/audio/speech') {
       if (req.headers.authorization !== `Bearer ${PROVIDER_KEY}`) return send(401, { error: { message: 'bad key' } })
@@ -103,7 +117,7 @@ async function fakeVoices(t) {
   t.after(() => server.close())
   const base = `http://127.0.0.1:${server.address().port}`
   const calls = url => seen.filter(r => r.url === url)
-  return { seen, calls, base, fake, urls: { fish: `${base}/fish`, minimax: { cn: `${base}/minimax-cn`, intl: `${base}/minimax-intl` }, moss: `${base}/moss` } }
+  return { seen, calls, base, fake, urls: { qwen: base + '/independent', elevenlabs: base + '/eleven', fish: `${base}/fish`, minimax: { cn: `${base}/minimax-cn`, intl: `${base}/minimax-intl` }, moss: `${base}/moss` } }
 }
 
 async function setup(t, mediaSettings = {}) {
@@ -278,7 +292,7 @@ test('Fish and MiniMax: keys kept server-side, tags only for Fish, hex decoded, 
   assert.deepEqual([fishSource.configured, fishSource.voices, minimaxSource.configured], [false, [], false])
   await assert.rejects(media.speak({ text: '你好', voice: `fish:${FISH_VOICE}` }), /Fish Audio 还没填密钥/)
 
-  assert.deepEqual(await media.setVoiceKey('fish', `Bearer ${FISH_KEY}`), { fish: { hasKey: true, keyHint: '…1234' }, minimax: { hasKey: false, keyHint: '' }, moss: { hasKey: false, keyHint: '' } })
+  assert.deepEqual(await media.setVoiceKey('fish', `Bearer ${FISH_KEY}`), voiceKeyState({ fish: '…1234' }))
   await media.setVoiceKey('minimax', MINIMAX_KEY)
   await assert.rejects(media.setVoiceKey('fish', 'has space in it'), /密钥格式/)
   ;[, , fishSource, minimaxSource] = (await media.voices()).sources
@@ -302,7 +316,7 @@ test('Fish and MiniMax: keys kept server-side, tags only for Fish, hex decoded, 
   assert.equal(calls('/fish/v1/tts').length, 2)
   assert.equal(calls('/fish/v1/tts')[1].headers.model, 's2.1-pro-free')
 
-  const minimax = await media.speak({ text: '[害羞地小声] 你来啦。', voice: 'minimax:female-yujie' })
+  const minimax = await media.speak({ text: '[害羞地小声] 你来啦。', voice: 'minimax:female-yujie', language: 'zh' })
   assert.deepEqual([minimax.mime, minimax.buffer], ['audio/mpeg', MP3])
   const [minimaxCall] = calls('/minimax-cn/v1/t2a_v2')
   assert.equal(minimaxCall.headers.authorization, `Bearer ${MINIMAX_KEY}`)
@@ -311,7 +325,7 @@ test('Fish and MiniMax: keys kept server-side, tags only for Fish, hex decoded, 
     text: '你来啦。',
     stream: false,
     output_format: 'hex',
-    language_boost: 'auto',
+    language_boost: 'Chinese',
     voice_setting: { voice_id: 'female-yujie', speed: 1, vol: 1, pitch: 0 },
     audio_setting: { sample_rate: 32000, bitrate: 128000, format: 'mp3', channel: 1 },
   })
@@ -342,7 +356,7 @@ test('Fish and MiniMax: keys kept server-side, tags only for Fish, hex decoded, 
   assert.match(denied.message, /\[密钥已隐藏\]/)
   // Removing the last key removes the file.
   await media.setVoiceKey('fish', '')
-  assert.deepEqual(await media.voiceKeys(), { fish: { hasKey: false, keyHint: '' }, minimax: { hasKey: true, keyHint: '…5678' }, moss: { hasKey: false, keyHint: '' } })
+  assert.deepEqual(await media.voiceKeys(), voiceKeyState({ minimax: '…5678' }))
 })
 
 test('从账户读取音色: Fish pages, MiniMax groups, merged into the form list with its names, nothing saved, key not echoed', async t => {
@@ -377,7 +391,7 @@ test('从账户读取音色: Fish pages, MiniMax groups, merged into the form li
   assert.deepEqual([typed.voices.length, typed.found, typed.added, typed.changed, typed.full], [100, 102, 98, true, true])
   assert.doesNotMatch(JSON.stringify(typed), new RegExp(FISH_KEY))
   assert.deepEqual((await store.getSettings()).media.fishVoices, [{ id: FISH_VOICE, name: '南晚' }, { id: other, name: '' }], 'not saved')
-  assert.deepEqual(await media.voiceKeys(), { fish: { hasKey: false, keyHint: '' }, minimax: { hasKey: false, keyHint: '' }, moss: { hasKey: false, keyHint: '' } })
+  assert.deepEqual(await media.voiceKeys(), voiceKeyState())
 
   // The form's list as it stands, with the saved key; a short last page ends the paging.
   await media.setVoiceKey('fish', FISH_KEY)
@@ -401,14 +415,17 @@ test('从账户读取音色: Fish pages, MiniMax groups, merged into the form li
   await media.setVoiceKey('minimax', MINIMAX_KEY)
   fake.minimaxAccount = {
     system_voice: [{ voice_id: 'female-shaonv', voice_name: '少女' }],
-    voice_cloning: [{ voice_id: 'MyClone001', voice_name: '小晴' }, { voice_id: 'bad id with spaces' }],
+    voice_cloning: [{ voice_id: 'MyClone001', voice_name: '小晴' }, { voice_id: 'bad#id' }],
     voice_generation: [{ voice_id: 'ttv-voice-2026101801' }],
   }
   const minimax = await media.accountVoices({ source: 'minimax' })
   const [getVoice] = seen.filter(r => r.url === '/minimax-cn/v1/get_voice')
   assert.equal(getVoice.headers.authorization, `Bearer ${MINIMAX_KEY}`)
   assert.deepEqual(getVoice.json, { voice_type: 'all' })
-  assert.deepEqual(minimax.voices.slice(0, 2).map(v => v.id), ['female-shaonv', 'female-yujie'])
+  assert.equal(minimax.voices.length, 2)
+  const available = (await media.voices()).sources.find(s => s.id === 'minimax').voices
+  for (const id of ['female-shaonv', 'female-yujie']) assert.ok(available.some(v => v.ref === 'minimax:' + id))
+  assert.deepEqual(cleanVoiceList([{ id: 'my own clone', name: '自定义' }], { minimax: true }), [{ id: 'my own clone', name: '自定义' }])
   assert.deepEqual(minimax.voices.slice(-2), [{ id: 'MyClone001', name: '小晴（复刻）' }, { id: 'ttv-voice-2026101801', name: '设计' }])
   assert.deepEqual([minimax.found, minimax.added, minimax.changed], [2, 2, true])
   // The form's site, and a list of its own.
@@ -551,7 +568,7 @@ test('voice over HTTP: real content type, keys never reach the page, 试听 with
 
   const saved = await call('/api/media/settings', { method: 'PUT', body: { ttsProvider: provider.id, ttsVoices: 'coral', fishKey: FISH_KEY, minimaxKey: MINIMAX_KEY, fishVoices: FISH_VOICE } })
   assert.equal(saved.status, 200)
-  assert.deepEqual(saved.body.voiceKeys, { fish: { hasKey: true, keyHint: '…1234' }, minimax: { hasKey: true, keyHint: '…5678' }, moss: { hasKey: false, keyHint: '' } })
+  assert.deepEqual(saved.body.voiceKeys, voiceKeyState({ fish: '…1234', minimax: '…5678' }))
   // Neither key appears in anything the page can read.
   const pages = await Promise.all(['/api/media/settings', '/api/settings', '/api/media/voices', '/api/persona/list', '/api/status'].map(p => call(p)))
   for (const page of pages) {
@@ -642,7 +659,7 @@ test('MOSS: voice_id and input, the audio itself, its library voices by default,
   assert.equal(account.found, 3)
   assert.deepEqual(account.voices.slice(-3), [{ id: 'clone-1', name: '我的声音' }, { id: 'design-2', name: '' }, { id: 'clone-3', name: '晴' }])
   assert.equal(account.voices[0].id, MOSS_VOICE, 'the library voices stay first')
-  assert.deepEqual(await media.voiceKeys(), { fish: { hasKey: false, keyHint: '' }, minimax: { hasKey: false, keyHint: '' }, moss: { hasKey: true, keyHint: '…9876' } })
+  assert.deepEqual(await media.voiceKeys(), voiceKeyState({ moss: '…9876' }))
 })
 
 test('默认对白音色 is kept with the media settings, and only strings of the right size get in', () => {
@@ -691,11 +708,11 @@ test('通义千问: DashScope\'s own API beside the compatible address, the prov
   const { store, media, calls, fake, base, provider } = await setup(t)
   const qwen = normalizeProvider({ name: '通义千问', api: 'openai-completions', baseURL: `${base}/dash/compatible-mode/v1`, apiKey: QWEN_KEY, models: ['qwen-plus'] }, null, new Set([provider.id]))
   await store.saveProviders([...(await store.getProviders()), qwen])
-  assert.equal((await media.voices()).sources.find(s => s.id === 'qwen').configured, false, 'no provider picked yet')
+  assert.equal((await media.voices()).sources.find(s => s.id === 'qwen-bailian').configured, false, 'no provider picked yet')
   await saveMedia(store, { qwenTtsProvider: qwen.id })
-  const source = (await media.voices()).sources.find(s => s.id === 'qwen')
+  const source = (await media.voices()).sources.find(s => s.id === 'qwen-bailian')
   assert.equal(source.configured, true)
-  assert.deepEqual(source.voices.map(v => v.ref), ['qwen:longanhuan_v3.1', 'qwen:longanlingxin_v3.1', 'qwen:longanfengyue_v3.1', 'qwen:xunanchuan_v3.1'], 'the system voices while none are listed')
+  assert.deepEqual(source.voices.map(v => v.ref), ['qwen-bailian:longanhuan_v3.1', 'qwen-bailian:longanlingxin_v3.1', 'qwen-bailian:longanfengyue_v3.1', 'qwen-bailian:xunanchuan_v3.1'], 'the system voices while none are listed')
 
   // The tags become the instruction; the link in the reply is fetched.
   const spoken = await media.speak({ text: '[害羞地小声] 欢迎回来。', voice: 'qwen:longanhuan_v3.1' })
@@ -708,12 +725,87 @@ test('通义千问: DashScope\'s own API beside the compatible address, the prov
   // Audio inline (base64) is taken as it is.
   fake.qwenInline = true
   await saveMedia(store, { qwenTtsModel: 'qwen-audio-3.1-tts-flash' })
-  const inline = await media.previewVoice({ source: 'qwen' })
+  const inline = await media.previewVoice({ source: 'qwen-bailian' })
   assert.deepEqual([inline.mime, inline.buffer], ['audio/mpeg', MP3])
   assert.equal(calls('/dash/api/v1/services/audio/tts/SpeechSynthesizer').at(-1).json.model, 'qwen-audio-3.1-tts-flash')
 
   // A voice of another model says what to check; the key never shows.
-  const wrong = await media.speak({ text: '还在吗', voice: 'qwen:longanhuan_v3.6' }).catch(error => error)
+  const wrong = await media.speak({ text: '还在吗', voice: 'qwen-bailian:longanhuan_v3.6' }).catch(error => error)
   assert.match(wrong.message, /音色不属于这个模型/)
   assert.doesNotMatch(wrong.message, new RegExp(QWEN_KEY))
+})
+
+test('catalogue refresh uses saved credentials only, persists voices and reports partial failure over HTTP', async t => {
+  const voices = await fakeVoices(t)
+  const root = await mkdtemp(path.join(tmpdir(), 'tavern-voice-http-'))
+  const app = createApp({ dataRoot: root, proxy: 'off', edition: 'release', voiceUrls: voices.urls, sync: { timers: false }, workshop: { sources: [] } })
+  const server = await app.listen({ port: 0 })
+  t.after(async () => {
+    server.closeAllConnections?.()
+    server.close()
+    await rm(root, { recursive: true, force: true })
+  })
+  const base = `http://127.0.0.1:${server.address().port}`
+  const call = async (pathname, { method = 'GET', body } = {}) => {
+    const res = await fetch(`${base}${pathname}`, { method, headers: { 'content-type': 'application/json', 'x-agent-tavern': '1' }, body: body ? JSON.stringify(body) : undefined })
+    const type = res.headers.get('content-type') ?? ''
+    return { status: res.status, type, body: type.includes('json') ? await res.json() : Buffer.from(await res.arrayBuffer()) }
+  }
+  const refresh = body => call('/api/media/voices/account', { method: 'POST', body: { source: 'elevenlabs', refreshCatalog: true, ...body } })
+  assert.equal((await refresh({})).status, 400)
+  const saved = await call('/api/media/settings', { method: 'PUT', body: { elevenlabsKey: FISH_KEY } })
+  assert.equal(saved.body.voiceKeys.elevenlabs.hasKey, true)
+  for (const bad of [{ media: {} }, { keys: {} }, { keys: { elevenlabs: 'unsaved' } }, { source: 'fish' }]) {
+    assert.equal((await refresh(bad)).status, 400)
+  }
+  assert.equal(voices.seen.length, 0)
+  const result = await refresh({})
+  assert.equal(result.status, 200)
+  const { voicesUpdated, modelsUpdated, modelWarning, cachedVoiceCount } = result.body
+  assert.deepEqual([voicesUpdated, modelsUpdated, cachedVoiceCount], [true, false, 1])
+  assert.ok(modelWarning)
+  const list = await call('/api/media/voices')
+  const source = list.body.sources.find(v => v.id === 'elevenlabs')
+  assert.ok(source.voices.some(v => v.ref === 'elevenlabs:LocalTrialVoice01234'))
+  assert.equal(voices.seen.filter(v => v.url.startsWith('/eleven/v2/voices?')).length, 1)
+  assert.equal(JSON.stringify([result.body, list.body]).includes(FISH_KEY), false)
+})
+
+test('Qwen legacy refs, independent keys and colliding custom voices never swap accounts', async t => {
+  const { media, provider, base, store, calls } = await setup(t)
+  const qwen = normalizeProvider({ name: '百炼', api: 'openai-completions', baseURL: base + '/dash/compatible-mode/v1', apiKey: QWEN_KEY, models: ['qwen-plus'] }, null, new Set([provider.id]))
+  await store.saveProviders([provider, qwen])
+  await saveMedia(store, { qwenTtsProvider: qwen.id })
+  await media.setVoiceKey('qwen', FISH_KEY)
+  const native = () => calls('/dash/api/v1/services/audio/tts/SpeechSynthesizer')
+  const direct = () => calls('/independent/api/v1/services/aigc/multimodal-generation/generation')
+  const play = voice => media.speak({ text: '欢迎回来。', voice })
+  await play('qwen:longanhuan_v3.1')
+  await play('qwen:Cherry')
+  await play('qwen:longanhuan_v3.1@qwen3-tts-flash')
+  assert.deepEqual(native().map(c => c.json.input.voice), ['longanhuan_v3.1'])
+  assert.deepEqual(direct().map(c => c.json.input.voice), ['Cherry', 'longanhuan_v3.1'])
+  await saveMedia(store, { qwenVoices: 'longanhuan_v3.1 独立', qwenTtsVoices: 'longanhuan_v3.1 百炼\noldcustom_v3.1 旧自定义\noldcustom 旧别名' })
+  const official = (await media.voices()).sources.find(v => v.id === 'qwen-bailian')
+  assert.deepEqual(official.voices.map(v => v.legacyRef), [undefined, 'qwen:oldcustom_v3.1', 'qwen:oldcustom'])
+  await play('qwen:longanhuan_v3.1')
+  await play('qwen-bailian:longanhuan_v3.1')
+  await play('qwen:oldcustom_v3.1')
+  assert.deepEqual(direct().map(c => c.json.input.voice), ['Cherry', 'longanhuan_v3.1', 'longanhuan_v3.1'])
+  assert.equal(native().at(-1).json.input.voice, 'oldcustom_v3.1')
+})
+
+test('MiniMax speech keeps Japanese, Chinese, unknown language and each site separate', async t => {
+  const { media, store, calls } = await setup(t)
+  await media.setVoiceKey('minimax', MINIMAX_KEY)
+  const speak = (language, text = '昨日') => media.speak({ text, voice: 'minimax:female-yujie', language })
+  for (const language of ['ja', 'zh', 'ja']) await speak(language)
+  await speak(undefined, '123')
+  const domestic = calls('/minimax-cn/v1/t2a_v2')
+  assert.deepEqual(domestic.map(c => [c.json.language_boost, c.json.text_normalization_mode]), [
+    ['Japanese', 'quality'], ['Chinese', undefined], ['auto', undefined],
+  ])
+  await saveMedia(store, { minimaxRegion: 'intl' })
+  await speak('ja')
+  assert.equal(calls('/minimax-intl/v1/t2a_v2').length, 1)
 })

@@ -53,6 +53,11 @@ const entryText = e => `${e.comment ?? ''}\n${e.keys?.join('\n') ?? ''}\n${e.con
 const splitKeys = text => text.split(/[,，]/).map(key => key.trim()).filter(Boolean)
 // Entries a chat freezes into its prefix (server/worldbook.mjs inPrefix).
 const inPrefix = e => e.enabled && e.constant && !e.initvar && !e.dynamic
+const relationshipsUrl = id => '/api/original-books/' + encodeURIComponent(id) + '/relationships'
+const buildUrl = id => '/api/original-books/' + encodeURIComponent(id) + '/build'
+const canonUrl = id => '/api/original-books/' + encodeURIComponent(id) + '/canon'
+const linkBuildUrl = id => '/api/original-books/' + encodeURIComponent(id) + '/link-build'
+const TIMELINE_PAGE_SIZE = 30
 
 /** The tag beside an entry's name: what makes it reach the model. */
 function kindOf(e) {
@@ -79,7 +84,7 @@ function noteOf(e) {
 /**
  * @param deps - { …, openTalk(options) (talk-dialog.js: 对话修改 on the book shown) }
  */
-export function initBooks({ api, el, toast, guard, saveFile, getChat, getCards, getScanDepth, isGenerating, onChatChanged, onChanged, openTalk }) {
+export function initBooks({ api, el, toast, guard, saveFile, getChat, getCards, getScanDepth, isGenerating, onChatChanged, onChanged, openTalk, openOriginal }) {
   const $ = id => document.getElementById(id)
   const dialog = $('book-dialog')
   const state = {
@@ -99,7 +104,15 @@ export function initBooks({ api, el, toast, guard, saveFile, getChat, getCards, 
     find: '', // the search above the books: names, notes, and every book's entries
     everything: new Map(), // book id → its entries, read once for that search; dropped when the books change
     reading: null, // while they are read
+    relationship: null,
+    mode: 'ordinary',
   }
+  let buildTimer
+  let buildDialog
+  dialog.addEventListener('close', () => {
+    clearTimeout(buildTimer)
+    buildDialog?.dialog.close()
+  })
   const urlOf = id => (id.startsWith('card-') ? `/api/cards/${id.slice(5)}/book` : `/api/worldbooks/${id}`)
   const navOf = id => state.books.find(b => b.id === id)
   const usedBy = id => getCards().filter(c => (c.worldbookIds ?? []).includes(id))
@@ -148,6 +161,1479 @@ export function initBooks({ api, el, toast, guard, saveFile, getChat, getCards, 
   })
   $('book-list').before(finder.box)
 
+  const buttons = [
+    el('button', { id: 'book-mode-ordinary', type: 'button', 'aria-pressed': 'true', text: t`普通世界书`, onclick: () => switchMode('ordinary') }),
+    el('button', { id: 'book-mode-relationships', type: 'button', 'aria-pressed': 'false', text: t`关系世界书`, onclick: guard(() => switchMode('relationship')) }),
+  ]
+  const normalActions = $('book-new').closest('.row-actions')
+  const normalNavNote = dialog.querySelector('.preset-nav-note')
+  normalActions.before(el('div', { class: 'seg book-mode-tabs' }, buttons))
+  const originalActions = el('div', { class: 'row-actions', hidden: true }, [
+    el('button', { id: 'relationship-book-open-original', type: 'button', class: 'btn small', text: t`导入或查看原作`, onclick: () => openReference() }),
+  ])
+  normalActions.after(originalActions)
+  const referenceFinder = searchBox(el, {
+    placeholder: t`搜索原作名称`,
+    label: t`搜索关系世界书`,
+    onInput: value => {
+      state.relationship.find = value
+      renderNav()
+    },
+  })
+  finder.box.after(referenceFinder.box)
+  referenceFinder.box.hidden = true
+
+  function switchMode(mode) {
+    clearTimeout(buildTimer)
+    state.mode = mode
+    const relational = mode === 'relationship'
+    finder.box.hidden = normalActions.hidden = normalNavNote.hidden = relational
+    originalActions.hidden = referenceFinder.box.hidden = !relational
+    buttons[0].setAttribute('aria-pressed', String(!relational))
+    buttons[1].setAttribute('aria-pressed', String(relational))
+    renderNav()
+    renderMain()
+    if (relational && !state.relationship.books) return loadReferences()
+    if (relational) void readBuild(state.relationship.drafts.get(state.relationship.selected))
+  }
+
+  function openReference(work, event, versionId) {
+    const onStarted = () => dialog.close()
+    openOriginal({ bookId: work?.bookId, relationship: true, event, versionId, onStarted })
+    $('original-library-dialog')?.addEventListener('close', guard(async () => {
+      if (dialog.open && state.mode === 'relationship') await loadReferences(true)
+    }), { once: true })
+  }
+
+  async function loadReferences(refresh = false) {
+    const session = state.relationship
+    if (session.loading) return
+    session.loading = true
+    session.listError = ''
+    renderNav()
+    try {
+      const result = await api('/api/original-books')
+      if (state.relationship !== session) return
+      session.books = result.books
+    } catch (error) {
+      session.listError = error.message
+    } finally {
+      session.loading = false
+      if (state.relationship === session) {
+        renderNav()
+        renderMain()
+      }
+    }
+    if (state.relationship !== session || !dialog.open || !session.books) return
+    const selected = session.books.find(book => book.id === session.selected) ?? session.books[0]
+    if (!selected) return
+    const doc = session.drafts.get(selected.id)
+    await selectRelationship(selected.id, refresh && !relationDirty(doc) && !canonDirty(doc) && !doc?.saving)
+  }
+
+  const relationshipDocument = (saved = null) => ({
+    saved, links: saved?.links, mounts: saved?.mounts,
+    loading: !saved, saving: false, error: '', stale: false,
+    build: null, buildOptions: null, buildBusy: false, buildReading: false, buildError: '',
+    buildForm: { from: 1, to: saved?.coverage.total ?? 1, maxCalls: 20, maxTokens: 200000, model: '' },
+    linkBuild: null, linkBusy: false, linkError: '', linkPage: 0,
+    linkForm: { from: 1, to: 1, maxCalls: 10, maxTokens: 100000, model: '' },
+    inventory: null, inventoryBusy: false, inventoryError: '', inventoryBook: '', visibilityForms: {},
+    canon: { value: null, busy: false, error: '', tab: 'events', query: '', page: 0, forms: {}, sources: {} },
+    sourceEvents: { open: false, query: '', page: 0 },
+  })
+  const relationDirty = doc => Boolean(doc?.saved && (doc.links !== doc.saved.links || doc.mounts !== doc.saved.mounts))
+  const canonDirty = doc => Object.values(doc?.canon?.forms ?? {}).some(form => form.dirty || form.effects?.knowledge?.some(row => row.dirty))
+
+  async function selectRelationship(id, reload = false) {
+    clearTimeout(buildTimer)
+    const session = state.relationship
+    const previous = session.drafts.get(id)
+    session.selected = id
+    if (!reload && previous) {
+      renderNav()
+      renderMain()
+      void readBuild(previous)
+      void readCanon(previous)
+      return
+    }
+    const doc = relationshipDocument()
+    session.drafts.set(id, doc)
+    renderNav()
+    renderMain()
+    try {
+      const saved = await api(relationshipsUrl(id))
+      if (session.drafts.get(id) === doc) {
+        const fresh = relationshipDocument(saved)
+        if (previous?.sourceEvents.open) {
+          Object.assign(fresh.sourceEvents, previous.sourceEvents)
+          const { query, page, eventId } = previous.canon
+          Object.assign(fresh.canon, { query, page, eventId })
+        }
+        session.drafts.set(id, fresh)
+        void readBuild(fresh)
+        void readCanon(fresh)
+      }
+    } catch (error) {
+      doc.error = error.message
+    } finally {
+      doc.loading = false
+      if (session === state.relationship && state.mode === 'relationship' && session.selected === id) renderMain()
+    }
+  }
+
+  function renderReferenceNav() {
+    const { books, selected, find, loading, listError } = state.relationship
+    const terms = searchTerms(find)
+    const rows = (books ?? []).filter(book => matchesTerms(book.name, terms)).map(book =>
+      el('li', { class: selected === book.id ? 'active relationship-book-row' : 'relationship-book-row' }, [
+        el('button', { class: 'relationship-book-choice', type: 'button', 'data-relationship-book': book.id,
+          'aria-pressed': String(selected === book.id), onclick: () => {
+            dialog.querySelector('.preset-layout').classList.add('show-main')
+            return selectRelationship(book.id)
+          } }, [
+          el('span', { class: 'item-title item-main', text: book.name }),
+          el('span', { class: 'item-sub', text: t`${book.sectionCount} 段` }),
+        ]),
+      ]))
+    if (loading) rows.push(el('li', { class: 'list-none', role: 'status', text: t`正在读取原作…` }))
+    if (listError) rows.push(el('li', { class: 'list-none' }, [
+      el('p', { role: 'alert', text: listError }),
+      el('button', { class: 'btn small', type: 'button', text: t`重试`, onclick: guard(() => loadReferences()) }),
+    ]))
+    else if (terms.length && !rows.length) rows.push(el('li', { class: 'list-none', text: t`没有找到「${find.trim()}」` }))
+    $('book-list').replaceChildren(...rows)
+  }
+
+  async function saveRelationships(doc) {
+    if (doc.saving || doc.stale || !relationDirty(doc)) return
+    const session = state.relationship
+    const id = doc.saved.bookId
+    const redraw = () => {
+      if (session === state.relationship && state.mode === 'relationship' && session.selected === id) renderMain()
+    }
+    doc.saving = true
+    doc.error = ''
+    redraw()
+    try {
+      const saved = await api(relationshipsUrl(id), {
+        method: 'PUT',
+        body: { revision: doc.saved.revision, links: doc.links, mounts: doc.mounts },
+      })
+      Object.assign(doc, { saved, links: saved.links, mounts: saved.mounts })
+      if (dialog.open) toast(t`关系世界书已保存`)
+    } catch (error) {
+      doc.stale = error.code === 'STALE_RELATIONSHIP_WORLDBOOK'
+      doc.error = error.message
+    } finally {
+      doc.saving = false
+      redraw()
+    }
+  }
+
+  function relationshipSelect(label, items, attrs, placeholder = label) {
+    const input = el('select', attrs, [
+      el('option', { value: '', text: placeholder }),
+      ...items.map(item => el('option', { value: item.id, text: item.title || item.name })),
+    ])
+    return { input, label: el('label', {}, [el('span', { text: label }), input]) }
+  }
+
+  function renderRelationshipLinks(doc, eventOf) {
+    const { events, canonicalLinks } = doc.saved
+    const choice = doc.linkChoice ?? (doc.linkChoice = { from: '', to: '' })
+    const block = (name, rows, onRemove) => rows.length ? el('div', {}, [
+      el('h5', { text: name }),
+      el('ul', { class: 'relationship-edit-list' }, rows.map((link, index) => el('li', {}, [
+        el('span', { text: t`${eventOf(link.from)?.title ?? link.from} 导致 ${eventOf(link.to)?.title ?? link.to}` }),
+        onRemove ? el('button', { class: 'btn small ghost', type: 'button', disabled: doc.saving, text: t`移除`, onclick: () => onRemove(index) }) : null,
+      ]))),
+    ]) : null
+    if (events.length < 2) return null
+    const from = relationshipSelect(t`前置事件`, events, { 'data-relationship-link-from': '', disabled: doc.saving })
+    const to = relationshipSelect(t`后续事件`, events, { 'data-relationship-link-to': '', disabled: true })
+    from.input.value = choice.from
+    to.input.value = choice.to
+    const canAdd = () => {
+      const one = eventOf(from.input.value)
+      const two = eventOf(to.input.value)
+      return !doc.saving && one && two && one.end <= two.start &&
+        ![...doc.links, ...canonicalLinks].some(link => link.from === one.id && link.to === two.id)
+    }
+    const add = el('button', { class: 'btn small', type: 'button', 'data-relationship-add-link': '', text: t`添加因果`, disabled: true, onclick: () => {
+      if (!canAdd()) return
+      doc.links = [...doc.links, { from: from.input.value, to: to.input.value }]
+      doc.linkChoice = { from: '', to: '' }
+      renderMain()
+    } })
+    const onChange = () => { add.disabled = !canAdd() }
+    const updateFrom = () => {
+      choice.from = from.input.value
+      const current = eventOf(from.input.value)
+      const related = new Set([...doc.links, ...canonicalLinks].filter(link => link.from === current?.id).map(link => link.to))
+      to.input.disabled = doc.saving || !current
+      for (const option of to.input.options) {
+        if (!option.value) continue
+        option.disabled = !current || eventOf(option.value).start < current.end || related.has(option.value)
+      }
+      if (to.input.selectedOptions[0]?.disabled) to.input.value = ''
+      choice.to = to.input.value
+      onChange()
+    }
+    from.input.addEventListener('change', updateFrom)
+    to.input.addEventListener('change', () => { choice.to = to.input.value; onChange() })
+    updateFrom()
+    return el('details', { class: 'relationship-details', open: true }, [
+      el('summary', { text: t`事件因果` }),
+      block(t`原作分析`, canonicalLinks),
+      block(t`手动添加`, doc.links, index => {
+        doc.links = doc.links.filter((_, i) => i !== index)
+        renderMain()
+      }),
+      el('div', { class: 'relationship-edit-row' }, [from.label, to.label, add]),
+    ])
+  }
+
+  function renderRelationshipMounts(doc, eventOf) {
+    const available = state.books.filter(book => !book.own && !doc.mounts.some(mount => mount.bookId === book.id))
+    const choice = doc.mountChoice ?? (doc.mountChoice = { bookId: '', afterEventId: '' })
+    const startsLabel = t`开局可用`
+    const when = relationshipSelect(t`启用时机`, doc.saved.events, { 'data-relationship-mount-after': '', disabled: doc.saving }, startsLabel)
+    const book = relationshipSelect(t`选择普通世界书`, available, { 'data-relationship-mount-book': '', disabled: doc.saving })
+    when.input.value = choice.afterEventId
+    book.input.value = choice.bookId
+    const add = el('button', { class: 'btn small', type: 'button', 'data-relationship-add-mount': '', text: t`添加世界书`, disabled: true, onclick: () => {
+      if (doc.saving || !book.input.value) return
+      doc.mounts = [...doc.mounts, { bookId: book.input.value, afterEventId: when.input.value }]
+      choice.bookId = ''
+      renderMain()
+    } })
+    book.input.addEventListener('change', () => { choice.bookId = book.input.value; add.disabled = !book.input.value || doc.saving })
+    when.input.addEventListener('change', () => { choice.afterEventId = when.input.value })
+    add.disabled = !book.input.value || doc.saving
+    return el('details', { class: 'relationship-details', open: true }, [
+      el('summary', { text: t`搭配普通世界书` }),
+      doc.mounts.length ? el('ul', { class: 'relationship-edit-list' }, doc.mounts.map((mount, index) => {
+        const name = navOf(mount.bookId)?.name ?? t`世界书已删除`
+        const event = eventOf(mount.afterEventId)?.title ?? mount.afterEventId
+        return el('li', {}, [
+          el('span', {}, [el('strong', { text: name }), el('small', { text: event ? t`完成「${event}」后` : startsLabel })]),
+          el('button', { class: 'btn small ghost', type: 'button', disabled: doc.saving, text: t`移除`, onclick: () => {
+            doc.mounts = doc.mounts.filter((_, i) => i !== index)
+            renderMain()
+          } }),
+        ])
+      })) : null,
+      available.length
+        ? el('div', { class: 'relationship-edit-row' }, [book.label, when.label, add])
+        : el('p', { class: 'hint', text: t`没有其他可添加的普通世界书。` }),
+      el('p', { class: 'hint', text: t`挂载不等于公开所有内容。关系开局中的普通世界书条目需逐条审核可见性，未经审核默认不发送。` }),
+      renderEntryVisibility(doc),
+    ])
+  }
+
+  async function readEntryInventory(doc, bookId = doc.inventoryBook) {
+    if (doc.inventoryBusy) return
+    doc.inventoryBusy = true
+    doc.inventoryError = ''
+    renderMain()
+    try {
+      doc.inventory = await api('/api/original-books/' + encodeURIComponent(doc.saved.bookId) + '/entry-inventory' +
+        (bookId ? '?bookId=' + encodeURIComponent(bookId) : ''))
+      doc.inventoryBook = bookId
+      for (const [key, form] of Object.entries(doc.canon.forms)) if (key.startsWith('entry:') && !form.dirty) delete doc.canon.forms[key]
+    } catch (error) { doc.inventoryError = error.message }
+    finally { doc.inventoryBusy = false; if (buildShown(doc)) renderMain() }
+  }
+
+  function renderEntryVisibility(doc) {
+    const value = doc.canon.value
+    const all = (doc.inventory?.books ?? []).flatMap(book => (book.entries ?? []).map(entry => ({ ...entry, bookId: book.id, bookName: book.name })))
+    const selectBook = el('select', { 'data-entry-visibility-book': '', disabled: doc.inventoryBusy, 'aria-label': t`读取普通世界书条目` }, [
+      el('option', { value: '', text: t`已挂载世界书` }), ...state.books.filter(book => !book.own).map(book => el('option', { value: book.id, text: book.name })),
+    ])
+    selectBook.value = doc.inventoryBook
+    const selected = all.find(entry => entry.bookId + ':' + entry.entryId === doc.inventoryEntry) ?? all[0]
+    const picker = el('select', { 'data-entry-visibility-entry': '', 'aria-label': t`选择要审核的条目`, disabled: doc.inventoryBusy },
+      all.map(entry => el('option', { value: entry.bookId + ':' + entry.entryId, text: entry.bookName + ' · ' + entry.title })))
+    if (selected) picker.value = selected.bookId + ':' + selected.entryId
+    picker.addEventListener('change', () => { doc.inventoryEntry = picker.value; renderMain() })
+    const controls = []
+    if (selected && value) {
+      const key = 'entry:' + selected.bookId + ':' + selected.entryId
+      const saved = value.entryVisibility?.find(row => row.bookId === selected.bookId && String(row.entryId) === String(selected.entryId)) ?? selected.policy
+      const form = canonForm(doc, key, () => ({ scope: saved?.scope ?? '', personIds: [...(saved?.personIds ?? [])],
+        afterEventId: saved?.afterEventId ?? '', sourceRevealAt: saved?.sourceRevealAt ?? 0,
+        groups: structuredClone(saved?.conditions?.anyOf ?? []), reviewed: false }))
+      const change = work => { work(); dirtyCanon(doc, form); renderMain() }
+      const check = el('input', { type: 'checkbox', checked: form.reviewed, disabled: doc.canon.busy, 'data-entry-visibility-reviewed': '',
+        onchange: () => change(() => { form.reviewed = check.checked }) })
+      const scope = canonSelect(doc, form, 'scope', t`谁能接收这条内容`, [{ id: 'public', name: t`公开信息（满足条件后）` }, { id: 'person', name: t`仅指定人物` }], { placeholder: t`未审核，不发送`, onChange: () => renderMain() })
+      const factRow = (condition, group, index) => el('div', { class: 'canon-inline-fields' }, [
+        canonSelect(doc, condition, 'factId', t`所需事实`, value.facts ?? [], { onChange: () => dirtyCanon(doc, form) }),
+        el('label', { class: 'check-row' }, [el('input', { type: 'checkbox', checked: condition.value !== false, disabled: doc.canon.busy,
+          onchange: event => change(() => { condition.value = event.target.checked }) }), el('span', { text: t`事实成立` })]),
+        el('button', { type: 'button', class: 'btn small ghost', text: t`移除`, disabled: doc.canon.busy,
+          onclick: () => change(() => { group.allOf.splice(index, 1); if (!group.allOf.length) form.groups.splice(form.groups.indexOf(group), 1) }) }),
+      ])
+      controls.push(
+        el('p', { class: 'hint', 'data-entry-visibility-status': '', text: saved
+          ? saved.reviewedSourceHash === selected.sourceHash ? t`当前内容已有审核规则；新版本发布后用于新开局。` : t`条目内容已变化，旧审核不再适用。请重新核对。`
+          : t`这条内容尚未审核，在关系开局中默认不发送。` }),
+        el('details', { class: 'original-source', open: true }, [el('summary', { text: t`审核当前完整条目` }), el('pre', { text: selected.text })]),
+        el('div', { class: 'canon-fields' }, [scope,
+          canonSelect(doc, form, 'afterEventId', t`完成事件后才可见`, value.events ?? [], { placeholder: t`无事件限制` }),
+          canonInput(doc, form, 'sourceRevealAt', t`最早作品透露位置`, { type: 'number', min: 0 }),
+        ]),
+        form.scope === 'person' ? el('fieldset', { class: 'canon-condition-group' }, [el('legend', { text: t`可接收内容的人物` }),
+          ...(value.people ?? []).map(person => el('label', { class: 'check-row' }, [el('input', { type: 'checkbox', checked: form.personIds.includes(person.id),
+            disabled: doc.canon.busy, 'data-entry-visibility-person': person.id, onchange: event => change(() => {
+              form.personIds = event.target.checked ? [...form.personIds, person.id] : form.personIds.filter(id => id !== person.id)
+            }) }), el('span', { text: person.name })])),
+        ]) : null,
+        el('p', { class: 'hint', text: t`人物、已完成事件、透露时点和事实条件需同时满足。事实条件内满足任一路径即可，每条路径中的条件需全部成立。没有事实路径时不加事实限制。` }),
+        ...form.groups.map((group, index) => el('fieldset', { class: 'canon-condition-group' }, [
+          el('legend', { text: t`可行路径 ${index + 1}` }), ...(group.allOf ?? []).map((condition, i) => factRow(condition, group, i)),
+          el('button', { type: 'button', class: 'btn small', disabled: doc.canon.busy, text: t`添加必要条件`, onclick: () => change(() => group.allOf.push({ factId: '', value: true })) }),
+        ])),
+        el('button', { type: 'button', class: 'btn small', disabled: doc.canon.busy, text: t`添加替代路径`, onclick: () => change(() => form.groups.push({ allOf: [{ factId: '', value: true }] })) }),
+        el('label', { class: 'check-row' }, [check, el('span', { text: t`我已核对当前完整条目及上述可见性规则` })]),
+        canonActionButton(doc, t`保存条目可见性审核`, () => [{ type: 'entryVisibility', entry: {
+          bookId: selected.bookId, entryId: selected.entryId, scope: form.scope, personIds: form.scope === 'person' ? form.personIds : [],
+          afterEventId: form.afterEventId, conditions: { anyOf: form.groups }, sourceRevealAt: Number(form.sourceRevealAt), reviewedSourceHash: selected.sourceHash,
+        } }], [key], { 'data-entry-visibility-save': '', disabled: doc.canon.busy || !form.reviewed || !form.scope || form.scope === 'person' && !form.personIds.length }),
+      )
+    }
+    return el('details', { class: 'relationship-entry-visibility', open: doc.inventoryOpen ?? Boolean(doc.inventory), 'data-entry-visibility': '',
+      ontoggle: event => { doc.inventoryOpen = event.target.open } }, [
+      el('summary', { text: t`逐条审核可见性` }),
+      el('div', { class: 'canon-inline-fields' }, [selectBook, el('button', { type: 'button', class: 'btn small', text: t`读取条目`, disabled: doc.inventoryBusy || canonDirty(doc) || relationDirty(doc),
+        onclick: () => readEntryInventory(doc, selectBook.value) })]),
+      doc.inventoryBusy ? el('p', { role: 'status', text: t`正在读取条目…` }) : null,
+      doc.inventoryError ? el('p', { class: 'original-error', role: 'alert', text: doc.inventoryError }) : null,
+      doc.inventory && !all.length ? el('p', { class: 'hint', text: t`没有可审核条目。先保存世界书挂载，或选择一本普通世界书。` }) : null,
+      all.length ? picker : null, ...controls,
+    ])
+  }
+
+  function renderRelationshipTimeline(doc) {
+    const terms = searchTerms(doc.sourceEvents.query)
+    const events = doc.saved.events.filter(event => matchesTerms([event.title, ...event.people].join(' '), terms))
+    const { item: event, picker } = renderCanonPicker(doc, events, 'eventId', t`分段提取结果`, doc.sourceEvents)
+    if (!event) return [el('p', { class: 'canon-empty', text: doc.saved.events.length
+      ? t`没有找到匹配的事件。` : t`这本原作还没有可用的事件。打开原作后，可以选一段分析。` })]
+    return [picker, el('section', { class: 'canon-editor', 'data-relationship-event': event.id }, [
+      el('div', { class: 'relationship-event-head' }, [
+        el('h5', { text: event.title }),
+        el('button', { class: 'btn small', type: 'button', 'data-relationship-start': '', text: t`从这里开局`, disabled: relationDirty(doc), onclick: () => openReference(doc.saved, event) }),
+      ]),
+      event.people.length ? el('p', { class: 'hint', text: event.people.join(t`、`) }) : null,
+      event.evidence ? el('details', { class: 'original-source' }, [
+        el('summary', { text: t`查看原文出处` }),
+        el('pre', { text: event.evidence }),
+      ]) : null,
+    ])]
+  }
+
+  const buildActive = value => value?.inFlight || ['queued', 'running', 'pausing'].includes(value?.status)
+  const buildReason = reason => typeof reason === 'string' ? reason : reason?.message || reason?.code || ''
+  const sectionBuildReason = section => {
+    const reason = section.lastStopReason ?? section.error
+    const text = buildReason(reason) || t`等待重试`
+    return reason?.step === 'supplemental' ? t`需补充提取：${text}` : text
+  }
+  const buildShown = doc => doc?.saved && dialog.open && state.mode === 'relationship' &&
+    state.relationship.selected === doc.saved.bookId && state.relationship.drafts.get(doc.saved.bookId) === doc
+
+  function renderBuildActivity(doc) {
+    const region = el('div', { class: 'relationship-build-summary' })
+    const summary = el('div', { class: 'preset-meta' })
+    const running = el('div', { class: 'relationship-active-build', 'aria-live': 'polite' })
+    region.append(summary, running)
+    let previous = ''
+    doc.paintBuildActivity = () => {
+      const coverage = doc.build?.coverage ?? doc.saved.coverage
+      summary.textContent = [
+        t`全书已分析 ${coverage.analyzed} / ${coverage.total} 段`,
+        doc.canon.value?.publishedVersionId ? t`已有发布版本` : doc.canon.value?.events?.length ? t`图谱待发布` : '',
+      ].filter(Boolean).join(' · ')
+      const jobs = []
+      if (buildActive(doc.build)) jobs.push({
+        kind: 'sections', label: t`正在构建`, current: canonSectionLabel(doc.build.currentSection || ''),
+        done: coverage.analyzed ?? 0, total: coverage.total, busy: doc.buildBusy || doc.build.status === 'pausing',
+        pause: () => changeBuild(doc, 'pause'),
+      })
+      if (buildActive(doc.linkBuild)) {
+        const link = doc.linkBuild
+        const group = link.groups?.find(row => row.id === link.currentGroup)
+        jobs.push({
+          kind: 'links', label: t`正在关联候选组`, current: group?.sectionIds?.map(canonSectionLabel).join(' + ') ?? '',
+          done: link.coverage?.processedGroups ?? 0, total: link.coverage?.totalGroups ?? link.groups?.length ?? 0,
+          busy: doc.linkBusy || link.status === 'pausing', pause: () => changeLinkBuild(doc, 'pause'),
+        })
+      }
+      const next = JSON.stringify(jobs)
+      if (next === previous) return
+      previous = next
+      const focused = document.activeElement?.dataset.graphPause
+      running.replaceChildren(...jobs.map(job => el('div', { class: 'relationship-active-row' }, [
+        el('span', { text: [job.label, job.current, job.total ? t`${job.done} / ${job.total}` : ''].filter(Boolean).join(' · ') }),
+        el('progress', { max: Math.max(1, job.total), value: job.done, 'aria-label': job.label }),
+        el('button', { class: 'btn small ghost', type: 'button', text: t`暂停`, disabled: job.busy, 'data-graph-pause': job.kind, onclick: job.pause }),
+      ])))
+      if (focused) running.querySelector(`[data-graph-pause="${focused}"]`)?.focus({ preventScroll: true })
+    }
+    doc.paintBuildActivity()
+    return region
+  }
+
+  function buildDetails(doc, key, attrs, children) {
+    if (!doc.buildDetails) doc.buildDetails = {}
+    return el('details', { ...attrs, open: doc.buildDetails[key] ?? attrs.open ?? false,
+      ontoggle: event => { doc.buildDetails[key] = event.currentTarget.open } }, children)
+  }
+
+  function openBuildDialog(doc) {
+    if (buildDialog?.dialog.open) return
+    const sheet = el('dialog', { id: 'relationship-build-dialog', class: 'dialog relationship-build-dialog', 'aria-labelledby': 'relationship-build-title' })
+    const content = el('div', { class: 'relationship-build-content' })
+    const tabs = [['sections', t`分段分析`], ['links', t`跨章关联`]]
+    let active = doc.buildTab ?? 'sections'
+    const buttons = tabs.map(([id, text]) => el('button', { type: 'button', text, 'data-graph-build-tab': id,
+      onclick: () => { doc.buildTab = active = id; draw(); content.scrollTop = 0 },
+    }))
+    function draw() {
+      for (const button of buttons) button.setAttribute('aria-pressed', String(button.dataset.graphBuildTab === active))
+      doc.buildView = doc.linkView = null
+      content.replaceChildren(...[
+        active === 'sections' ? renderRelationshipBuild(doc) : renderLinkBuild(doc),
+        active === 'sections' ? el('div', { class: 'relationship-build-footer' }, [
+          el('p', { class: 'hint', text: t`同步会把已验证分段整理为跨章草稿。` }),
+          el('button', { class: 'btn small', type: 'button', text: t`同步跨章草稿`, 'data-canon-action': 'sync',
+            disabled: doc.canon.busy || canonDirty(doc) || relationDirty(doc), onclick: () => changeCanon(doc, 'sync') }),
+        ]) : doc.canon.value ? renderCanonAssist(doc) : null,
+        doc.canon.error ? el('p', { class: 'original-error', role: 'alert', text: doc.canon.error }) : null,
+      ].filter(Boolean))
+    }
+    const view = { dialog: sheet, doc, draw, focus: '[data-graph-build-open]' }
+    buildDialog = view
+    sheet.append(
+      el('button', { class: 'btn ghost icon dialog-x', type: 'button', text: '×', 'aria-label': t`关闭`, onclick: () => sheet.close() }),
+      el('header', { class: 'relationship-build-dialog-head' }, [
+        el('h3', { id: 'relationship-build-title', text: t`构建图谱` }),
+        el('p', { class: 'hint', text: doc.saved.bookName }),
+        el('div', { class: 'seg', role: 'group', 'aria-label': t`构建图谱` }, buttons),
+      ]),
+      content,
+    )
+    sheet.addEventListener('close', () => {
+      if (buildDialog === view) {
+        buildDialog = null
+        doc.buildView = doc.linkView = null
+        if (buildShown(doc)) $('book-main').querySelector(view.focus)?.focus({ preventScroll: true })
+      }
+      sheet.remove()
+    }, { once: true })
+    document.body.append(sheet)
+    draw()
+    sheet.showModal()
+  }
+
+  function showCanonReview(doc) {
+    if (buildDialog?.doc === doc) {
+      buildDialog.focus = '[data-canon-tab="review"]'
+      buildDialog.dialog.close()
+    }
+    selectCanonTab(doc, 'review')
+  }
+
+  async function refreshBuildTimeline(doc) {
+    if (!buildShown(doc) || relationDirty(doc) || canonDirty(doc) || doc.saving) return
+    const saved = await api(relationshipsUrl(doc.saved.bookId))
+    if (!buildShown(doc) || relationDirty(doc) || canonDirty(doc) || doc.saving) return
+    Object.assign(doc, { saved, links: saved.links, mounts: saved.mounts })
+    renderMain()
+  }
+
+  async function readBuild(doc) {
+    if (!buildShown(doc) || doc.buildReading) return
+    const mutation = doc.buildMutation ?? 0
+    doc.buildReading = true
+    try {
+      const first = !doc.build
+      const wasActive = buildActive(doc.build)
+      const [value, options] = await Promise.all([
+        api(buildUrl(doc.saved.bookId)),
+        doc.buildOptions ? Promise.resolve(doc.buildOptions) : api(buildUrl(doc.saved.bookId) + '/options'),
+      ])
+      if (mutation !== (doc.buildMutation ?? 0)) return
+      doc.build = value
+      doc.buildOptions = options
+      doc.buildError = ''
+      if (first) {
+        const batch = value.batches?.at(-1)
+        Object.assign(doc.buildForm, { from: value.range?.from ?? 1, to: value.range?.to ?? value.coverage.total,
+          model: value.model || options.defaultModel, maxCalls: batch?.maxCalls ?? 20, maxTokens: batch?.maxTokens ?? 200000 })
+        if (doc.requestedBuildRange) Object.assign(doc.buildForm, doc.requestedBuildRange)
+        if (buildShown(doc)) renderMain()
+      } else if (buildShown(doc)) {
+        doc.paintBuildActivity?.()
+        doc.buildView?.paint()
+      }
+      if (wasActive && !buildActive(value)) await refreshBuildTimeline(doc)
+      await readLinkBuild(doc)
+    } catch (error) {
+      doc.buildError = error.message
+      if (buildShown(doc)) doc.buildView?.paint()
+    } finally {
+      doc.buildReading = false
+      if (buildShown(doc)) {
+        clearTimeout(buildTimer)
+        buildTimer = setTimeout(() => void readBuild(doc), 1500)
+      }
+    }
+  }
+
+  async function changeBuild(doc, action, whole = false) {
+    if (doc.buildBusy) return
+    doc.buildMutation = (doc.buildMutation ?? 0) + 1
+    doc.buildBusy = true
+    doc.buildError = ''
+    doc.paintBuildActivity?.()
+    doc.buildView?.paint()
+    try {
+      const form = doc.buildForm
+      const body = action === 'start' ? { ...form, from: whole ? 1 : Number(form.from),
+        to: whole ? doc.saved.coverage.total : Number(form.to), maxCalls: Number(form.maxCalls),
+        maxTokens: Number(form.maxTokens), action } : { action }
+      if (action === 'start' && (!Number.isSafeInteger(body.from) || !Number.isSafeInteger(body.to) ||
+        body.from < 1 || body.to < body.from || body.to > doc.saved.coverage.total ||
+        !Number.isSafeInteger(body.maxCalls) || body.maxCalls < 1 || !Number.isSafeInteger(body.maxTokens) || body.maxTokens < 1)) {
+        throw new Error(t`请输入有效分段范围和正整数预算。`)
+      }
+      doc.build = await api(buildUrl(doc.saved.bookId), { method: 'POST', body })
+      if (whole) { form.from = 1; form.to = doc.saved.coverage.total }
+      if (!buildActive(doc.build)) await refreshBuildTimeline(doc)
+    } catch (error) {
+      doc.buildError = error.message
+    } finally {
+      doc.buildBusy = false
+      if (buildShown(doc)) {
+        doc.paintBuildActivity?.()
+        doc.buildView?.paint()
+        clearTimeout(buildTimer)
+        buildTimer = setTimeout(() => void readBuild(doc), 500)
+      }
+    }
+  }
+
+  function renderRelationshipBuild(doc) {
+    const form = doc.buildForm
+    const status = el('div', { class: 'relationship-build-status', 'data-build-status': '', 'aria-live': 'polite' })
+    const inputs = []
+    const field = (key, label, max) => {
+      const input = el('input', { type: 'number', min: 1, ...(max ? { max } : {}), step: 1, value: form[key],
+        'data-build-field': key, 'aria-label': label })
+      input.addEventListener('input', () => { form[key] = input.value })
+      inputs.push(input)
+      return el('label', {}, [el('span', { text: label }), input])
+    }
+    const model = el('select', { 'data-build-field': 'model', 'aria-label': t`构建模型` }, [
+      el('option', { value: '', text: t`选择构建模型` }),
+      ...(doc.buildOptions?.choices ?? []).map(choice => el('option', { value: choice.id, text: choice.label || choice.id })),
+    ])
+    model.value = form.model
+    model.addEventListener('change', () => { form.model = model.value })
+    inputs.push(model)
+    const action = (name, label, whole = false) => el('button', { class: 'btn small', type: 'button',
+      'data-build-action': name === 'start' && !whole ? 'range' : name, text: label,
+      onclick: () => changeBuild(doc, name, whole) })
+    const start = action('start', t`构建全本`, true)
+    const range = action('start', t`构建所选范围`)
+    const pause = action('pause', t`暂停构建`)
+    const resume = action('resume', t`继续构建`)
+    const retry = action('retry', t`重试失败分段`)
+    const refresh = el('button', { class: 'btn small ghost', type: 'button', text: t`刷新事件`,
+      onclick: guard(() => refreshBuildTimeline(doc)) })
+    const paint = () => {
+      const value = doc.build
+      const active = buildActive(value)
+      const busy = doc.buildBusy
+      for (const input of inputs) input.disabled = !value || active || busy
+      start.disabled = range.disabled = !value || active || busy || !doc.buildOptions || !form.model
+      pause.disabled = busy || !active
+      resume.disabled = busy || active || !value?.id || value.status === 'completed'
+      retry.disabled = busy || active || !value?.coverage.failed
+      refresh.disabled = relationDirty(doc) || doc.saving
+      const labels = { idle: t`尚未开始`, queued: t`排队中`, running: t`正在构建`, pausing: t`正在暂停`, paused: t`已暂停`,
+        blocked: t`已保存断点`, completed: t`所选范围已完成`, completed_with_errors: t`所选范围仍有失败分段` }
+      const coverage = value?.coverage ?? { total: doc.saved.coverage.total, analyzed: doc.saved.coverage.analyzed }
+      const stats = value?.stats ?? {}
+      const failures = (value?.sections ?? []).filter(section => section.status === 'failed')
+      const pending = (value?.sections ?? []).filter(section => section.status === 'pending' && section.lastStopReason)
+      const unknown = coverage.total - (coverage.analyzed ?? 0)
+      status.replaceChildren(...[
+        el('p', { class: 'relationship-build-heading', text: coverage.complete ? t`全本已构建` : labels[value?.status] ?? t`正在读取构建状态…` }),
+        el('progress', { max: Math.max(1, coverage.total), value: coverage.analyzed ?? 0, 'aria-label': t`全本构建覆盖率` }),
+        el('p', { text: t`已处理 ${coverage.analyzed ?? 0} / ${coverage.total} 段 · 有效事件分段 ${coverage.verified ?? 0} · 确认无事件 ${coverage.empty ?? 0} · 未知缺口 ${unknown}` }),
+        el('p', { class: 'hint', text: t`待核对记录 ${coverage.reviewItems ?? 0} 项（未计入有效关系与事件）` }),
+        value?.range ? el('p', { class: 'hint', text: t`本批范围：第 ${value.range.from}–${value.range.to} 段；当前分段：${value.currentSection || t`无`}` }) : null,
+        el('p', { class: 'hint', text: t`复用 ${stats.reused ?? coverage.reused ?? 0} 段 · 新生成 ${stats.generated ?? coverage.generated ?? 0} 段 · 请求 ${stats.attempts ?? 0} 次 · 重试 ${stats.retries ?? 0} 次` }),
+        el('p', { class: 'hint', text: t`输入 ${stats.inputTokens ?? 0} / 输出 ${stats.outputTokens ?? 0} token · 用量未返回 ${stats.unknownUsageCalls ?? 0} 次 · 耗时 ${Math.round((stats.elapsedMs ?? 0) / 1000)} 秒` }),
+        value?.model ? el('p', { class: 'hint', text: t`固定模型：${value.model}；渠道：${value.channel}` }) : null,
+        value?.stopReason ? el('p', { class: 'original-error', text: buildReason(value.stopReason) }) : null,
+        doc.buildError ? el('p', { class: 'original-error', role: 'alert', text: doc.buildError }) : null,
+        failures.length ? buildDetails(doc, 'section-failures', { class: 'relationship-build-failures', open: true }, [
+          el('summary', { text: t`失败分段（${failures.length}）` }),
+          el('ul', {}, failures.slice(0, 100).map(section => el('li', { text: t`${section.id}：${sectionBuildReason(section)}` }))),
+          failures.length > 100 ? el('p', { class: 'hint', text: t`仅显示前 100 项；重试按钮会处理所有失败分段。` }) : null,
+        ]) : null,
+        pending.length ? buildDetails(doc, 'section-pending', { class: 'relationship-build-pending', 'data-build-pending': '', open: true }, [
+          el('summary', { text: t`待继续分段（${pending.length}）` }),
+          el('ul', {}, pending.slice(0, 100).map(section => el('li', { text: t`${section.id}：${sectionBuildReason(section)}` }))),
+          el('p', { class: 'hint', text: t`将待继续分段纳入范围后，点击「构建所选范围」。列表最多显示 100 项。` }),
+        ]) : null,
+        value?.batches?.length ? buildDetails(doc, 'section-batches', { class: 'relationship-build-batches' }, [
+          el('summary', { text: t`批次与用量记录` }),
+          el('ol', {}, value.batches.map(batch => el('li', {}, [
+            el('strong', { text: batch.model }),
+            el('p', { class: 'hint', text: batch.channel }),
+            el('p', { class: 'hint', text: t`调用上限 ${batch.maxCalls} 次；用量上限 ${batch.maxTokens} token` }),
+            el('p', { class: 'hint', text: t`实际调用 ${batch.attempts ?? batch.stats?.attempts ?? 0} 次；累计用量 ${batch.totalTokens ?? batch.stats?.totalTokens ?? 0} token` }),
+            batch.stopReason ? el('p', { class: 'original-error', 'data-build-batch-stop': '', text: t`停止原因：${sectionBuildReason({ lastStopReason: batch.stopReason })}` }) : null,
+          ]))),
+        ]) : null,
+      ].filter(Boolean))
+    }
+    model.addEventListener('change', paint)
+    doc.buildView = { paint }
+    const block = el('section', { class: 'relationship-build', 'data-relationship-build': '' }, [
+
+      el('p', { class: 'hint', text: t`构建会将待处理原文发给所选模型。兼容结果直接复用；达到本批预算后保存断点。继续会创建新批次并沿用原模型和上限；修改模型或上限后点击构建。` }),
+      el('div', { class: 'relationship-build-fields' }, [
+        field('from', t`起始分段`, doc.saved.coverage.total), field('to', t`结束分段`, doc.saved.coverage.total),
+        field('maxCalls', t`批次调用上限`, 100000), field('maxTokens', t`批次 token 上限`, 1000000000),
+        el('label', { class: 'relationship-build-model' }, [el('span', { text: t`构建模型` }), model]),
+      ]),
+      el('div', { class: 'relationship-build-actions' }, [start, range, pause, resume, retry, refresh]),
+      status,
+    ])
+    paint()
+    return block
+  }
+
+  async function readLinkBuild(doc) {
+    if (!buildShown(doc) || doc.linkReading || doc.linkBusy) return
+    doc.linkReading = true
+    const generation = doc.linkMutation ?? 0
+    try {
+      const first = !doc.linkBuild
+      const wasActive = buildActive(doc.linkBuild)
+      const value = await api(linkBuildUrl(doc.saved.bookId))
+      if (generation !== (doc.linkMutation ?? 0)) return
+      doc.linkBuild = value
+      doc.linkError = ''
+      if (first) {
+        Object.assign(doc.linkForm, { from: value.range?.from ?? 1, to: value.range?.to ?? Math.max(1, value.groups?.length ?? 0),
+          model: value.model || doc.buildOptions?.defaultModel || '', maxCalls: value.batches?.at(-1)?.maxCalls ?? 10,
+          maxTokens: value.batches?.at(-1)?.maxTokens ?? 100000 })
+        if (buildShown(doc)) renderMain()
+      } else if (buildShown(doc)) {
+        doc.paintBuildActivity?.()
+        doc.linkView?.paint()
+      }
+      if (wasActive && !buildActive(value)) await readCanon(doc, true)
+    } catch (error) { doc.linkError = error.message; if (buildShown(doc)) doc.linkView?.paint() }
+    finally { doc.linkReading = false }
+  }
+
+  async function changeLinkBuild(doc, action, restart = false) {
+    if (doc.linkBusy) return
+    doc.linkMutation = (doc.linkMutation ?? 0) + 1
+    doc.linkBusy = true
+    doc.linkError = ''
+    doc.paintBuildActivity?.()
+    doc.linkView?.paint()
+    try {
+      const form = doc.linkForm
+      const body = action === 'start' ? { action, model: form.model, from: Number(form.from), to: Number(form.to),
+        maxCalls: Number(form.maxCalls), maxTokens: Number(form.maxTokens), autoApply: false, restart }
+        : ['resume', 'retry'].includes(action) ? { action, maxCalls: Number(form.maxCalls), maxTokens: Number(form.maxTokens) } : { action }
+      if (action === 'start' && (!Number.isSafeInteger(body.from) || !Number.isSafeInteger(body.to) || body.from < 1 || body.to < body.from) ||
+        ['start', 'resume', 'retry'].includes(action) && (!Number.isSafeInteger(body.maxCalls) || body.maxCalls < 1 || !Number.isSafeInteger(body.maxTokens) || body.maxTokens < 1)) {
+        throw new Error(t`请输入有效候选组范围和正整数预算。`)
+      }
+      doc.linkBuild = await api(linkBuildUrl(doc.saved.bookId), { method: 'POST', body })
+      if (!buildActive(doc.linkBuild)) await readCanon(doc, true)
+    } catch (error) { doc.linkError = error.message }
+    finally {
+      doc.linkBusy = false
+      if (buildShown(doc)) {
+        doc.paintBuildActivity?.()
+        doc.linkView?.paint()
+      }
+    }
+  }
+
+  function renderLinkBuild(doc) {
+    const form = doc.linkForm
+    const inputs = []
+    const status = el('div', { 'data-link-build-status': '', 'aria-live': 'polite' })
+    const field = (key, label) => {
+      const input = el('input', { type: 'number', min: 1, step: 1, value: form[key], 'data-link-build-field': key, 'aria-label': label,
+        oninput: () => { form[key] = input.value } })
+      inputs.push(input)
+      return el('label', {}, [el('span', { text: label }), input])
+    }
+    const model = el('select', { 'data-link-build-field': 'model', 'aria-label': t`关联模型` }, [
+      el('option', { value: '', text: t`选择关联模型` }),
+      ...(doc.buildOptions?.choices ?? []).map(choice => el('option', { value: choice.id, text: choice.label || choice.id })),
+    ])
+    model.value = form.model
+    model.addEventListener('change', () => { form.model = model.value; paint() })
+    inputs.push(model)
+    const action = (name, label, restart = false) => el('button', { type: 'button', class: 'btn small',
+      'data-link-build-action': restart ? 'restart' : name, text: label, onclick: () => changeLinkBuild(doc, name, restart) })
+    const start = action('start', t`发送所选候选组并关联`)
+    const pause = action('pause', t`暂停关联`)
+    const resume = action('resume', t`继续关联`)
+    const retry = action('retry', t`重试失败候选组`)
+    const restart = action('start', t`重新规划并发送所选候选组`, true)
+    const refresh = el('button', { type: 'button', class: 'btn small', text: t`刷新候选组`, onclick: () => readLinkBuild(doc) })
+    const review = el('button', { type: 'button', class: 'btn small', text: t`审阅关联提议`, onclick: async () => {
+      showCanonReview(doc)
+      await readCanon(doc, true)
+    } })
+    const paint = () => {
+      const value = doc.linkBuild
+      const active = buildActive(value)
+      const busy = doc.linkBusy
+      const drift = value?.stopReason?.code === 'LINK_VERSION_CHANGED'
+      const blockedEdit = canonDirty(doc) || relationDirty(doc) || doc.canon.busy
+      inputs.forEach(input => { input.disabled = !value || active || busy })
+      start.disabled = restart.disabled = busy || active || blockedEdit || !form.model || !value?.groups?.length
+      pause.disabled = busy || !active
+      resume.disabled = busy || active || blockedEdit || drift || !value?.id || value.status === 'completed'
+      retry.disabled = busy || active || blockedEdit || drift || !value?.groups?.some(group => group.status === 'failed')
+      refresh.disabled = busy
+      review.disabled = busy || blockedEdit
+      const coverage = value?.coverage ?? {}
+      const stats = value?.stats ?? {}
+      const labels = { idle: t`尚未开始`, running: t`正在关联候选组`, paused: t`已暂停`, blocked: t`已保存断点`,
+        completed: t`所选候选组已处理`, completed_with_errors: t`所选候选组仍有失败` }
+      const groupLabels = { pending: t`待处理`, verified: t`证据已核对`, review: t`待人工核对`, empty: t`模型未提出关联`, failed: t`失败` }
+      const groups = value?.groups ?? []
+      const candidateReason = reason => {
+        const labels = { 'adjacent-verified-sections': t`相邻已验证分段`, 'shared-name-evidence': t`同名线索` }
+        return typeof reason === 'string' ? labels[reason] ?? reason : reason.message || labels[reason.code] || reason.code
+      }
+      const currentGroup = groups.find(group => group.id === value?.currentGroup)
+      const lastPage = Math.max(0, Math.ceil(groups.length / TIMELINE_PAGE_SIZE) - 1)
+      doc.linkPage = Math.min(doc.linkPage, lastPage)
+      const pageButton = (label, delta) => el('button', { type: 'button', class: 'btn small', text: label,
+        disabled: delta < 0 ? doc.linkPage === 0 : doc.linkPage === lastPage, onclick: () => { doc.linkPage += delta; paint() } })
+      status.replaceChildren(...[
+        el('p', { class: 'relationship-build-heading', text: labels[value?.status] ?? t`正在读取关联状态…` }),
+        el('p', { text: t`原文已构建 ${coverage.sourceSections ?? 0} / ${coverage.sourceTotal ?? doc.saved.coverage.total} 段；候选组已处理 ${coverage.processedGroups ?? 0} / ${coverage.totalGroups ?? groups.length}` }),
+        el('p', { class: 'hint', text: t`自动通过 ${coverage.verifiedAuto ?? 0} 项 · 待人工核对 ${coverage.needsReview ?? 0} 项；候选处理不等于全本语义审校完成。` }),
+        el('p', { class: 'hint', text: t`请求 ${stats.attempts ?? 0} 次 · 输入 ${stats.inputTokens ?? 0} / 输出 ${stats.outputTokens ?? 0} token · 用量未返回 ${stats.unknownUsageCalls ?? 0} 次` }),
+        value?.currentGroup ? el('p', { class: 'hint', text: t`当前候选组：${currentGroup?.sectionIds?.map(canonSectionLabel).join(' + ') || value.currentGroup}` }) : null,
+        value?.stopReason ? el('p', { class: 'original-error', text: buildReason(value.stopReason) }) : null,
+        doc.linkError ? el('p', { class: 'original-error', role: 'alert', text: doc.linkError }) : null,
+        buildDetails(doc, 'link-candidates', { class: 'link-build-candidates', open: true }, [
+          el('summary', { text: t`候选组与实际发送范围（${groups.length}）` }),
+          el('ol', { start: doc.linkPage * TIMELINE_PAGE_SIZE + 1 }, groups.slice(doc.linkPage * TIMELINE_PAGE_SIZE, (doc.linkPage + 1) * TIMELINE_PAGE_SIZE).map(group => el('li', {}, [
+            el('b', { text: (group.sectionIds ?? []).map(canonSectionLabel).join(' + ') }),
+            el('span', { class: 'hint', text: ' · ' + (groupLabels[group.status] ?? group.status) }),
+            el('p', { class: 'hint', text: (group.reasons ?? []).map(candidateReason).join(' · ') }),
+            group.error || group.lastStopReason ? el('p', { class: 'original-error', text: buildReason(group.lastStopReason ?? group.error) }) : null,
+          ]))),
+          lastPage ? el('div', { class: 'original-actions' }, [pageButton(t`上一页`, -1), el('span', { text: t`第 ${doc.linkPage + 1} / ${lastPage + 1} 页` }), pageButton(t`下一页`, 1)]) : null,
+        ]),
+        value?.batches?.length ? buildDetails(doc, 'link-batches', {}, [el('summary', { text: t`批次与用量记录` }), el('ul', {}, value.batches.map(batch => el('li', {}, [
+          el('p', { text: t`固定模型：${batch.model}；渠道：${batch.channel}` }),
+          el('p', { class: 'hint', text: t`调用上限 ${batch.maxCalls} 次；用量上限 ${batch.maxTokens} token` }),
+          el('p', { class: 'hint', text: t`实际调用 ${batch.attempts ?? batch.stats?.attempts ?? 0} 次；累计用量 ${batch.totalTokens ?? batch.stats?.totalTokens ?? 0} token` }),
+          batch.stopReason ? el('p', { class: 'original-error', text: buildReason(batch.stopReason) }) : null,
+        ])))]) : null,
+      ].filter(Boolean))
+    }
+    doc.linkView = { paint }
+    const block = el('section', { class: 'relationship-link-build', 'data-link-build': '' }, [
+
+      el('p', { class: 'hint', text: t`候选依据相邻已验证分段与原文同名线索规划。点击发送后，所选组内原文将发给所选模型；所有关联先进入提议，未经人工核对不会自动进入可玩结构。继续和重试会发出新请求并使用新批次预算。` }),
+      el('div', { class: 'relationship-build-fields' }, [field('from', t`起始候选组`), field('to', t`结束候选组`),
+        field('maxCalls', t`批次调用上限`), field('maxTokens', t`批次 token 上限`),
+        el('label', { class: 'relationship-build-model' }, [el('span', { text: t`关联模型` }), model])]),
+      el('div', { class: 'relationship-build-actions' }, [start, pause, resume, retry, restart, refresh, review]), status,
+    ])
+    paint()
+    return block
+  }
+
+  async function readCanon(doc, force = false) {
+    if (!buildShown(doc) || doc.canon.busy || doc.canon.value && !force) return
+    doc.canon.busy = true
+    doc.canon.error = ''
+    try {
+      doc.canon.value = await api(canonUrl(doc.saved.bookId))
+      if (force && !canonDirty(doc)) doc.canon.forms = {}
+    }
+    catch (error) { doc.canon.error = error.message }
+    finally {
+      doc.canon.busy = false
+      if (buildShown(doc)) renderMain()
+    }
+  }
+
+  async function changeCanon(doc, action, operations = [], formKeys = [], extra = {}) {
+    const canon = doc.canon
+    if (canon.busy) return
+    canon.busy = true
+    canon.error = ''
+    renderMain()
+    try {
+      await api(canonUrl(doc.saved.bookId), { method: 'POST', body: {
+        ...extra, action, revision: canon.value?.revision ?? 0, ...(operations.length ? { operations } : {}),
+      } })
+      canon.value = await api(canonUrl(doc.saved.bookId))
+      for (const [key, form] of Object.entries(canon.forms)) {
+        if (formKeys.includes(key) || !form.dirty && !form.effects?.knowledge?.some(row => row.dirty)) delete canon.forms[key]
+      }
+      if (action === 'propose' && buildShown(doc)) showCanonReview(doc)
+      if (dialog.open) toast(action === 'publish' ? t`已发布关系世界书版本` : action === 'sync' ? t`已同步跨章草稿`
+        : action === 'propose' ? t`辅助提议已生成，尚未写入有效图谱。` : t`图谱修订已保存，请查看待核对项。`)
+    } catch (error) { canon.error = error.message }
+    finally {
+      canon.busy = false
+      if (buildShown(doc)) renderMain()
+    }
+  }
+
+  const canonForm = (doc, key, make) => doc.canon.forms[key] ?? (doc.canon.forms[key] = { ...make(), dirty: false })
+  function dirtyCanon(doc, form) {
+    form.dirty = true
+    if (!buildShown(doc)) return
+    const main = $('book-main')
+    for (const button of main.querySelectorAll('[data-canon-action], [data-canon-reload]')) button.disabled = true
+    const discard = main.querySelector('[data-canon-discard]')
+    if (discard) discard.hidden = false
+  }
+  const canonPersonName = (value, id) => value.people?.find(person => person.id === id)?.name || t`未知人物`
+  const canonFactText = (value, id) => value.facts?.find(fact => fact.id === id)?.text || t`失效事实引用`
+  const canonEventTitle = (value, id) => value.events?.find(event => event.id === id)?.title || t`失效事件引用`
+  const canonSectionLabel = id => /^s\d+$/.test(id) ? t`第 ${Number(id.slice(1)) + 1} 段` : id
+
+  function canonInput(doc, form, key, label, { type = 'text', rows, min, max, placeholder = '', wide = false, onInput } = {}) {
+    const input = el(rows ? 'textarea' : 'input', { ...(rows ? { rows } : { type }), min, max,
+      disabled: doc.canon.busy, placeholder, 'aria-label': label, 'data-canon-field': key })
+    input.value = form[key] ?? ''
+    input.addEventListener('input', () => { form[key] = type === 'number' ? input.value === '' ? '' : Number(input.value) : input.value; dirtyCanon(doc, form); onInput?.() })
+    return el('label', { class: wide ? 'canon-wide' : '' }, [el('span', { text: label }), input])
+  }
+
+  function canonSelect(doc, form, key, label, items, { placeholder = t`请选择`, onChange } = {}) {
+    const names = new Map()
+    for (const item of items) if (item.name) names.set(item.name, (names.get(item.name) ?? 0) + 1)
+    const title = item => item.name && names.get(item.name) > 1
+      ? t`${item.name} · ${canonSectionLabel(item.provenance?.[0]?.sectionId || '')}` : item.name || item.text || item.title || item.id
+    const select = el('select', { disabled: doc.canon.busy, 'aria-label': label, 'data-canon-field': key }, [
+      el('option', { value: '', text: placeholder }), ...items.map(item => el('option', { value: item.id, text: title(item) })),
+    ])
+    select.value = form[key] ?? ''
+    select.addEventListener('change', () => { form[key] = select.value; dirtyCanon(doc, form); onChange?.() })
+    return el('label', {}, [el('span', { text: label }), select])
+  }
+
+  function canonEvidence(doc, form) {
+    const value = doc.canon.value
+    const ids = [...new Set([...(value?.coverage?.sectionIds ?? doc.saved.coverage.sectionIds ?? []),
+      ...(value?.events ?? []).map(event => event.sectionId), ...(value?.mentions ?? []).map(mention => mention.sectionId)])]
+      .filter(Boolean).sort((a, b) => Number(a.slice(1)) - Number(b.slice(1)))
+    const source = doc.canon.sources[form.sectionId]
+    return el('div', { class: 'canon-evidence-fields canon-wide' }, [
+      canonSelect(doc, form, 'sectionId', t`证据所在分段`, ids.map(id => ({ id, name: canonSectionLabel(id) }))),
+      el('button', { class: 'btn small ghost', type: 'button', text: t`读取这段原文`, disabled: doc.canon.busy,
+        onclick: guard(async () => {
+          if (!form.sectionId) { doc.canon.error = t`请先选择证据所在分段。`; renderMain(); return }
+          const section = await api('/api/original-books/' + encodeURIComponent(doc.saved.bookId) + '/sections/' + encodeURIComponent(form.sectionId))
+          doc.canon.sources[form.sectionId] = section
+          if (buildShown(doc)) renderMain()
+        }) }),
+      canonInput(doc, form, 'quote', t`连续原文引文`, { rows: 3, wide: true, placeholder: t`从原文复制能证明这次修订的连续文字` }),
+      source ? el('details', { class: 'original-source canon-wide', open: true }, [
+        el('summary', { text: source.title || canonSectionLabel(form.sectionId) }), el('pre', { text: source.text }),
+      ]) : null,
+    ])
+  }
+
+  function canonSources(provenance, title = t`查看原文出处`) {
+    const sources = Array.isArray(provenance) ? provenance.filter(source => source && typeof source === 'object') : []
+    if (!sources.length) return null
+    return el('details', { class: 'original-source' }, [el('summary', { text: title }),
+      ...sources.map(source => source.kind === 'legacy-author' ? el('p', { class: 'hint', text: t`保留的作者手工关系` }) : el('div', {}, [
+        el('p', { class: 'hint', text: t`${canonSectionLabel(source.sectionId || '')} · 原文位置 ${source.start ?? '—'}–${source.end ?? '—'}` }),
+        el('pre', { text: typeof source.quote === 'string' ? source.quote : '' }),
+      ])),
+    ])
+  }
+
+  function canonActionButton(doc, label, operations, formKeys = [], attrs = {}) {
+    return el('button', { class: 'btn small', type: 'button', disabled: doc.canon.busy, text: label,
+      onclick: () => changeCanon(doc, 'revise', operations(), formKeys), ...attrs })
+  }
+
+  function renderCanonPeople(doc) {
+    const canon = doc.canon
+    const value = canon.value
+    const people = value.people ?? []
+    const filtered = people.filter(person => matchesTerms([person.name, ...(person.aliases ?? []).map(alias => typeof alias === 'string' ? alias : alias.name)].join(' '), searchTerms(canon.query)))
+    const { item: person, picker } = renderCanonPicker(doc, filtered, 'personId', t`图谱人物`)
+    if (!person) return [el('p', { class: 'canon-empty', text: t`没有匹配人物。同步已分析分段后再查看。` })]
+    const key = 'person:' + person.id
+    const form = canonForm(doc, key, () => ({ alias: '', mergeId: '', splitName: '', mentionIds: [], sectionId: '', quote: '' }))
+    const mentions = (value.mentions ?? []).filter(mention => (person.mentionIds ?? []).includes(mention.id))
+    const evidence = () => ({ sectionId: form.sectionId, quote: form.quote.trim() })
+    const split = () => ({ type: 'splitPerson', personId: person.id, mentionIds: form.mentionIds, ...(form.splitName.trim() ? { name: form.splitName.trim() } : {}) })
+    const knowledge = (value.events ?? []).flatMap(event => (event.effects?.knowledge ?? []).filter(row => row.personId === person.id).map(row => ({ ...row, event })))
+    const relations = (value.relations ?? []).filter(relation => relation.from === person.id || relation.to === person.id)
+    const detail = el('section', { class: 'canon-editor', 'data-canon-person-detail': person.id }, [
+      el('h5', { text: person.name }),
+      (person.aliases ?? []).length ? el('ul', { class: 'canon-plain-list' }, person.aliases.map(alias => el('li', {}, [
+        el('strong', { text: typeof alias === 'string' ? alias : alias.name }), canonSources(alias.provenance),
+      ]))) : null,
+      ...(person.states ?? []).map(state => el('div', {}, [
+        el('p', { text: t`原文位置 ${state.from}–${state.to ?? '…'}：${state.summary}` }), canonSources(state.provenance),
+      ])),
+      knowledge.length ? el('details', { class: 'relationship-details', open: true }, [
+        el('summary', { text: t`人物获知记录（${knowledge.length}）` }),
+        ...knowledge.map(row => renderCanonKnowledge(value, row, row.event.title)),
+      ]) : null,
+      relations.length ? el('details', { class: 'relationship-details', open: true }, [
+        el('summary', { text: t`人物关系（${relations.length}）` }),
+        ...relations.map(relation => el('div', { class: 'canon-knowledge' }, [
+          el('p', { text: t`${canonPersonName(value, relation.from)} — ${canonPersonName(value, relation.to)}：${relation.text}` }),
+          canonSources(relation.provenance),
+        ])),
+      ]) : null,
+      el('details', { class: 'relationship-details', open: Boolean(form.aliasOpen), ontoggle: event => { form.aliasOpen = event.currentTarget.open } }, [
+        el('summary', { text: t`别名与合并` }),
+        el('p', { class: 'hint', text: t`人物别名仅在有原文证据时合并；同名人物可按提及拆开。` }),
+        el('div', { class: 'canon-fields' }, [
+          canonInput(doc, form, 'alias', t`添加别名`),
+          canonActionButton(doc, t`保存别名`, () => [{ type: 'alias', personId: person.id, name: form.alias.trim(), evidence: evidence() }], [key], { 'data-canon-add-alias': '' }),
+          canonSelect(doc, form, 'mergeId', t`合并另一个人物`, people.filter(row => row.id !== person.id)),
+          canonActionButton(doc, t`按证据合并`, () => [{ type: 'mergePeople', personIds: [person.id, form.mergeId], targetId: person.id, evidence: evidence() }], [key], { 'data-canon-merge': '' }),
+          canonEvidence(doc, form),
+        ]),
+      ]),
+      el('details', { class: 'relationship-details', open: Boolean(form.splitOpen), ontoggle: event => { form.splitOpen = event.currentTarget.open } }, [
+        el('summary', { text: t`提及与拆分（${mentions.length}）` }),
+        el('p', { class: 'hint', text: t`选择属于另一个人的部分提及。拆分后会重新连接这些提及对应的事件与情报。` }),
+        ...mentions.map(mention => el('div', { class: 'canon-mention' }, [
+          el('label', { class: 'check-row' }, [el('input', { type: 'checkbox', checked: form.mentionIds.includes(mention.id), disabled: canon.busy,
+            'data-canon-mention': mention.id, onchange: event => {
+              form.mentionIds = event.target.checked ? [...form.mentionIds, mention.id] : form.mentionIds.filter(id => id !== mention.id)
+              dirtyCanon(doc, form)
+            } }), el('span', { text: t`${mention.name} · ${canonSectionLabel(mention.sectionId)}` })]),
+          canonSources(mention.provenance),
+        ])),
+        canonInput(doc, form, 'splitName', t`拆出人物名称`),
+        canonActionButton(doc, t`拆出选中提及`, () => [split()], [key], { 'data-canon-split': '', disabled: canon.busy || mentions.length < 2 }),
+      ]),
+
+    ])
+    return [picker, detail]
+  }
+
+  function renderCanonPicker(doc, items, key, label, list = doc.canon) {
+    const names = new Map()
+    for (const item of items) if (item.name) names.set(item.name, (names.get(item.name) ?? 0) + 1)
+    const lastPage = Math.max(0, Math.ceil(items.length / TIMELINE_PAGE_SIZE) - 1)
+    list.page = Math.min(list.page, lastPage)
+    const shown = items.slice(list.page * TIMELINE_PAGE_SIZE, (list.page + 1) * TIMELINE_PAGE_SIZE)
+    const selected = shown.find(item => item.id === list[key]) ?? shown[0]
+    const pick = (id, refocus) => {
+      list[key] = id
+      renderCanonBrowser(doc)
+      if (refocus) $('book-main').querySelector('.canon-choice[aria-pressed="true"]')?.focus({ preventScroll: true })
+    }
+    const picker = el('nav', { class: 'canon-picker', 'aria-label': label }, [
+      ...shown.map(item => el('button', {
+        class: 'canon-choice', type: 'button', 'aria-pressed': String(item === selected), 'data-canon-item': item.id,
+        text: item.name && names.get(item.name) > 1
+          ? t`${item.name} · ${canonSectionLabel(item.provenance?.[0]?.sectionId || '')}` : item.name || item.title,
+        onclick: event => pick(item.id, event.currentTarget === document.activeElement),
+      })),
+      items.length > TIMELINE_PAGE_SIZE ? el('div', { class: 'relationship-timeline-pages' }, [
+        el('button', { class: 'btn small ghost', type: 'button', text: t`上一页`, disabled: list.page === 0, onclick: () => { list.page--; pick('', true) } }),
+        el('span', { class: 'hint', text: t`第 ${list.page + 1} / ${lastPage + 1} 页` }),
+        el('button', { class: 'btn small ghost', type: 'button', text: t`下一页`, disabled: list.page === lastPage, onclick: () => { list.page++; pick('', true) } }),
+      ]) : null,
+    ])
+    return { item: selected, picker }
+  }
+
+  function renderCanonKnowledge(value, row, title = '') {
+    const kinds = { heard: t`亲耳听见`, witnessed: t`亲眼见到`, told: t`亲口告知`, public: t`公开信息`, reported: t`转述`, inferred: t`推测`, uncertain: t`待核对` }
+    return el('div', { class: 'canon-knowledge' }, [
+      el('p', { text: t`${canonPersonName(value, row.personId)} · ${kinds[row.kind] || row.kind} · ${canonFactText(value, row.factId)}` }),
+      el('p', { class: 'hint', text: t`获知位置 ${row.learnedAt ?? '—'} · 事件位置 ${row.eventTime ?? '—'} · 作品透露位置 ${row.sourceRevealAt ?? '—'}` }),
+      title ? el('p', { class: 'hint', text: title }) : null,
+      canonSources(row.provenance),
+    ])
+  }
+
+  function renderCanonEventForm(doc, event) {
+    const value = doc.canon.value
+    const key = 'event:' + event.id
+    const formJson = input => JSON.stringify(input, (field, entry) => field === 'dirty' || field === 'open' ? undefined : entry)
+    const form = canonForm(doc, key, () => {
+      const effects = structuredClone(event.effects ?? { facts: [], knowledge: [] })
+      effects.knowledge = (effects.knowledge ?? []).map(row => ({ ...row,
+        sectionId: row.provenance?.[0]?.sectionId ?? event.sectionId, quote: row.provenance?.[0]?.quote ?? '' }))
+      const groups = structuredClone(event.preconditions?.anyOf ?? [])
+      return { eventTime: event.eventTime ?? event.start, sourceRevealAt: event.sourceRevealAt ?? event.end,
+        groups, effects, initialGroups: formJson(groups), initialEffects: formJson(effects),
+        initialEventTime: event.eventTime ?? event.start, initialSourceRevealAt: event.sourceRevealAt ?? event.end,
+        sectionId: event.sectionId, quote: event.provenance?.[0]?.quote ?? '' }
+    })
+    if (!form.effects.facts) form.effects.facts = []
+    if (!form.effects.knowledge) form.effects.knowledge = []
+    const redraw = work => { work(); dirtyCanon(doc, form); renderMain() }
+    const facts = value.facts ?? []
+    const boolSelect = (item, label) => {
+      const input = el('select', { disabled: doc.canon.busy, 'aria-label': label }, [
+        el('option', { value: 'true', text: t`成立` }), el('option', { value: 'false', text: t`不成立` }),
+      ])
+      input.value = String(item.value !== false)
+      input.addEventListener('change', () => { item.value = input.value === 'true'; dirtyCanon(doc, form) })
+      return el('label', {}, [el('span', { text: label }), input])
+    }
+    const factRow = (item, remove) => el('div', { class: 'canon-inline-fields' }, [
+      canonSelect(doc, item, 'factId', t`事实条件`, facts, { onChange: () => { dirtyCanon(doc, form) } }),
+      boolSelect(item, t`成立状态`),
+      el('button', { class: 'btn small ghost', type: 'button', disabled: doc.canon.busy, text: t`移除`, onclick: () => redraw(remove) }),
+    ])
+    return el('details', { class: 'relationship-details canon-event-form', open: Boolean(form.open), ontoggle: change => { form.open = change.currentTarget.open } }, [
+      el('summary', { text: t`编辑前置条件、后果与知情` }),
+      el('p', { class: 'hint', text: t`同一路径中的条件须全部满足；不同路径满足任意一条即可。没有前置条件的事件可独立发生。` }),
+      el('p', { class: 'hint', text: t`证据须包含所引用事实的原文短语；每位获知者分别填写能证明其实际获知的引文。` }),
+      ...form.groups.map((group, index) => el('fieldset', { class: 'canon-condition-group' }, [
+        el('legend', { text: t`可行路径 ${index + 1}` }),
+        ...(group.allOf ?? []).map((item, itemIndex) => factRow(item, () => group.allOf.length === 1 ? form.groups.splice(index, 1) : group.allOf.splice(itemIndex, 1))),
+        el('div', { class: 'original-actions' }, [
+          el('button', { class: 'btn small', type: 'button', text: t`添加必要条件`, disabled: doc.canon.busy, onclick: () => redraw(() => group.allOf.push({ factId: '', value: true })) }),
+          el('button', { class: 'btn small ghost', type: 'button', text: t`移除这条路径`, disabled: doc.canon.busy, onclick: () => redraw(() => form.groups.splice(index, 1)) }),
+        ]),
+      ])),
+      el('button', { class: 'btn small', type: 'button', text: t`添加替代路径`, disabled: doc.canon.busy, onclick: () => redraw(() => form.groups.push({ allOf: [{ factId: '', value: true }] })) }),
+      el('h5', { text: t`事件确认后的事实` }),
+      ...form.effects.facts.map((item, index) => factRow(item, () => form.effects.facts.splice(index, 1))),
+      el('button', { class: 'btn small', type: 'button', text: t`添加事实结果`, disabled: doc.canon.busy, onclick: () => redraw(() => form.effects.facts.push({ factId: '', value: true })) }),
+      el('h5', { text: t`事件确认后的获知者` }),
+      ...form.effects.knowledge.map((row, index) => el('div', { class: 'canon-condition-group canon-fields' }, [
+        canonSelect(doc, row, 'personId', t`获知人物`, value.people ?? [], { onChange: () => { dirtyCanon(doc, form) } }),
+        canonSelect(doc, row, 'factId', t`获知事实`, facts, { onChange: () => { dirtyCanon(doc, form) } }),
+        canonSelect(doc, row, 'kind', t`获知方式`, [
+          { id: 'heard', name: t`亲耳听见` }, { id: 'witnessed', name: t`亲眼见到` }, { id: 'told', name: t`亲口告知` },
+          { id: 'reported', name: t`转述` }, { id: 'public', name: t`公开信息` },
+        ], { onChange: () => { dirtyCanon(doc, form) } }),
+        canonInput(doc, row, 'learnedAt', t`获知原文位置`, { type: 'number', min: 0, onInput: () => dirtyCanon(doc, form) }),
+        canonEvidence(doc, row),
+        el('button', { class: 'btn small ghost', type: 'button', text: t`移除`, disabled: doc.canon.busy, onclick: () => redraw(() => form.effects.knowledge.splice(index, 1)) }),
+      ])),
+      el('button', { class: 'btn small', type: 'button', text: t`添加获知者`, disabled: doc.canon.busy,
+        onclick: () => redraw(() => form.effects.knowledge.push({ personId: '', factId: '', kind: 'heard', learnedAt: event.end,
+          eventTime: event.eventTime ?? event.start, sourceRevealAt: event.sourceRevealAt ?? event.end, sectionId: event.sectionId, quote: '' })) }),
+      el('div', { class: 'canon-fields' }, [
+        canonInput(doc, form, 'eventTime', t`事件发生位置`, { type: 'number', min: 0 }),
+        canonInput(doc, form, 'sourceRevealAt', t`作品透露位置`, { type: 'number', min: 0 }),
+        canonEvidence(doc, form),
+      ]),
+      canonActionButton(doc, t`保存事件修订`, () => [{ type: 'event', eventId: event.id,
+        ...(form.eventTime !== form.initialEventTime ? { eventTime: form.eventTime } : {}),
+        ...(form.sourceRevealAt !== form.initialSourceRevealAt ? { sourceRevealAt: form.sourceRevealAt } : {}),
+        ...(formJson(form.groups) !== form.initialGroups ? { preconditions: { anyOf: form.groups } } : {}),
+        ...(formJson(form.effects) !== form.initialEffects ? { effects: {
+          facts: form.effects.facts, knowledge: form.effects.knowledge.map(row => ({ ...row, evidence: { sectionId: row.sectionId, quote: row.quote.trim() } })),
+        } } : {}),
+        evidence: { sectionId: form.sectionId, quote: form.quote.trim() } }], [key], { 'data-canon-save-event': '' }),
+    ])
+  }
+
+  function renderCanonEvents(doc) {
+    const canon = doc.canon
+    const value = canon.value
+    const events = value.events ?? []
+    const filtered = events.filter(event => matchesTerms([event.title, ...(event.people ?? []).map(id => canonPersonName(value, id))].join(' '), searchTerms(canon.query)))
+    const { item: event, picker } = renderCanonPicker(doc, filtered, 'eventId', t`图谱事件`)
+    if (!event) return [el('p', { class: 'canon-empty', text: t`没有匹配事件。同步已分析分段后再查看。` })]
+    const describeFact = item => item.value === false ? t`不成立：${canonFactText(value, item.factId)}` : canonFactText(value, item.factId)
+    const paths = event.preconditions?.anyOf ?? []
+    const causes = (value.causes ?? []).filter(cause => cause.from === event.id || cause.to === event.id)
+    const causeKey = 'cause:' + event.id
+    const causeForm = canonForm(doc, causeKey, () => ({ targetId: '', kind: 'influence', sectionId: event.sectionId, quote: '' }))
+    const factKey = 'fact:' + event.id
+    const factForm = canonForm(doc, factKey, () => ({ text: '', eventTime: event.eventTime ?? event.start, sourceRevealAt: event.sourceRevealAt ?? event.end, public: false, sectionId: event.sectionId, quote: '' }))
+    const mergeKey = 'merge-event:' + event.id
+    const mergeForm = canonForm(doc, mergeKey, () => ({ otherId: '', sectionId: event.sectionId, quote: '' }))
+    const detail = el('section', { class: 'canon-editor', 'data-canon-event-detail': event.id }, [
+      el('h5', { text: event.title }),
+      el('p', { class: 'hint', text: t`参与人物：${(event.people ?? []).map(id => canonPersonName(value, id)).join(t`、`) || t`无`}` }),
+      el('p', { class: 'hint', text: t`事件位置 ${event.eventTime ?? event.start} · 作品透露位置 ${event.sourceRevealAt ?? event.end}` }),
+      canonSources(event.provenance),
+      event.sourceOccurrences?.length ? el('details', { class: 'original-source' }, [
+        el('summary', { text: t`合并的原文事件（${event.sourceOccurrences.length}）` }),
+        ...event.sourceOccurrences.map(occurrence => el('div', {}, [
+          el('p', { class: 'hint', text: t`${occurrence.title || event.title} · ${canonSectionLabel(occurrence.sectionId || event.sectionId)}` }),
+          canonSources(occurrence.provenance),
+        ])),
+      ]) : null,
+      el('h5', { text: t`前置条件` }),
+      paths.length ? el('p', { class: 'hint', text: t`满足任一路径即可开始；同一路径内的条件需全部成立。` }) : null,
+      paths.length ? el('ul', {}, paths.map((group, index) => el('li', { text: index === 0
+        ? t`路径 ${index + 1}：${(group.allOf ?? []).map(describeFact).join(t`，并且 `) || t`无需条件`}`
+        : t`或者路径 ${index + 1}：${(group.allOf ?? []).map(describeFact).join(t`，并且 `) || t`无需条件`}` })))
+        : el('p', { class: 'hint', text: t`无需条件，可独立发生。` }),
+      el('h5', { text: t`事件后果` }),
+      el('ul', {}, (event.effects?.facts ?? []).map(item => el('li', { text: describeFact(item) }))),
+      ...(event.effects?.knowledge ?? []).map(row => renderCanonKnowledge(value, row)),
+      causes.length ? el('details', { class: 'relationship-details', open: true }, [
+        el('summary', { text: t`跨章因果与影响` }),
+        ...causes.map(cause => el('div', {}, [
+          el('p', { text: t`${canonEventTitle(value, cause.from)} → ${canonEventTitle(value, cause.to)}（${cause.kind === 'necessary' ? t`必要条件` : t`可能影响`}）` }),
+          canonSources(cause.provenance),
+        ])),
+      ]) : null,
+      renderCanonEventForm(doc, event),
+      el('details', { class: 'relationship-details', open: Boolean(mergeForm.open), ontoggle: change => { mergeForm.open = change.currentTarget.open } }, [
+        el('summary', { text: t`合并同一事件的重复记录` }),
+        el('p', { class: 'hint', text: t`仅合并原文明示为同一次事件或对它的回忆、再述；发生先后或标题相似不足以证明相同。` }),
+        el('div', { class: 'canon-fields' }, [
+          canonSelect(doc, mergeForm, 'otherId', t`要并入的事件记录`, events.filter(row => row.id !== event.id)),
+          canonEvidence(doc, mergeForm),
+        ]),
+        canonActionButton(doc, t`按证据合并事件`, () => [{ type: 'mergeEvents', eventIds: [event.id, mergeForm.otherId], targetId: event.id,
+          evidence: { sectionId: mergeForm.sectionId, quote: mergeForm.quote.trim() } }], [mergeKey], { 'data-canon-merge-events': '' }),
+      ]),
+      el('details', { class: 'relationship-details', open: Boolean(causeForm.open), ontoggle: change => { causeForm.open = change.currentTarget.open } }, [
+        el('summary', { text: t`添加跨章连接` }),
+        el('div', { class: 'canon-fields' }, [
+          canonSelect(doc, causeForm, 'targetId', t`受影响事件`, events.filter(row => row.id !== event.id)),
+          canonSelect(doc, causeForm, 'kind', t`连接含义`, [{ id: 'necessary', name: t`必要条件` }, { id: 'influence', name: t`可能影响` }]),
+          canonEvidence(doc, causeForm),
+        ]),
+        canonActionButton(doc, t`保存跨章连接`, () => [{ type: 'cause', from: event.id, to: causeForm.targetId,
+          kind: causeForm.kind, evidence: { sectionId: causeForm.sectionId, quote: causeForm.quote.trim() } }], [causeKey], { 'data-canon-save-cause': '' }),
+      ]),
+      el('details', { class: 'relationship-details', open: Boolean(factForm.open), ontoggle: change => { factForm.open = change.currentTarget.open } }, [
+        el('summary', { text: t`添加可引用事实` }),
+        el('div', { class: 'canon-fields' }, [
+          canonInput(doc, factForm, 'text', t`事实内容`, { rows: 2, wide: true }),
+          canonInput(doc, factForm, 'eventTime', t`事实发生位置`, { type: 'number', min: 0 }),
+          canonInput(doc, factForm, 'sourceRevealAt', t`作品透露位置`, { type: 'number', min: 0 }),
+          el('label', { class: 'check-row canon-wide' }, [el('input', { type: 'checkbox', checked: factForm.public, disabled: canon.busy,
+            onchange: change => { factForm.public = change.target.checked; dirtyCanon(doc, factForm) } }), el('span', { text: t`这是公开信息（仍受时间点约束）` })]),
+          canonEvidence(doc, factForm),
+        ]),
+        canonActionButton(doc, t`保存事实`, () => [{ type: 'fact', fact: { text: factForm.text.trim(), eventTime: factForm.eventTime,
+          sourceRevealAt: factForm.sourceRevealAt, public: factForm.public }, evidence: { sectionId: factForm.sectionId, quote: factForm.quote.trim() } }], [factKey], { 'data-canon-save-fact': '' }),
+      ]),
+    ])
+    return [picker, detail]
+  }
+
+  function renderCanonReview(doc) {
+    const value = doc.canon.value
+    const rowsOf = rows => Array.isArray(rows) ? rows : []
+    const terms = searchTerms(doc.canon.query)
+    const operationLabel = operation => {
+      if (operation.type === 'alias') return t`为 ${canonPersonName(value, operation.personId)} 添加别名：${operation.name}`
+      if (operation.type === 'mergePeople') return t`合并人物：${rowsOf(operation.personIds).map(id => canonPersonName(value, id)).join(t`、`)}`
+      if (operation.type === 'splitPerson') return t`从 ${canonPersonName(value, operation.personId)} 拆出 ${operation.mentionIds?.length ?? 0} 处提及`
+      if (operation.type === 'event') return t`修订事件：${canonEventTitle(value, operation.eventId)}`
+      if (operation.type === 'fact') return t`新增或修订事实：${operation.fact?.text || ''}`
+      if (operation.type === 'cause') return t`${canonEventTitle(value, operation.from)} → ${canonEventTitle(value, operation.to)}（${operation.kind === 'necessary' ? t`必要条件` : t`可能影响`}）`
+      if (operation.type === 'personState') return t`${canonPersonName(value, operation.personId)}：${operation.summary}`
+      return t`未识别的提议类型，请核对后决定是否采用。`
+    }
+    const proposals = (value.proposals ?? []).map(proposal => ({
+      id: proposal.id, proposal, title: rowsOf(proposal.operations).map(operationLabel).join(' · '),
+    })).filter(item => matchesTerms(item.title, terms))
+    const rows = (value.pendingReview ?? []).filter(row => row.code !== 'MODEL_PROPOSAL' && matchesTerms([row.code, row.message, row.raw?.name, row.raw?.fact?.text].filter(Boolean).join(' '), terms))
+      .map(row => ({ id: row.id, row, title: row.message || row.code }))
+    const { item, picker } = renderCanonPicker(doc, [...proposals, ...rows], 'reviewId', t`待核对`)
+    const proposal = item?.proposal
+    const row = item?.row
+    const detail = proposal
+      ? el('article', { class: 'canon-editor', 'data-canon-model-proposal': proposal.id }, [
+        el('h5', { text: t`模型辅助提议（待人工决定）` }),
+        el('p', { class: 'hint', text: t`模型 ${proposal.model} · ${proposal.sectionIds.map(canonSectionLabel).join(t`、`)}` }),
+        ...proposal.operations.map(operation => el('div', { class: 'canon-proposed-operation' }, [
+          el('p', { text: operationLabel(operation) }),
+          operation.evidence ? canonSources([operation.evidence]) : null,
+          operation.preconditions ? el('p', { class: 'hint', text: t`前置路径：${rowsOf(operation.preconditions.anyOf).map(group => rowsOf(group?.allOf).map(item => canonFactText(value, item?.factId)).join(t`，并且 `)).join(t`；或者 `)}` }) : null,
+          rowsOf(operation.effects?.facts).length ? el('ul', {}, operation.effects.facts.filter(Boolean).map(item => el('li', { text: item.value === false ? t`不成立：${canonFactText(value, item.factId)}` : canonFactText(value, item.factId) }))) : null,
+          ...rowsOf(operation.effects?.knowledge).filter(Boolean).map(row => renderCanonKnowledge(value, { ...row, provenance: row.evidence ? [row.evidence] : [] })),
+        ])),
+        el('p', { class: 'hint', text: proposal.usage
+          ? t`本次输入 ${proposal.usage.prompt ?? proposal.usage.input ?? proposal.usage.prompt_tokens ?? 0} / 输出 ${proposal.usage.output ?? proposal.usage.completion_tokens ?? 0} token`
+          : t`本次模型未返回用量。` }),
+        el('div', { class: 'original-actions' }, [
+          canonActionButton(doc, t`接受并核对证据`, () => [{ type: 'acceptProposal', proposalId: proposal.id }], [], { 'data-canon-proposal-accept': proposal.id }),
+          canonActionButton(doc, t`拒绝此提议`, () => [{ type: 'rejectProposal', proposalId: proposal.id }], [], { 'data-canon-proposal-reject': proposal.id }),
+        ]),
+      ]) : row ? el('article', { class: 'canon-editor', 'data-canon-review': row.id }, [
+        el('p', { class: 'hint', text: t`这条记录未通过证据或结构核对。请补充证据后重新保存。` }),
+        el('p', { text: row.message || row.code }),
+        row.raw?.evidence?.quote ? canonSources([row.raw.evidence]) : null,
+        row.operationId ? canonActionButton(doc, t`撤销这次修订`, () => [{ type: 'removeOperation', operationId: row.operationId }], [], { 'data-canon-remove-operation': row.operationId }) : null,
+      ]) : null
+    return [
+      ...(detail ? [picker, detail] : [el('p', { class: 'canon-empty', text: t`没有匹配的待核对项。` })]),
+      value.coverage?.analyzed ? el('details', { class: 'book-panel canon-wide', open: Boolean(doc.canon.qualityOpen),
+        ontoggle: event => { doc.canon.qualityOpen = event.currentTarget.open } }, [
+        el('summary', { text: t`分段抽检` }),
+        el('div', { class: 'book-panel-body' }, [renderCanonQuality(value)]),
+      ]) : null,
+    ]
+  }
+
+  function renderCanonAssist(doc) {
+    const canon = doc.canon
+    const assist = canon.assist ?? (canon.assist = { sectionIds: ['', '', ''], model: doc.buildOptions?.defaultModel || '' })
+    const submit = el('button', { class: 'btn small', type: 'button', text: t`模型辅助核对（发送所选分段）`, 'data-canon-action': 'propose', onclick: () => {
+      const sectionIds = [...new Set(assist.sectionIds.filter(Boolean))]
+      if (!sectionIds.length || sectionIds.length > 3 || !assist.model) return
+      return changeCanon(doc, 'propose', [], [], { sectionIds, model: assist.model })
+    } })
+    const ready = () => { submit.disabled = canon.busy || canonDirty(doc) || !assist.model || !assist.sectionIds.some(Boolean) }
+    const sections = Array.from({ length: doc.saved.coverage.total }, (_, index) => ({ id: 's' + index, name: canonSectionLabel('s' + index) }))
+    const fields = assist.sectionIds.map((id, index) => {
+      const select = el('select', { disabled: canon.busy, 'data-canon-assist-section': index }, [
+        el('option', { value: '', text: t`不发送` }), ...sections.map(section => el('option', { value: section.id, text: section.name })),
+      ])
+      select.value = id
+      select.addEventListener('change', () => { assist.sectionIds[index] = select.value; ready() })
+      return el('label', {}, [el('span', { text: t`原文分段 ${index + 1}` }), select])
+    })
+    const model = el('select', { disabled: canon.busy, 'data-canon-assist-model': '' }, [
+      el('option', { value: '', text: t`选择构建模型` }),
+      ...(doc.buildOptions?.choices ?? []).map(choice => el('option', { value: choice.id, text: choice.label || choice.id })),
+    ])
+    model.value = assist.model
+    model.addEventListener('change', () => { assist.model = model.value; ready() })
+    ready()
+    return el('details', { class: 'relationship-details canon-assist', open: Boolean(assist.open), ontoggle: event => { assist.open = event.currentTarget.open } }, [
+      el('summary', { text: t`可选：模型辅助跨章核对` }),
+      el('p', { class: 'hint', text: t`点击后会发送最多 3 个所选原文分段给指定模型。结果只进入待审提议；接受时仍需通过证据核对。` }),
+      el('div', { class: 'canon-fields' }, [...fields, el('label', {}, [el('span', { text: t`构建模型` }), model])]),
+      submit,
+    ])
+  }
+
+  async function openCanonVersion(doc, versionId) {
+    if (document.getElementById('canon-version-dialog')) return
+    const viewer = el('dialog', { id: 'canon-version-dialog', class: 'dialog canon-version-dialog', 'aria-label': t`已发布图谱` })
+    const body = el('div', { class: 'canon-version-body' })
+    viewer.append(el('button', { class: 'btn ghost icon dialog-x', type: 'button', text: '×', 'aria-label': t`关闭`, onclick: () => viewer.close() }), body)
+    viewer.addEventListener('close', () => viewer.remove(), { once: true })
+    document.body.append(viewer)
+    viewer.showModal()
+    body.append(el('p', { role: 'status', text: t`正在读取跨章图谱…` }))
+    try {
+      const version = await api(canonUrl(doc.saved.bookId) + '/versions/' + encodeURIComponent(versionId))
+      if (!viewer.open) return
+      const results = el('div', { class: 'canon-version-results' })
+      const draw = query => {
+        const terms = searchTerms(query)
+        const events = (version.events ?? []).filter(event => matchesTerms([event.title, ...(event.people ?? []).map(id => canonPersonName(version, id))].join(' '), terms))
+        const people = (version.people ?? []).filter(person => matchesTerms([person.name, ...(person.aliases ?? []).map(alias => alias.name)].join(' '), terms))
+        results.replaceChildren(...[
+          el('details', { class: 'relationship-details' }, [el('summary', { text: t`人物（${people.length}）` }),
+            ...people.slice(0, 100).map(person => el('div', {}, [el('h5', { text: person.name }),
+              el('p', { class: 'hint', text: (person.aliases ?? []).map(alias => alias.name).join(t`、`) }), canonSources(person.provenance)])),
+          ]),
+          el('h4', { text: t`事件（${events.length}）` }),
+          ...events.slice(0, 100).map(event => el('article', { class: 'canon-condition-group' }, [
+            el('div', { class: 'relationship-event-head' }, [el('strong', { text: event.title }),
+              el('button', { class: 'btn small', type: 'button', text: t`从此版本开局`, 'data-canon-version-start': event.id,
+                disabled: Boolean(event.reviewRequired), onclick: () => { viewer.close(); openReference(doc.saved, event, versionId) } }),
+            ]),
+            canonSources(event.provenance),
+            ...(event.effects?.knowledge ?? []).map(row => renderCanonKnowledge(version, row)),
+          ])),
+          events.length > 100 || people.length > 100 ? el('p', { class: 'hint', text: t`仅显示前 100 项，请用搜索缩小范围。` }) : null,
+        ].filter(Boolean))
+      }
+      const search = searchBox(el, { label: t`查找跨章人物或事件`, placeholder: t`搜索人物、别名、事件或待核对项`, onInput: draw })
+      body.replaceChildren(...[el('h3', { text: t`已发布图谱` }),
+        el('p', { class: 'hint', text: t`版本 ${versionId} · 修订 ${version.revision} · 只读` }), renderCanonQuality(version), search.box, results].filter(Boolean))
+      draw('')
+    } catch (error) { if (viewer.open) body.replaceChildren(el('p', { class: 'original-error', role: 'alert', text: error.message })) }
+  }
+
+  function renderCanonQuality(value) {
+    if (!value?.coverage?.analyzed) return null
+    const rows = Array.isArray(value.extractionReview) ? value.extractionReview : []
+    const list = el('div', { class: 'canon-extraction-sections' })
+    let page = 0
+    const draw = () => {
+      const totalPages = Math.max(1, Math.ceil(rows.length / TIMELINE_PAGE_SIZE))
+      list.replaceChildren(...[
+        ...rows.slice(page * TIMELINE_PAGE_SIZE, (page + 1) * TIMELINE_PAGE_SIZE).map(row => {
+          const counts = row.counts ?? {}
+          const rejected = Object.values(row.rejected ?? {}).reduce((total, count) => total + (Number.isFinite(count) ? count : 0), 0)
+          return el('details', { class: 'canon-extraction-section', 'data-canon-extraction-section': row.sectionId }, [
+            el('summary', { text: t`${canonSectionLabel(row.sectionId)} · 仍需语义抽检` }),
+            el('p', { class: 'hint', text: t`已提取：人物 ${counts.people ?? 0} · 事件 ${counts.events ?? 0} · 知情 ${counts.knowledge ?? 0} · 因果 ${counts.causes ?? 0} · 关系 ${counts.relations ?? 0}` }),
+            rejected ? el('p', { class: 'hint', text: t`未通过提取校验的记录：${rejected} 项` }) : null,
+            el('ul', {}, (row.issues ?? []).map(issue => el('li', { text: issue.message || issue.code }))),
+          ])
+        }),
+        totalPages > 1 ? el('div', { class: 'relationship-timeline-pages' }, [
+          el('button', { class: 'btn small ghost', type: 'button', text: t`上一页`, disabled: page === 0, onclick: () => { page--; draw() } }),
+          el('span', { class: 'hint', text: t`第 ${page + 1} / ${totalPages} 页` }),
+          el('button', { class: 'btn small ghost', type: 'button', text: t`下一页`, disabled: page === totalPages - 1, onclick: () => { page++; draw() } }),
+        ]) : null,
+      ].filter(Boolean))
+    }
+    draw()
+    return el('section', { class: 'canon-quality', 'data-canon-extraction-review': '' }, [
+      el('h5', { text: t`构建质量与抽检` }),
+      el('p', { text: t`出处覆盖 ${value.coverage.analyzed} / ${value.coverage.total} 段 · 图谱事件 ${value.events?.length ?? 0} 个` }),
+      el('p', { class: 'hint', text: t`目前只确认所列记录的原文出处，仍需逐段核对语义完整度。提取数为 0 时，应回看原文核对是否遗漏；这里不代表全书已审校。` }),
+      rows.length ? el('details', { class: 'canon-extraction-list' }, [
+        el('summary', { text: t`查看分段抽检提醒（${rows.length}）` }), list,
+      ]) : el('p', { class: 'hint', text: t`此版本尚无逐段语义抽检记录。` }),
+    ])
+  }
+
+  function renderCanonSettings(doc) {
+    const canon = doc.canon
+    const value = canon.value
+    const dirty = canonDirty(doc)
+    const events = new Map(doc.saved.events.map(event => [event.id, event]))
+    const eventOf = id => events.get(id)
+    return el('div', { class: 'canon-settings' }, [
+      el('section', { class: 'canon-version-settings' }, [
+        el('h4', { text: t`跨章关系图谱` }),
+        el('p', { class: 'hint', text: t`发布后，新开局使用该版本；已开的局保留原版本。` }),
+        value ? el('p', { class: 'hint', text: t`草稿修订 ${value.revision} · 已发布版本 ${value.publishedVersionId || t`无`} · 人物 ${value.people?.length ?? 0} · 事件 ${value.events?.length ?? 0} · 待核对 ${value.pendingReview?.length ?? 0}` }) : null,
+        el('div', { class: 'original-actions' }, [
+          el('button', { class: 'btn small primary', type: 'button', text: t`发布此版本`, disabled: canon.busy || dirty || !value?.events?.length || relationDirty(doc), 'data-canon-action': 'publish', onclick: () => changeCanon(doc, 'publish') }),
+          el('button', { class: 'btn small ghost', type: 'button', text: t`重新读取图谱`, disabled: canon.busy || dirty, 'data-canon-reload': '', onclick: () => readCanon(doc, true) }),
+        ]),
+        value?.versions?.length ? el('details', { class: 'canon-versions', open: Boolean(canon.versionsOpen),
+          ontoggle: event => { canon.versionsOpen = event.currentTarget.open } }, [
+          el('summary', { text: t`已发布版本记录` }),
+          el('ul', {}, value.versions.map(version => el('li', {}, [
+            el('span', { text: t`${version.versionId} · 修订 ${version.revision} · ${version.publishedAt}` }),
+            el('button', { class: 'btn small ghost', type: 'button', text: t`回看此版本`, 'data-canon-version': version.versionId, onclick: () => openCanonVersion(doc, version.versionId) }),
+          ]))),
+        ]) : null,
+      ]),
+      relationDirty(doc) ? el('p', { class: 'hint', text: t`请先保存普通世界书挂载和手动因果，再同步或发布图谱。` }) : null,
+      renderRelationshipLinks(doc, eventOf),
+      renderRelationshipMounts(doc, eventOf),
+    ])
+  }
+
+  function canonContents(doc) {
+    const canon = doc.canon
+    if (canon.tab === 'settings') return [renderCanonSettings(doc)]
+    if (doc.sourceEvents.open) return renderRelationshipTimeline(doc)
+    if (!canon.value) return [el('p', { class: 'canon-empty', role: 'status',
+      text: canon.busy ? t`正在读取跨章图谱…` : t`同步已分析的分段，即可编辑跨章人物与因果。` })]
+    if (canon.tab === 'review') return renderCanonReview(doc)
+    return canon.tab === 'people' ? renderCanonPeople(doc) : renderCanonEvents(doc)
+  }
+
+  function renderCanonBrowser(doc) {
+    $('book-main').querySelector('[data-canon-browser]')?.replaceChildren(...canonContents(doc).filter(Boolean))
+  }
+
+  function selectCanonTab(doc, tab) {
+    if (tab === 'events' && doc.sourceEvents.open) return showSourceEvents(doc, false)
+    doc.sourceEvents.open = false
+    Object.assign(doc.canon, { tab, query: '', page: 0 })
+    renderMain()
+    $('book-main').querySelector('.relationship-body').scrollTop = 0
+    $('book-main').querySelector(`[data-canon-tab="${tab}"]`)?.focus({ preventScroll: true })
+  }
+
+  function showSourceEvents(doc, open) {
+    doc.sourceEvents.open = open
+    renderMain()
+    const main = $('book-main')
+    main.querySelector('.relationship-body').scrollTop = 0
+    main.querySelector('[data-source-events-toggle]')?.focus({ preventScroll: true })
+  }
+
+  function renderRelationshipCanon(doc) {
+    const canon = doc.canon
+    const showingSource = doc.sourceEvents.open
+    const list = showingSource ? doc.sourceEvents : canon
+    const pending = (canon.value?.proposals?.length ?? 0) + (canon.value?.pendingReview?.filter(row => row.code !== 'MODEL_PROPOSAL').length ?? 0)
+    const tabs = [['people', t`人物`], ['events', t`事件`], ['review', pending ? t`待核对（${pending}）` : t`待核对`],
+      ['settings', t`设置与版本`]]
+    const search = searchBox(el, {
+      label: showingSource ? t`搜索分段提取结果` : t`查找跨章人物或事件`,
+      placeholder: showingSource ? t`搜索分段提取结果` : t`搜索人物、别名、事件或待核对项`,
+      onInput: query => { list.query = query; list.page = 0; renderCanonBrowser(doc) },
+    })
+    search.input.value = list.query
+    return el('section', { class: 'relationship-canon', 'data-relationship-canon': '', 'aria-busy': String(canon.busy) }, [
+      el('div', { class: 'canon-toolbar' }, [
+        el('div', { class: 'seg canon-tabs' }, tabs.map(([id, text]) => el('button', { type: 'button', text,
+        'aria-pressed': String(canon.tab === id), 'data-canon-tab': id,
+        onclick: () => selectCanonTab(doc, id),
+        }))),
+        canon.tab === 'settings' ? null : search.box,
+        canon.tab === 'events' ? el('button', { type: 'button', class: 'btn small ghost canon-source-toggle', 'data-source-events-toggle': '',
+          text: showingSource ? t`返回图谱事件` : t`查看分段提取结果`, onclick: () => showSourceEvents(doc, !showingSource) }) : null,
+      ]),
+      showingSource ? el('h4', { class: 'canon-source-title', text: t`分段提取结果` }) : null,
+      canon.error ? el('p', { class: 'original-error', role: 'alert', text: canon.error }) : null,
+      el('div', { class: 'canon-browser', 'data-canon-browser': '', 'data-canon-view': showingSource ? 'source' : canon.tab }, canonContents(doc)),
+    ])
+  }
+
+  function renderRelationship() {
+    const main = $('book-main')
+    const { books, selected, drafts, loading } = state.relationship
+    const doc = drafts.get(selected)
+    if (!doc?.saved) {
+      const message = loading || doc?.loading ? t`正在读取原作…` : doc?.error || (books?.length ? t`选择一本关系世界书。` : t`导入原作后，可以在这里查看事件和人物关系。`)
+      const status = [el('p', { role: doc?.error ? 'alert' : 'status', text: message })]
+      if (doc?.error) status.push(el('button', { class: 'btn small', type: 'button', text: t`重试`, onclick: () => selectRelationship(selected, true) }))
+      main.replaceChildren(el('div', { class: 'preset-empty' }, status))
+      return
+    }
+    const scroll = main.querySelector('.relationship-body')?.scrollTop
+    const { saved } = doc
+    main.replaceChildren(
+      el('header', { class: 'preset-head relationship-head' }, [
+        el('div', { class: 'relationship-header-line' }, [
+          el('h3', { class: 'preset-title', text: saved.bookName }),
+          el('div', { class: 'preset-actions' }, [
+            el('button', { class: 'btn small', type: 'button', text: t`查看原作`, disabled: relationDirty(doc), onclick: () => openReference(saved) }),
+            el('button', { class: 'btn small', type: 'button', text: t`构建图谱…`, 'data-graph-build-open': '', onclick: () => openBuildDialog(doc) }),
+            el('button', { class: 'btn small primary', type: 'button', 'data-relationship-save': '', text: t`保存`, hidden: !relationDirty(doc), disabled: doc.saving || doc.stale, onclick: () => saveRelationships(doc) }),
+            el('button', { class: 'btn small ghost', type: 'button', text: t`放弃未保存编辑`, disabled: doc.canon.busy, hidden: !canonDirty(doc), 'data-canon-discard': '', onclick: () => { doc.canon.forms = {}; renderMain() } }),
+          ]),
+        ]),
+        renderBuildActivity(doc),
+        doc.error ? el('p', { class: 'original-error', role: 'alert', text: doc.error }) : null,
+        doc.stale ? el('button', { class: 'btn small', type: 'button', 'data-relationship-reload': '', text: t`重新加载最新状态`, onclick: () => selectRelationship(selected, true) }) : null,
+      ]),
+      el('div', { class: 'relationship-body', 'aria-busy': String(doc.saving) }, [renderRelationshipCanon(doc)]),
+    )
+    if (scroll) main.querySelector('.relationship-body').scrollTop = scroll
+    if (buildDialog?.doc === doc && buildDialog.dialog.open) buildDialog.draw()
+  }
+
   /** Every book's entries, for the search: the shown book's as they are now, the others read once. */
   async function readEverything() {
     const missing = state.books.filter(b => !state.everything.has(b.id) && b.id !== state.detail?.id)
@@ -173,16 +1659,30 @@ export function initBooks({ api, el, toast, guard, saveFile, getChat, getCards, 
    * @param mounted - ids of the books ticked for the card.
    * @param select - the book to show: card-<id> or an imported one's id.
    */
-  async function open({ card = null, books, mounted = [], select: wanted } = {}) {
+  async function open({ card = null, books, mounted = [], select: wanted, relationshipBookId, buildRange, review = false } = {}) {
     state.card = card
     state.mounted = new Set(mounted)
     state.books = []
     state.find = ''
     finder.input.value = ''
+    referenceFinder.input.value = ''
+    state.relationship = { books: null, selected: null, drafts: new Map(), find: '', loading: false, listError: '' }
+    switchMode('ordinary')
     state.everything.clear()
     setBooks(books ?? await api('/api/worldbooks'))
     await select(navOf(wanted) ? wanted : state.books[0]?.id ?? null)
     if (!dialog.open) dialog.showModal()
+    if (relationshipBookId) {
+      state.relationship.selected = relationshipBookId
+      await switchMode('relationship')
+      const doc = state.relationship.drafts.get(relationshipBookId)
+      if (doc && buildRange) { doc.requestedBuildRange = buildRange; Object.assign(doc.buildForm, buildRange) }
+      if (doc && review) doc.canon.tab = 'review'
+      renderMain()
+      dialog.querySelector('.preset-layout').classList.add('show-main')
+      if (doc?.saved && buildRange && !review) openBuildDialog(doc)
+      return
+    }
     // On a phone, straight to the book that was picked (style.css .show-main).
     dialog.querySelector('.preset-layout').classList.toggle('show-main', Boolean(wanted && navOf(wanted)))
   }
@@ -211,6 +1711,7 @@ export function initBooks({ api, el, toast, guard, saveFile, getChat, getCards, 
   }
 
   function renderNav() {
+    if (state.mode === 'relationship') return renderReferenceNav()
     const terms = searchTerms(state.find)
     const rows = []
     for (const b of state.books) {
@@ -426,6 +1927,7 @@ export function initBooks({ api, el, toast, guard, saveFile, getChat, getCards, 
   }
 
   function renderMain() {
+    if (state.mode === 'relationship') return renderRelationship()
     if (state.novelOpen) return renderNovel()
     const detail = state.detail
     if (!detail) {

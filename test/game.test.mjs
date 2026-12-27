@@ -465,7 +465,9 @@ test('whether a reply may stop: an imported preset waits to be asked, and the ru
   const staying = gamePrompt({ sheet: startSheet(light), pausing: false, check: null }, [])
   assert.match(stopping.text, /写到 【检定\|属性\|DC数字】 就结束回复/)
   assert.doesNotMatch(staying.text, /就结束回复，标记/)
-  assert.match(staying.text, /有风险的，在那一行末尾/)
+  assert.match(staying.text, /只有行动的结果不确定且失败有具体代价时，才在该选项行尾加/)
+  assert.match(staying.text, /普通交流和日常小事直接进行，整组选项可以没有检定/)
+  assert.match(staying.text, /选项上的标记不结束回复，玩家选了才检定/)
 })
 
 test('a compacted or hidden stretch: the rules go again, since the turns read no longer hold them', () => {
@@ -832,9 +834,9 @@ test('what one turn asks of the model: a fight the player wants, one that is ove
   assert.match(turn({ wantsFight: true }), /<本轮要求>玩家这一轮要动手/)
   assert.doesNotMatch(turn({}), /<本轮要求>/)
   const quiet = Array.from({ length: 5 }, () => ({ ...said }))
-  assert.match(turn({}, quiet), /好几轮没有打斗/)
-  assert.doesNotMatch(turn({}, [{ ...said, battle: { over: 'won' } }, ...quiet.slice(1)].reverse()), /好几轮没有打斗/, 'a fight just now')
-  assert.doesNotMatch(gamePrompt({ sheet, pausing: true, fights: false, check: null }, quiet).text, /好几轮没有打斗/)
+  assert.match(turn({}, quiet), /如果眼前已有可交手的敌人/)
+  assert.doesNotMatch(turn({}, [{ ...said, battle: { over: 'won' } }, ...quiet.slice(1)].reverse()), /如果眼前已有可交手的敌人/, 'a fight just now')
+  assert.doesNotMatch(gamePrompt({ sheet, pausing: true, fights: false, check: null }, quiet).text, /如果眼前已有可交手的敌人/)
   assert.match(turn({ safe: true }), /稳妥做法/)
 })
 
@@ -851,7 +853,8 @@ test('a fight\'s own settings: how hard follows 难度 until it is set, how ofte
   const sheet = startSheet({})
   const said = { role: 'user', prompt: '<游戏规则>自己写的行动 战斗选项 |开局:</游戏规则>' }
   const quiet = count => Array.from({ length: count }, () => ({ ...said }))
-  const asks = (fightRate, count) => gamePrompt({ sheet, pausing: true, fights: true, fightRate, check: null }, quiet(count)).text.includes('好几轮没有打斗')
+  const asks = (fightRate, count) => gamePrompt({ sheet, pausing: true, fights: true, fightRate, check: null }, quiet(count)).text.includes('如果眼前已有可交手的敌人')
+  assert.equal(asks('often', 1), false)
   assert.equal(asks('often', 2), true)
   assert.equal(asks('normal', 3), false)
   assert.equal(asks('normal', 4), true)

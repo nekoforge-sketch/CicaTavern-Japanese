@@ -8,6 +8,8 @@ import path from 'node:path'
 import { cleanRoster, flattenFrame, frameFormat, parseFrame, parseWardrobeDraft, rosterBrief, withSomeone } from '../server/roster.mjs'
 import { WEAR_BLOCK, changeWear, dress, hasWardrobe, keepClothes, outfitsOf, pathToNode, takeClothes, wearBlock, wearOn, wearView } from '../server/wear.mjs'
 import { hasMarks, markSpeakers, outfitSaid, wearValue, splitLines, takeMarks, wearMarks, withoutMarks, wornOn } from '../web/shared/vn.js'
+import { outfitForStage, outfitKey, outfitPictures } from '../web/shared/outfits.js'
+import { inStyle } from '../web/shared/art-styles.js'
 import { buildTurnPrompt } from '../server/prompt.mjs'
 import { cardSummary, normalizeCard } from '../server/cards.mjs'
 import { createStore } from '../server/store.mjs'
@@ -152,6 +154,10 @@ test('the stage: the same clothes as the pictures, line by line in the reply on 
   assert.deepEqual([...wornOn(pathOf(chat), ROSTER, idOf, [{ name: '沈岚', outfit: '睡衣' }])], [['aaaaaa', 'bbbbbb']])
   const steps = splitLines(chat.nodes.n1.text)
   assert.deepEqual(steps.map(step => step.effects?.wear ?? null), [null, [{ name: '岚姐', outfit: '睡衣' }]], 'on the line after the mark')
+  assert.deepEqual(steps.at(-1).outfits, [{ character: '岚姐', name: '睡衣' }])
+  const sequence = splitLines('进门。\n【换装|岚姐|睡衣】\n【换装|阿云|外套】\n晚安。\n明天见。')
+  assert.deepEqual(sequence.map(line => line.effects?.wear ?? []), [[], [{ name: '岚姐', outfit: '睡衣' }, { name: '阿云', outfit: '外套' }], []])
+  assert.deepEqual(sequence.map(line => (line.outfits ?? []).map(item => item.name)), [[], ['睡衣', '外套'], []])
   // Back to the usual, or into something the 衣柜 does not have: no 立绘 of its own.
   for (const name of ['平时', '泳装']) assert.deepEqual([...wornOn(pathOf(chatOf('走', `【换装|沈岚|睡衣】\n她。\n【换装|沈岚|${name}】`)), ROSTER, idOf)], [])
   const mine = chatOf('走', { text: '嗯。', wear: { dddddd: { id: ROSTER[2].wardrobe[0].id, name: '西装' } } })
@@ -274,4 +280,20 @@ test('over the app: the card says it has a wardrobe, the change is saved, an out
   assert.equal(kept.status, 200)
   assert.deepEqual((await app.store.getCard(card.id)).media.roster[0].wardrobe.map(item => item.name), ['睡衣', '礼服', '泳装'])
   assert.equal((await call(`/api/chats/${chat.id}/wear/keep`, { method: 'POST', body: { id: 'aaaaaa', name: '没有' } })).status, 404)
+})
+
+test('a named change reuses the same actor’s wardrobe and selected style without redrawing it', () => {
+  const wardrobe = [{ id: 'night', name: '睡衣' }]
+  const flat = { night: { file: 'night.png', styles: { blue: { file: 'blue.png' } } } }
+  const old = outfitForStage(flat, wardrobe, '睡衣')
+  assert.equal(old.wardrobeId, 'night')
+  assert.equal(inStyle(outfitPictures(old, 'smile')[0], 'blue').file, 'blue.png')
+  assert.equal(outfitForStage(flat, [], '睡衣'), null)
+  assert.equal(outfitForStage(flat, wardrobe, '礼服'), null)
+  const own = { id: 'custom', name: '睡衣', sprite: { file: 'named.png' }, expressions: { smile: { file: 'happy.png' } } }
+  assert.deepEqual(outfitPictures(outfitForStage({ ...flat, 睡衣: own }, wardrobe, '睡衣'), 'smile'), [own.expressions.smile, own.sprite])
+  for (const reset of ['平时', '默认']) {
+    assert.equal(outfitKey(reset), 'default')
+    assert.equal(outfitForStage(flat, wardrobe, reset), null)
+  }
 })

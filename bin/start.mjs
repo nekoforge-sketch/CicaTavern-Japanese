@@ -5,10 +5,15 @@
 // --open opens the app window (Edge or Chrome --app), as the desktop launcher does.
 // A packaged build names its edition in edition.json (server/edition.mjs).
 // --proxy or AGENT_TAVERN_PROXY fixes the proxy; otherwise 设置 → 网络代理 decides.
+import { existsSync } from 'node:fs'
 import { lanAddresses } from '../server/access.mjs'
 import { openAppWindow } from '../server/app-window.mjs'
 import { featuresOf, packagedEdition } from '../server/edition.mjs'
-import { createApp } from '../server/http.mjs'
+
+if (existsSync(new URL('./f1-preview.mjs', import.meta.url))) {
+  console.error('F1 已停用原版启动入口。请使用 npm start 或 node bin/f1-preview.mjs。')
+  process.exit(2)
+}
 
 const args = process.argv.slice(2)
 const option = name => {
@@ -22,6 +27,7 @@ const port = Number(option('port') ?? process.env.AGENT_TAVERN_PORT ?? edition.p
 const listen = option('listen')
 // Seconds with no page open before exiting; the desktop launcher passes 60.
 const idleExitSeconds = Number(option('idle-exit') ?? 0)
+const { createApp } = await import('../server/http.mjs')
 const app = createApp({
   dataRoot: option('data'),
   proxy: option('proxy') ?? process.env.AGENT_TAVERN_PROXY,

@@ -18,3 +18,5 @@ const notInTheKit = name => () => {
 }
 export const readJsonFile = notInTheKit('readJsonFile')
 export const writeJson = notInTheKit('writeJson')
+// Voice catalog modules construct a lock at import time. The kit must never run a storage operation.
+export const createLocks = () => notInTheKit('locked')

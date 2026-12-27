@@ -14,6 +14,7 @@ import { cutOut, spriteFrame } from '/shared/cutout.js'
 import { baseStyle, groupByStyle, hasStyles, inStyle, styleFor, styleName, stylesOf, stylesOn, styledGroups } from '/shared/art-styles.js'
 import { picturesOnLines } from '/shared/draw.js'
 import { EXPRESSIONS, PACK_PICTURE, heroOf, lineEffects, packFaces, stageAt } from '/shared/stage.js'
+import { cleanOutfitName, matchingOutfit, mightChangeOutfit, outfitForStage, outfitKey, outfitPictures, outfitsAt } from '/shared/outfits.js'
 import { initVnSaves } from '/vn-saves.js'
 import { initVnHud, noteChips } from '/vn-hud.js'
 import { changeNotes } from '/shared/hud.js'
@@ -21,6 +22,7 @@ import { shrink, zoomedQuery } from '/theme.js'
 import { cgMotion, currentLook, headIn, heroNow, hoverPlay, isVideoCg, letters, videoThumb, lookFields, lookHints, lookNames, paletteNames, palettesOf, setHero, setLook, slideSlab } from '/game-look.js'
 import { VN_ID, isBuiltinPreset } from '/shared/basic.js'
 import { historyStrip, keptItems } from '/draw-choice.js'
+import { textMap } from '/learning/selection.js'
 import { smaller } from '/look-pictures.js'
 import { zoomView } from '/zoom-view.js'
 import { castOf } from '/shared/group.js'
@@ -186,6 +188,8 @@ export function initVn(deps) {
   const sceneShape = () => (prefs.sceneShape === 'portrait' || prefs.sceneShape === 'landscape' ? prefs.sceneShape : window.innerHeight > window.innerWidth ? 'portrait' : 'landscape')
   const stageChoices = recall(STAGE_KEY, {})
   const stageOf = cardId => stageChoices[cardId] ?? {}
+  const followsOutfits = cardId => stageOf(cardId).outfits === true
+  const outfitMode = cardId => stageOf(cardId).newOutfit ?? 'ask'
   root.style.setProperty('--vn-sprite', String(spriteSizeOf(prefs.spriteSize)))
   root.style.setProperty('--vn-sprite-y', String(spriteYOf(prefs.spriteY)))
   const state = {
@@ -233,9 +237,10 @@ export function initVn(deps) {
     waitResult,
   ])
   // The line being read aloud (web/media.js announces it): a small sign in the text box.
-  const voice = el('button', { type: 'button', class: 'vn-voice', hidden: true, title: t`正在朗读这一句：点一下暂停或继续（右上角「朗读」关掉就不读了）` }, [el('i'), el('i'), el('i')])
+  const voice = el('button', { type: 'button', class: 'vn-voice', hidden: true, title: t`正在朗读这一句：点一下暂停或继续（在顶部「朗读 · 配图」里关掉就不读了）` }, [el('i'), el('i'), el('i')])
   const plate = el('div', { class: 'vn-name', hidden: true })
   const lineBox = el('div', { class: 'vn-text story' })
+  const subtitle = el('div', { class: 'learning-subtitle', hidden: true })
   const spoken = el('div', { class: 'vn-sr', 'aria-live': 'polite' })
   const nextMark = el('span', { class: 'vn-next', 'aria-hidden': 'true' })
   const endRow = el('div', { class: 'vn-end', hidden: true })
@@ -250,7 +255,7 @@ export function initVn(deps) {
   const quickBar = el('div', { class: 'vn-quickbar' })
   // 怀旧游戏机: who is speaking looks out of a frame beside the words.
   const face = el('div', { class: 'vn-box-face', hidden: true, 'aria-hidden': 'true' })
-  const box = el('div', { class: 'vn-box' }, [plate, face, voice, lineBox, nextMark, endRow, quickBar, spoken])
+  const box = el('div', { class: 'vn-box' }, [plate, face, voice, lineBox, subtitle, nextMark, endRow, quickBar, spoken])
   const logBox = el('section', { class: 'vn-log', hidden: true, role: 'dialog', 'aria-label': t`回看` })
   const cgView = el('div', { class: 'vn-cg', hidden: true, role: 'dialog', 'aria-label': t`配图` })
 
@@ -258,7 +263,7 @@ export function initVn(deps) {
     const b = el('button', { type: 'button', class: 'vn-btn', title: titleText, text: label })
     b.addEventListener('click', event => {
       event.stopPropagation()
-      onClick(b)
+      onClick(b, event)
     })
     return b
   }
@@ -304,12 +309,22 @@ export function initVn(deps) {
   const memoryControl = control(t`记忆`, t`长期记忆（Beta）：记忆簿`, () => deps.openMemory())
   const guideControl = control(t`剧情向导`, t`剧情向导：在幕后聊这段故事、出方案引导剧情`, () => deps.openGuide?.())
   const selfControl = control(t`角色`, t`游戏菜单：属性、等级和技能（I）`, () => deps.openBag('self'))
+  const investigatorControl = control(t`调查员`, t`查看调查员的属性和技能`, () => deps.openInvestigator(state.node))
   const thingsControl = control(t`背包`, t`游戏菜单：带着的东西，能用的可以用`, () => deps.openBag('bag'))
   const questsControl = control(t`任务`, t`游戏菜单：进行中和做完的任务`, () => deps.openBag('quests'))
   const bagControls = [selfControl, thingsControl, questsControl]
   const soundControl = control(t`声音`, t`音乐、音效和语音的开关与音量`, () => togglePop('sound'))
   const rulesControl = control(t`规则`, t`游戏规则：开关检定和战斗，调属性、技能和敌人`, () => deps.openRules())
   const logControl = control(t`回看`, t`回看（L）`, () => openLog())
+  const assistantControl = control(t`学习助手`, t`用中文讲解当前对白`, (_, event) => {
+    const chat = getChat()
+    if (chat && state.node) deps.learning?.assistant.openMessage(chat, state.node, { event, line: lineBox })
+  })
+  assistantControl.dataset.learningExplain = ''
+  assistantControl.hidden = true
+  assistantControl.classList.add('vn-study-assistant')
+  const canReview = () => !state.streaming && state.steps[state.index]?.type === 'line'
+    && Boolean(state.node?.text) && !state.node.compaction && ['shown', 'ended'].includes(state.phase)
   const skipControl = control(t`跳过`, t`跳到最新一句`, () => skip())
   // 游戏规则 on: the 游戏菜单, where the hand already is.
   const bagQuick = control(t`菜单`, t`游戏菜单（I）`, () => deps.openBag())
@@ -318,15 +333,17 @@ export function initVn(deps) {
   const contentsControl = control(t`目录`, t`这本小说的章节：选一章读，看整理到哪了（T）`, () => deps.openBook?.())
   contentsControl.classList.add('vn-contents')
   contentsControl.hidden = true
-  quickBar.append(contentsControl, bagQuick, logControl, autoButton, skipControl, fastButton, saveControl, loadControl)
+  quickBar.append(assistantControl, contentsControl, bagQuick, logControl, autoButton, skipControl, fastButton, saveControl, loadControl)
   // Clicked, they let go of the keyboard: Space goes on reading, not pressing the same button again.
   quickBar.addEventListener('click', event => {
     if (event.detail) document.activeElement?.blur()
   }, { capture: true })
   // Up top only what sets the mode up. The rest of it is behind 游戏 and 界面, the same on a phone.
-  const gameControls = [rulesControl, ...bagControls, optionsButton, actControl, memoryControl, guideControl, cgControl]
+  const gameControls = [rulesControl, investigatorControl, ...bagControls, optionsButton, actControl, memoryControl, guideControl, cgControl]
   const lookControl = control(t`主题`, t`视觉小说、战斗和掷骰的样子`, () => togglePop('look'))
   const viewControls = [lookControl, speedButton, statusButton, hudControl, hideControl, fullButton, exitControl]
+  const replayControl = control(t`返回最新剧情`, '', () => returnFromReplay())
+  replayControl.hidden = true
   const menuButton = (kind, name, hint) => {
     const button = control(`${name} ▾`, hint, () => togglePop(kind))
     button.classList.add('vn-menu-btn')
@@ -338,9 +355,17 @@ export function initVn(deps) {
     el('span', { class: 'vn-quick' }, [split(readButton, readMore), split(imageButton, imageMore), soundControl]),
     gameMenu,
     viewMenu,
+    replayControl,
     exitQuick,
   ])
-  root.append(bg, tint, lookFields(el), actors, stepPicture, memoryLayer, flash, pulse, corner, title, chapter, panel, menu, plotEnd, waitBox, hud.notes, box, controls, scrim, pop, logBox, cgView)
+  root.append(bg, tint, lookFields(el), actors, stepPicture, memoryLayer, flash, pulse, corner, title, chapter, panel, menu, plotEnd, waitBox, hud.notes, box, controls, scrim, logBox, cgView)
+  pop.style.zIndex = '18'
+  stage.append(pop)
+  document.addEventListener('pointerdown', event => {
+    if (pop.hidden) return
+    if (pop.contains(event.target) || event.target.closest?.('dialog, #quick-media, .vn-controls button, .vn-corner button')) return
+    closePop()
+  }, true)
 
   // Where the layers in between may go: under the controls (however they wrapped), above the text box and the input.
   function placeLayers() {
@@ -350,7 +375,7 @@ export function initVn(deps) {
     // The input box floats just above the text box.
     stage.style.setProperty('--vn-box-foot', `${root.clientHeight - box.offsetTop + 10}px`)
     const below = controls.offsetTop + controls.offsetHeight
-    root.style.setProperty('--vn-above', `${below + 8}px`)
+    stage.style.setProperty('--vn-above', `${below + 8}px`)
     // The choices also keep clear of the time box (the CG under it may go behind them).
     const signFoot = sign.hidden || !sign.offsetHeight ? 0 : corner.offsetTop + sign.offsetTop + sign.offsetHeight
     root.style.setProperty('--vn-menu-top', `${Math.max(below, signFoot) + 8}px`)
@@ -584,6 +609,8 @@ export function initVn(deps) {
     }
     // Just below the controls, wherever they wrapped to (on a phone it rises from the foot instead).
     placeLayers()
+    if (root.hidden) stage.style.setProperty('--vn-above', '54px')
+    pop.style.top = ''
     pop.hidden = false
     scrim.hidden = false
     for (const [button, which] of [[readMore, 'voice'], [imageMore, 'image'], [gameMenu, 'game'], [viewMenu, 'view'], [soundControl, 'sound']]) button.classList.toggle('open', kind === which)
@@ -717,8 +744,14 @@ export function initVn(deps) {
     stageChoices[state.cardId] = { ...stageOf(state.cardId), ...patch }
     remember(STAGE_KEY, stageChoices)
     cast.missing = null
+    cast.missingOutfits = []
+    cast.none.clear()
+    if (patch.outfits === false) clearQueuedOutfits(state.cardId)
     drawChip()
     renderPopOwn()
+    if ('outfits' in patch) {
+      render(getChat())
+    }
     drawStage()
   }
 
@@ -842,13 +875,27 @@ export function initVn(deps) {
       popStale = true
       return
     }
-    const switchRow = (text, on, onChange, hint) => {
+    const switchRow = (text, on, onChange, hint, title) => {
       const input = el('input', { type: 'checkbox', class: 'switch', checked: Boolean(on) })
       input.addEventListener('change', () => onChange(input.checked))
-      return el('label', { class: 'vn-pop-switch' }, [el('span', {}, [text, el('small', { text: hint })]), input])
+      return el('label', { class: 'vn-pop-switch', title }, [el('span', {}, [text, hint ? el('small', { text: hint }) : null].filter(Boolean)), input])
+    }
+    const chatId = getChat()?.id
+    if (!state.on) {
+      const flags = deps.mediaFlags?.() ?? { read: false, image: false }
+      popOwn.replaceChildren(...(popKind === 'voice'
+        ? [
+            ...(chatId && deps.learning?.readingControl ? [deps.learning.readingControl(chatId, { compact: true })] : []),
+            switchRow(t`新回复自动朗读`, flags.read, on => deps.setMediaFlag?.('autoRead', on), t`收到新回复后自动朗读`),
+          ]
+        : [
+            switchRow(t`新回复自动配图`, flags.image, on => deps.setMediaFlag?.('autoImage', on), t`收到新回复后自动生成配图`),
+          ]))
+      return
     }
     popOwn.replaceChildren(...(popKind === 'voice'
       ? [
+          ...(chatId && deps.learning?.readingControl ? [deps.learning.readingControl(chatId, { compact: true })] : []),
           switchRow(t`逐句朗读`, prefs.read, on => setQuick('read', on), t`每显示一句读一句`),
           switchRow(t`自动翻页`, state.auto, on => setAuto(on), t`读完一句接着下一句（A）`),
         ]
@@ -861,10 +908,15 @@ export function initVn(deps) {
           }, t`念到画的那一句，图占满画面，念完退回`),
           artMode('newScene', t`到了新地点：`, renderPopOwn),
           artMode('newSprite', t`没有立绘的角色说话时：`, renderPopOwn),
+          switchRow(t`剧情切换立绘`, followsOutfits(state.cardId), on => setStage({ outfits: on }), '', t`是否根据剧情切换立绘`),
+          ...(followsOutfits(state.cardId) ? [artMode('newOutfit', t`缺少新服装立绘时`, renderPopOwn)] : []),
           ...stageRows(switchRow),
         ]))
     if (popKind === 'image') popOwn.prepend(el('div', { class: 'vn-pop-pages' }, [artPage('scenes', t`场景`, t`这张卡的背景图`), artPage('sprites', t`立绘`, t`角色说话时显示的立绘`), artPage('cgs', 'CG', t`卡自带的 CG，剧情到了就全屏放`)]))
   }
+  document.addEventListener('cicatavern:media-settings', () => {
+    if (!pop.hidden) renderPopOwn()
+  })
 
   // ─── Saves (web/vn-saves.js): the line on screen, and getting back to it ──
   const saves = initVnSaves({
@@ -885,6 +937,7 @@ export function initVn(deps) {
     busy: () => isGenerating(),
     // A save's reply opened (its chat, its branch), then its line once that reply is on screen.
     open: async (save, chat) => {
+      state.replay = null
       state.jump = { key: `${save.chatId}:${save.nodeId}`, line: save.line, at: Date.now() }
       await deps.showChat(chat)
     },
@@ -933,6 +986,7 @@ export function initVn(deps) {
     else set.delete(cardId)
     remember(MODE_KEY, [...set])
     render(getChat())
+    deps.learning?.sync()
   }
   toggle?.addEventListener('click', () => {
     remember(TRIED_KEY, true)
@@ -1065,7 +1119,7 @@ export function initVn(deps) {
   /** Going into the mode with a card whose rules are off: once per card, what they would add. With another window open, next time. */
   async function offerRules(chat) {
     const asked = recall(RULES_OFFER_KEY, {})
-    if (offeringRules || !chat || chat.book || asked.never || asked[chat.cardId]) return
+    if (offeringRules || !chat || chat.coc7 || chat.book || asked.never || asked[chat.cardId]) return
     offeringRules = true
     const level = await deps.rulesLevel(chat.cardId)
     if (level !== 'off' || !isOn(chat.cardId) || getChat()?.id !== chat.id || document.querySelector('dialog[open]')) {
@@ -1118,6 +1172,7 @@ export function initVn(deps) {
 
   /** The line on screen counts as read; a reply still being written is kept once it has its place in the story. */
   function noteRead() {
+    if (state.replay) return
     state.readTo = Math.max(state.readTo, state.index)
     if (state.node) keepRead(state.chatId, state.node.id, state.readTo)
   }
@@ -1136,6 +1191,7 @@ export function initVn(deps) {
     drawFast()
     // Where it stopped is read like any other line, and 自动 goes on from there.
     readStep()
+    updateSubtitle()
     if (state.auto && state.phase === 'shown') lineShown()
   }
 
@@ -1192,6 +1248,25 @@ export function initVn(deps) {
     return stepsOf(display(chat, node, latest).shown, false).steps.filter(step => step.type === 'line')
   }
 
+  // A reply keeps the changes written in it. Fold only its ancestors and the
+  // lines read so far, so another branch or a later line cannot change a save.
+  const outfitSteps = new WeakMap()
+  function priorOutfits(chat, node) {
+    const before = new Map()
+    for (const item of chat?.path ?? []) {
+      if (item.id === node?.id) break
+      if (item.role !== 'assistant' || !mightChangeOutfit(item.raw ?? item.text ?? '')) continue
+      let parsed = outfitSteps.get(item)
+      if (parsed?.names !== state.outfitNames) {
+        const steps = storyLines(chat, item)
+        parsed = { names: state.outfitNames, changes: outfitsAt(steps, steps.length - 1, state.names) }
+        outfitSteps.set(item, parsed)
+      }
+      for (const [id, name] of parsed.changes) before.set(id, name)
+    }
+    return before
+  }
+
   const rosterLoading = new Map()
   /** The card's 角色名册, once (`fresh`: again, as the library opens). */
   async function loadRoster(cardId, fresh = false) {
@@ -1240,9 +1315,13 @@ export function initVn(deps) {
     const reading = Boolean(chat?.book)
     contentsControl.hidden = !reading
     for (const b of [actControl, optionsButton]) b.hidden = reading
+    investigatorControl.hidden = !chat?.coc7
+    rulesControl.hidden = Boolean(chat?.coc7)
     rulesControl.classList.toggle('on', deps.rulesRunning())
     toggle?.setAttribute('aria-pressed', String(on))
     if (toggle) {
+      toggle.disabled = !chat
+      toggle.title = chat ? t`视觉小说模式：背景、立绘、一句一句地读（本故事记住）` : ''
       toggle.hidden = !chat
       toggle.classList.toggle('fresh', !recall(TRIED_KEY, false))
     }
@@ -1251,8 +1330,14 @@ export function initVn(deps) {
     state.on = on
     root.hidden = !on
     stage.classList.toggle('vn-on', on)
-    if (!on) return fitInput?.()
-    if (entering) offerRules(chat)
+    if (!on) {
+      const nextCard = chat?.cardId ?? null
+      if (!chat || nextCard !== state.cardId) closePop()
+      state.cardId = nextCard
+      return fitInput?.()
+    }
+    if (entering && deps.voiceConversationActive?.()) compose(true, false)
+    if (entering && !state.learningOpen) offerRules(chat)
     quickDefaults()
     renderQuick()
     if (chat.cardId !== state.cardId) {
@@ -1261,12 +1346,18 @@ export function initVn(deps) {
       state.cardId = chat.cardId
       loadRoster(chat.cardId)
     }
-    state.names = speakerNames({ char: chat.names?.char, user: chat.names?.user, roster: state.roster.get(chat.cardId) ?? [] })
+    state.names = speakerNames({ char: chat.names?.char, user: chat.names?.user, roster: rosterForChat(chat.cardId, chat) })
+    const switching = followsOutfits(chat.cardId)
+    if (switching) state.outfitNames = JSON.stringify(state.names)
     const job = live()
     const writing = job?.kind === 'turn'
-    const node = latestReply(chat)
+    const latest = latestReply(chat)
+    const replay = !writing && state.replay?.chatId === chat.id && chat.path.find(item => item.id === state.replay.nodeId)
+    if (!replay) state.replay = null
+    replayControl.hidden = !replay
+    const node = replay || latest
     const key = writing ? `live:${chat.id}` : `${chat.id}:${node?.id}`
-    const text = writing ? streamingText(job.text) : node ? display(chat, node, true).shown : ''
+    const text = writing ? streamingText(job.text, chat.coc7) : node ? display(chat, node, node === latest).shown : ''
     const { steps, trailing, options } = stepsOf(text, writing)
     // The reply that was streaming, now finished: the same reply, read on from where the player is.
     const finishing = !writing && state.key === `live:${chat.id}`
@@ -1282,23 +1373,26 @@ export function initVn(deps) {
     }
     state.chatId = chat.id
     state.node = writing ? null : node
+    assistantControl.hidden = true
     // 剧本: a reply that went into another scene says so (web/plot.js keeps the progress on it).
     if (!writing && node) enteredScene(chat, node)
     // 读小说: a chapter opened shows its title across the picture.
     if (fresh && !writing && node && chat.book && node.chapter != null) openedChapter(chat, node)
     state.steps = steps
+    state.outfitsBefore = switching ? priorOutfits(chat, state.node) : null
     state.trailing = trailing
     state.options = options
     state.streaming = writing
     state.available = writing ? Math.max(0, steps.length - 1) : steps.length
     state.changeAt = writing || !node ? Infinity : changeLine(node, steps)
-    if (writing) compose(false)
+    if (writing && !deps.voiceConversationActive?.()) compose(false)
     if (finishing && node) noteRead()
     if (fresh) {
       // Which day the story had reached before this reply; its own dates count on from there.
       // Opening a chat (or coming back to this mode) shows no title for the reply already there.
       const quiet = state.day?.chatId !== chat.id
-      const before = (chat.path ?? []).filter(item => item.role === 'assistant' && (writing || item.id !== node?.id))
+      const path = chat.path ?? []
+      const before = (writing ? path : path.slice(0, path.findIndex(item => item.id === node?.id))).filter(item => item.role === 'assistant')
       state.day = { chatId: chat.id, at: storyDay(before.map(item => ({ text: item.raw ?? item.text, time: stateTime(item.state) }))), dated: false, shown: false, quiet }
       // The HUD shows the state before this reply until the player reaches its end (one already there counts as read).
       state.reached = quiet ? key : null
@@ -1337,10 +1431,11 @@ export function initVn(deps) {
     drawScene(chat, writing ? job.text : null)
     drawStatus(chat)
     drawCg(chat)
+    drawCgControl.hidden = Boolean(replay)
     drawHud(chat)
     // Read past where it changes before the reply was all in.
     if (state.index >= state.changeAt) reachEnd()
-    if (!writing && node) labelFaces()
+    if (!writing && node && !replay) labelFaces()
     if (jumped) showStep(false)
     else if (state.index < 0 || state.pending) catchUp()
     else if (!writing && state.index >= state.available - 1 && state.phase !== 'typing') showStep(false)
@@ -1348,8 +1443,11 @@ export function initVn(deps) {
       // The cast arrived while this line was being typed (it names someone else now): its plate follows.
       const now = state.steps[state.index]
       if (now?.type === 'line' && current?.type === 'line' && now.plain === current.plain && now.speaker !== current.speaker) drawSpeaker(now)
+      if (finishing) updateSubtitle()
+      if (finishing && now?.type === 'line' && switching) drawStage()
     }
     if (writing && state.index < 0) waitingLine(job.echo)
+    assistantControl.hidden = !canReview()
     drawWait(writing ? job : null)
     drawFast()
   }
@@ -1394,7 +1492,10 @@ export function initVn(deps) {
   function waitingLine(echo) {
     plate.hidden = true
     box.dataset.kind = 'narration'
+    delete lineBox.dataset.learningNode
+    assistantControl.hidden = true
     lineBox.replaceChildren(el('p', { class: 'vn-waiting', text: echo ? `${echo}` : '…' }))
+    deps.learning?.subtitles.line(subtitle, null)
     nextMark.className = 'vn-next wait'
     clearStage()
   }
@@ -1420,6 +1521,7 @@ export function initVn(deps) {
       state.pending = false
       plate.hidden = true
       lineBox.replaceChildren()
+      deps.learning?.subtitles.line(subtitle, null)
       nextMark.className = 'vn-next end'
       reachEnd()
       showEnd()
@@ -1504,6 +1606,10 @@ export function initVn(deps) {
     cancelTyping()
     hideMenu()
     endRow.hidden = true
+    delete lineBox.dataset.learningNode
+    if (!subtitle.hidden) box.scrollTop = 0
+    deps.learning?.subtitles.line(subtitle, null)
+    assistantControl.hidden = true
     if (!step) return
     state.seen = Math.max(state.seen, state.index)
     noteRead()
@@ -1578,7 +1684,7 @@ export function initVn(deps) {
 
   function readStep() {
     const step = state.steps[state.index]
-    if (!prefs.read || !deps.readBeat || step?.type !== 'line' || state.skipping) return
+    if (deps.voiceConversationActive?.() || !prefs.read || !deps.readBeat || step?.type !== 'line' || state.skipping) return
     const id = `${state.key}#${state.index}`
     if (state.readId === id) return
     state.readId = id
@@ -1593,10 +1699,28 @@ export function initVn(deps) {
     }, step.speaker)
   }
 
+  function updateSubtitle() {
+    const { chatId, node, steps, index, phase, skipping } = state
+    const step = steps[index]
+    const ready = state.on && node && !skipping && (phase === 'shown' || phase === 'ended') && step?.type === 'line'
+    deps.learning?.subtitles.line(subtitle, ready ? {
+      chatId, node, index, text: step.text,
+      passages: (start, count) => steps.slice(start, start + count).flatMap((part, offset) => {
+        if (part.type !== 'line') return []
+        const prose = el('div', { html: renderStory(part.text) })
+        return [{ index: start + offset, text: textMap(prose, true).text }]
+      }),
+    } : null)
+  }
+
   function lineShown() {
     state.typed?.()
     state.typed = null
     state.phase = 'shown'
+    const step = state.steps[state.index]
+    assistantControl.hidden = !canReview()
+    if (step?.type === 'line') deps.learning?.vnReady(lineBox, getChat(), state.node, state.index, step.speaker)
+    updateSubtitle()
     const last = state.index >= state.available - 1
     const ended = last && !state.streaming
     nextMark.className = `vn-next${last && state.streaming ? ' wait' : ''}${ended ? ' end' : ''}`
@@ -1618,6 +1742,7 @@ export function initVn(deps) {
 
   /** The choices as a game's menu: number keys pick one, ✎ edits it first, 自己写 opens the input. */
   function showMenu() {
+    if (state.replay) return
     if (getChat()?.book) return void (state.phase === 'ended' && showBookEnd())
     const gate = deps.pendingGate()
     if (gate) return showGate(gate)
@@ -1753,6 +1878,10 @@ export function initVn(deps) {
       })
       return el('div', { class: 'vn-choice-row' }, [button])
     }
+    if (gate.kind === 'coc7') return openMenu(gate.title ?? t`CoC7 检定`, gate.line, [
+      gate.dice(),
+      ...gate.actions.map((option, index) => row(index + 1, option.label, () => takeCoC(gate, option))),
+    ], null)
     const own = el('button', { type: 'button', class: 'vn-menu-own', text: t`✎ 自己写行动` })
     own.addEventListener('click', event => {
       event.stopPropagation()
@@ -1773,6 +1902,12 @@ export function initVn(deps) {
     hideMenu()
     compose(false)
     deps.quickFight()
+  }
+
+  function takeCoC(gate, option) {
+    clearTimeout(state.autoTimer)
+    compose(false)
+    gate.run(option)
   }
 
   function intoFight() {
@@ -1866,6 +2001,11 @@ export function initVn(deps) {
     state.phase = 'ended'
     setSkipping(false)
     drawFast()
+    if (state.replay) {
+      endRow.replaceChildren(control(t`返回最新剧情`, '', returnFromReplay))
+      endRow.hidden = false
+      return
+    }
     const node = state.node
     const busy = isGenerating()
     showMenu()
@@ -1882,7 +2022,7 @@ export function initVn(deps) {
       tools.push(back, el('span', { class: 'vn-swipe', text: `${node.siblingIndex + 1}/${node.siblingCount}` }), forward)
     }
     // With the player's message deleted there is nothing to write it from again.
-    if (node && node.id !== 'root' && getChat()?.path.some(other => other.id === node.parent)) {
+    if (node && node.id !== 'root' && !node.cocCheck?.result && getChat()?.path.some(other => other.id === node.parent)) {
       const again = control(t`重新生成`, '', () => regenerate(node.parent))
       again.disabled = busy
       tools.push(again)
@@ -1890,7 +2030,7 @@ export function initVn(deps) {
     // 重写选项, as under the reply in the transcript: not over a card's own options.
     const own = node && /<choices>/i.test(display(getChat(), node, true).raw ?? '')
     if (node && node.id !== 'root' && !node.compaction && !gate && getChat()?.asksChoices && (own || !currentChoices().length)) {
-      const label = own ? t`换一组选项` : t`补写选项`
+      const label = own ? t`换一组选项` : getChat().conditionalChoices ? t`看看行动选项` : t`补写选项`
       const redo = control(label, t`只重写这一轮结尾的四个行动选项，正文不动`, async () => {
         await rewriteChoices(node.id)
         if (state.on && state.phase === 'ended') showEnd()
@@ -1938,6 +2078,7 @@ export function initVn(deps) {
       return
     }
     if (state.phase === 'ended') {
+      if (state.replay) return returnFromReplay()
       if (menu.hidden && (currentChoices().length || deps.pendingGate())) return showMenu()
       return compose(true)
     }
@@ -1971,9 +2112,11 @@ export function initVn(deps) {
 
   // ─── The composer, the card's frames, the status bar, the turn's pictures ──
   /** The input box at the foot; opening it brings the turn's choices back too. */
-  function compose(open) {
+  function compose(open, focus = open) {
     // A book's chat is read, not written in.
     if (open && getChat()?.book) open = false
+    if (!open && stage.classList.contains('vn-compose')) deps.closeVoiceConversation?.()
+    if (open && state.replay) returnFromReplay()
     stage.classList.toggle('vn-compose', open)
     actControl.classList.toggle('on', open)
     // The choices above keep clear of it.
@@ -1984,7 +2127,7 @@ export function initVn(deps) {
       setAuto(false)
       setSkipping(false)
       if (state.phase === 'ended' && menu.hidden) showMenu()
-      $('input')?.focus()
+      if (focus) $('input')?.focus()
     }
   }
 
@@ -2068,13 +2211,13 @@ export function initVn(deps) {
     const spec = node ? deps.hudSpec?.(chat, node) ?? null : null
     hudControl.hidden = !spec?.fields?.some(field => field.show !== 'hidden')
     const reached = Boolean(state.node) && state.reached === state.key
-    hud.draw({ cardId: chat.cardId, spec, state: (state.node && !reached ? hudValues(replyBefore(chat, state.node), state.node) : hudValues(node)) ?? {} })
+    hud.draw({ cardId: chat.cardId, spec, state: (state.node && !reached && !state.replay ? hudValues(replyBefore(chat, state.node), state.node) : hudValues(node)) ?? {} })
   }
 
   /** The reply read as far as its changes, or to its end: the HUD moves to its state, and what it changed pops up. */
   function reachEnd() {
     const chat = getChat()
-    if (!chat || !state.node || state.reached === state.key) return
+    if (!chat || !state.node || state.replay || state.reached === state.key) return
     state.reached = state.key
     drawHud(chat)
     const notes = changesOf(chat, state.node)
@@ -2404,7 +2547,6 @@ export function initVn(deps) {
     event.stopPropagation()
     if (event.target === cgView && cgView.dataset.mode === 'gallery') leaveCg()
   })
-
   /**
    * Where the story is (the newest reply that says, or the one being written
    * once its first lines are complete): the sign, the tint for the time of day, the weather.
@@ -2535,6 +2677,11 @@ export function initVn(deps) {
   const art = { jobs: new Map(), queue: new Map(), failed: new Set(), tried: new Set(), error: null, preparing: new Set(), done: new Map() }
   // done: cardId → the latest pictures finished, newest first ({ label, key, ok, message, at, job }), for 画图进度.
   const DONE_KEPT = 40
+  function clearQueuedOutfits(cardId) {
+    const queue = art.queue.get(cardId) ?? []
+    for (const job of queue) if (job.automatic) art.tried.delete(job.key)
+    art.queue.set(cardId, queue.filter(job => !job.automatic))
+  }
   // The same news in the library (场景 / 立绘): the window covers the chip under the time box.
   const libraryStatus = el('div', { class: 'vn-library-status', hidden: true, 'aria-live': 'polite' })
   let libraryClock = null
@@ -2710,6 +2857,14 @@ export function initVn(deps) {
       parts.push(el('span', { text: trouble ? t`「${missing.entry.name}」的立绘用不了：${trouble}` : t`「${missing.entry.name}」还没有立绘` }))
       parts.push(control(t`画立绘`, '', () => drawSprite(cardId, missing.entry)))
     }
+    if (outfitMode(cardId) !== 'off') {
+      for (const { entry, name, redraw } of cast.missingOutfits) {
+        const key = outfitArtKey(cardId, entry, name)
+        if (job?.key === key || failed?.key === key || (art.queue.get(cardId) ?? []).some(item => item.key === key)) continue
+        parts.push(el('span', { text: redraw ? t`「${entry.name} · ${name}」的立绘用不了` : t`「${entry.name}」的「${name}」还没有立绘` }))
+        parts.push(control(redraw ? t`重画` : t`画这套衣服`, '', () => drawOutfit(cardId, entry, name, redraw)))
+      }
+    }
     sceneChip.replaceChildren(...parts)
     sceneChip.hidden = !parts.length
     drawLibraryStatus()
@@ -2766,6 +2921,15 @@ export function initVn(deps) {
     return scenes.loading.get(cardId)
   }
 
+  async function refreshScenes(cardIds) {
+    await Promise.all(cardIds.map(id => scenes.loading.get(id)))
+    for (const id of cardIds) scenes.lists.delete(id)
+    const chat = getChat()
+    if (chat && state.on && cardIds.includes(chat.cardId)) {
+      await showScene(chat, scenes.current?.cardId === chat.cardId ? scenes.current : null, true)
+    }
+  }
+
   // ─── 卡的 CG: groups of pictures the card brings (server/card-cgs.mjs) ──
   // A reply's 【CG|组名】 opens its group full screen from the line after it: the pictures one by one
   // (click, Enter or →), then the story goes on. The list is kept per card; the library changes it.
@@ -2803,6 +2967,17 @@ export function initVn(deps) {
     // With its styles, as cgsOf takes them: the list is not asked for again.
     cast.art.set(cardId, artStyles ?? null)
     if (library?.open) renderLibrary()
+  }
+
+  async function refreshCgs(cardIds) {
+    await Promise.all(cardIds.map(id => cardCgs.loading.get(id)))
+    for (const id of cardIds) cardCgs.lists.delete(id)
+    const chat = getChat()
+    if (chat && state.on && cardIds.includes(chat.cardId)) {
+      await cgsOf(chat.cardId)
+      if (library?.open) renderLibrary()
+      drawCg(chat)
+    }
   }
 
   /** A reply's 【CG|组名】 reached: its group full screen (a name the card has no group for: nothing). */
@@ -2901,7 +3076,7 @@ export function initVn(deps) {
     if (pin && pin.place === place) scene = list.find(item => item.id === pin.sceneId) ?? scene
     scenes.current = { cardId: chat.cardId, place, scene, when: sceneTime(where) }
     setBackground(chat.cardId, scene)
-    if (!scene && place && !writing && prefs.newScene === 'auto') autoDraw(chat.cardId, place)
+    if (!scene && place && !writing && !state.replay && prefs.newScene === 'auto') autoDraw(chat.cardId, place)
     drawChip()
   }
 
@@ -2974,7 +3149,7 @@ export function initVn(deps) {
   // pictures: `${cardId}:${name}` → the picture last shown of them (and the player's), for 撞色's figure; hero: who it was.
   // pendingActor: the speaker's 演出效果 for the line just come ({ step, actor }), played by the drawing of the stage that
   // reaches that line (one drawn while pictures load may be overtaken by the next).
-  const cast = { lists: new Map(), faces: new Map(), outfits: new Map(), art: new Map(), styleSeen: new Map(), loading: new Map(), cuts: new Map(), frames: new Map(), lives: new Map(), why: new Map(), token: 0, missing: null, none: new Map(), pictures: new Map(), hero: null, pendingActor: null }
+  const cast = { lists: new Map(), faces: new Map(), outfits: new Map(), art: new Map(), styleSeen: new Map(), loading: new Map(), cuts: new Map(), frames: new Map(), lives: new Map(), why: new Map(), token: 0, missing: null, missingOutfits: [], none: new Map(), pictures: new Map(), hero: null, pendingActor: null }
 
   // 立绘微动 made here (plans/33): the 「微动」 button and its dialog (web/live-maker.js), its runs in the pictures' queue.
   let liveMaker = null
@@ -3027,6 +3202,25 @@ export function initVn(deps) {
 
   const memberOf = (cardId, entry) => (entry?.id ? (state.roster.get(cardId) ?? []).find(member => member.id === entry.id) ?? null : null)
 
+  const rosterForChat = (cardId, chat = getChat()) => {
+    const base = state.roster.get(cardId) ?? []
+    const ids = new Set(chat?.actorIds ?? [])
+    if (!ids.size) return base
+    const baseNames = new Set(base.map(m => m.name))
+    const extra = (deps.getActors?.() ?? [])
+      .filter(a => ids.has(a.id) && a.kind !== 'pc' && !baseNames.has(a.name))
+      .map(a => ({ id: a.id, name: a.name, aliases: a.aliases ?? [], looks: a.appearance || a.summary || '', actorId: a.id }))
+    return extra.length ? [...base, ...extra] : base
+  }
+
+  const actorForEntry = (entry, chat = getChat()) => {
+    const actors = deps.getActors?.() ?? []
+    if (!actors.length || !entry) return null
+    const ids = new Set(chat?.actorIds ?? [])
+    const pool = ids.size ? actors.filter(a => ids.has(a.id)) : actors
+    return pool.find(a => a.id === entry.id || a.name === entry.name || (a.aliases ?? []).includes(entry.name)) ?? null
+  }
+
   // ─── 卡的画风 (plans/37, shared/art-styles.js): which of the card's styles shows ─────────
   /**
    * The styles shown at the line on screen ({ base, people }), from the open chat's path as wornNow reads it; null
@@ -3077,6 +3271,15 @@ export function initVn(deps) {
     if (drawn) out.push({ url: `/api/sprites/${cardId}/${drawn.file}`, kind: 'sprite' })
     if (memberOf(cardId, entry)?.ref) out.push({ url: `/api/cards/${cardId}/roster/${entry.id}/ref`, kind: 'ref' })
     if (entry.char && cardOf(cardId)?.hasAvatar) out.push({ url: `/api/cards/${cardId}/avatar`, kind: 'avatar' })
+    const actor = actorForEntry(entry)
+    if (actor?.sprites?.length) {
+      for (const file of actor.sprites) {
+        out.push({ url: `/api/actors/${encodeURIComponent(actor.id)}/files/sprites/${encodeURIComponent(file)}`, kind: 'sprite' })
+      }
+    }
+    if (actor?.avatar) {
+      out.push({ url: `/api/actors/${encodeURIComponent(actor.id)}/files/${encodeURIComponent(actor.avatar)}`, kind: 'avatar' })
+    }
     return out
   }
 
@@ -3162,7 +3365,7 @@ export function initVn(deps) {
     const base = entry.id ? inStyle(cast.lists.get(cardId)?.[entry.id], style) : null
     // In other clothes: that outfit's 立绘 when there is one (it has no faces of its own), else the usual one.
     const outfit = entry.id ? inStyle(cast.outfits.get(cardId)?.[entry.id]?.[wornNow(cardId).get(entry.id)], style) : null
-    if (outfit) {
+    if (outfit?.file) {
       const src = await cutPicture(`/api/sprites/${cardId}/${outfit.file}`)
       if (src) return withLive(cardId, src, liveOf('outfit', outfit))
     }
@@ -3179,6 +3382,23 @@ export function initVn(deps) {
   function withLive(cardId, src, live) {
     cast.lives.set(src, live ? Object.fromEntries(Object.entries(live).map(([kind, file]) => [kind, `/api/sprites/${cardId}/${file}`])) : null)
     return src
+  }
+
+  const wardrobeOf = (cardId, entry) => cast.outfits.get(cardId)?.[entry.id] ?? {}
+  const stageOutfit = (cardId, entry, name) => outfitForStage(wardrobeOf(cardId, entry), memberOf(cardId, entry)?.wardrobe, name)
+  const outfitArtKey = (cardId, entry, name) => ['outfit', cardId, entry.id, outfitKey(name)].join(':')
+
+  async function stagePicture(cardId, entry, expression, name) {
+    if (!name || outfitKey(name) === 'default') return { src: await actorPicture(cardId, entry, expression) }
+    await spritesOf(cardId)
+    const outfit = stageOutfit(cardId, entry, name)
+    const style = styleNow(cardId, entry.id)
+    for (const variant of outfitPictures(outfit, expression)) {
+      const picture = inStyle(variant, style)
+      const src = await cutPicture(`/api/sprites/${cardId}/${picture.file}`)
+      if (src) return { src: outfit.wardrobeId ? withLive(cardId, src, liveOf('outfit', picture)) : src, outfit: outfit.name }
+    }
+    return { src: await actorPicture(cardId, entry, 'neutral'), missing: { entry, name: outfit?.name ?? name, redraw: Boolean(outfit?.sprite) } }
   }
 
   /**
@@ -3285,32 +3505,64 @@ export function initVn(deps) {
     const step = state.steps[state.index]
     const choice = stageOf(cardId)
     if (!cardId || step?.type !== 'line' || choice.off) return clearStage()
+    if (state.outfitsBefore) {
+      await spritesOf(cardId)
+      if (token !== cast.token || !state.on) return
+    }
     const narrow = matchMedia(zoomedQuery(NARROW)).matches
-    const layout = stageAt(state.steps, state.index, { names: state.names, max: narrow ? 2 : 3, isActor, labels: faceLabels.get(state.key), auto: !choice.manual, fixed: choice.fixed ?? [] })
+    const changes = state.outfitsBefore ? outfitsAt(state.steps, state.index, state.names) : new Map()
+    const outfits = new Map([...(state.outfitsBefore ?? []), ...changes])
+    const stageActor = name => {
+      const entry = state.names.find(item => item.name === name && !item.player)
+      const outfit = outfits.get(entry?.id)
+      return isActor(name) || Boolean(outfit && outfitKey(outfit) !== 'default')
+    }
+    const layout = stageAt(state.steps, state.index, { names: state.names, max: narrow ? 2 : 3, isActor: stageActor, labels: faceLabels.get(state.key), auto: !choice.manual, fixed: choice.fixed ?? [] })
     const player = state.names.find(entry => entry.player)
-    const [members, playerSrc] = await Promise.all([
+    const [resolved, playerSrc] = await Promise.all([
       Promise.all(layout.members.map(async member => {
         const entry = state.names.find(item => item.name === member.name)
-        return { ...member, entry, src: entry ? await actorPicture(cardId, entry, member.expression) : null }
+        return { ...member, entry, ...(entry ? await stagePicture(cardId, entry, member.expression, outfits.get(entry.id)) : { src: null }) }
       })),
       // Never on the stage, but 撞色's figure for the player when there is a picture of them.
       player ? actorPicture(cardId, player, 'neutral').catch(() => null) : null,
     ])
     if (token !== cast.token || !state.on) return
+    const members = resolved.filter(member => member.src)
     for (const member of members) if (member.src) cast.pictures.set(`${cardId}:${member.name}`, member.src)
     if (player) cast.pictures.set(`${cardId}:${player.name}`, playerSrc)
     // No picture at all: off the stage (a 立绘 drawn later brings them back); the speaker may get one drawn (自动 / 先问).
-    const missing = members.filter(member => !member.src)
+    const missing = resolved.filter(member => !member.src && !member.missing)
     if (missing.length) {
       for (const member of missing) cast.none.set(`${cardId}:${member.name}`, true)
       const speaker = missing.find(member => member.name === step.speaker && step.kind === 'dialogue')
-      if (speaker?.entry) missingSprite(cardId, speaker.entry)
+      if (speaker?.entry && !state.replay) missingSprite(cardId, speaker.entry)
       return drawStage()
     }
     if (layout.speaker && cast.missing) {
       cast.missing = null
       drawChip()
     }
+    const hadMissingOutfits = cast.missingOutfits.length > 0
+    const missingOutfits = resolved.flatMap(member => member.missing ? [member.missing] : [])
+    for (const entry of state.names) {
+      const name = changes.get(entry.id)
+      if (!name || outfitKey(name) === 'default' || resolved.some(member => member.entry?.id === entry.id)) continue
+      if (!stageOutfit(cardId, entry, name)?.sprite) missingOutfits.push({ entry, name, redraw: false })
+    }
+    cast.missingOutfits = missingOutfits.filter(({ entry }) => {
+      const member = memberOf(cardId, entry)
+      return member?.looks || member?.ref || cast.lists.get(cardId)?.[entry.id]
+    })
+    if (outfitMode(cardId) === 'auto' && !state.streaming && !state.skipping && !art.preparing.has(cardId)) {
+      for (const { entry, name, redraw } of cast.missingOutfits) {
+        const key = outfitArtKey(cardId, entry, name)
+        if (redraw || art.tried.has(key) || art.failed.has(key)) continue
+        art.tried.add(key)
+        drawNamedOutfit(cardId, entry, name, false, true)
+      }
+    }
+    if (hadMissingOutfits || cast.missingOutfits.length) drawChip()
     const places = SLOTS[members.length] ?? []
     for (const [name, actor] of onStage) {
       if (members.some(member => member.name === name)) continue
@@ -3331,6 +3583,8 @@ export function initVn(deps) {
       actor.box.style.setProperty('--x', `${places[i]}%`)
       actor.box.dataset.who = member.name
       actor.box.dataset.expression = member.expression
+      if (member.outfit) actor.box.dataset.outfit = member.outfit
+      else delete actor.box.dataset.outfit
       actor.box.classList.toggle('speaking', member.name === layout.speaker)
       actor.box.classList.toggle('idle', Boolean(layout.speaker) && member.name !== layout.speaker)
       if (actor.src !== member.src) setPicture(actor, member.src)
@@ -3531,8 +3785,9 @@ export function initVn(deps) {
       setTimeout(() => takeOff(actor.box), 360)
     }
     onStage.clear()
-    if (forgetMissing && cast.missing) {
+    if (forgetMissing && (cast.missing || cast.missingOutfits.length)) {
       cast.missing = null
+      cast.missingOutfits = []
       drawChip()
     }
   }
@@ -3583,12 +3838,32 @@ export function initVn(deps) {
     })
   }
 
-  /** One 表情 of someone's 立绘, drawn from it (the queue takes them one at a time). */
-  function drawFace(cardId, entry, face, choice = {}) {
+  function drawNamedOutfit(cardId, entry, name, redraw = false, automatic = false) {
     enqueue(cardId, {
-      key: `face:${entry.id}:${face}`,
-      label: t`${entry.name}·${FACE_LABEL[face]}`,
-      url: `/api/cards/${cardId}/sprites/${entry.id}/expressions/${face}/draw`,
+      key: outfitArtKey(cardId, entry, name),
+      label: t`${entry.name}·${name}`,
+      url: `/api/cards/${cardId}/sprites/${entry.id}/outfits/draw`,
+      body: { name, redraw },
+      automatic,
+      done: data => takeSprites(cardId, data),
+    })
+  }
+
+  function faceKey(cardId, entry, face, outfit) {
+    return outfit ? `${outfitArtKey(cardId, entry, outfit.name)}:${face}` : `face:${entry.id}:${face}`
+  }
+
+  function spritePath(cardId, entry, outfit) {
+    const path = `/api/cards/${cardId}/sprites/${entry.id}`
+    return outfit ? `${path}/outfits/${outfit.id}` : path
+  }
+
+  /** One 表情 of the selected outfit, drawn from its neutral picture. */
+  function drawFace(cardId, entry, face, choice = {}, outfit = null) {
+    enqueue(cardId, {
+      key: faceKey(cardId, entry, face, outfit),
+      label: [entry.name, outfit?.name, FACE_LABEL[face]].filter(Boolean).join(' · '),
+      url: `${spritePath(cardId, entry, outfit)}/expressions/${face}/draw`,
       body: choice,
       done: data => takeSprites(cardId, data),
     })
@@ -4023,13 +4298,22 @@ export function initVn(deps) {
 
   /** 到了新地点 / 没有立绘的角色说话时: 自动画, 先问, 不画. */
   function artMode(key, label, after = renderLibrary, choices = NEW_ART) {
+    const cardId = state.cardId
+    const mode = key === 'newOutfit' ? outfitMode(cardId) : prefs[key]
     const seg = el('div', { class: 'seg' }, Object.entries(choices).map(([value, text]) => {
-      const b = el('button', { type: 'button', 'aria-pressed': String(prefs[key] === value), text })
+      const b = el('button', { type: 'button', 'aria-pressed': String(mode === value), text })
       b.addEventListener('click', () => {
-        prefs[key] = value
-        remember(PREFS_KEY, prefs)
+        if (key === 'newOutfit') {
+          stageChoices[cardId] = { ...stageOf(cardId), newOutfit: value }
+          remember(STAGE_KEY, stageChoices)
+          if (value !== 'auto') clearQueuedOutfits(cardId)
+        } else {
+          prefs[key] = value
+          remember(PREFS_KEY, prefs)
+        }
         after()
         drawChip()
+        if (key === 'newOutfit') drawStage()
       })
       return b
     }))
@@ -4584,7 +4868,7 @@ export function initVn(deps) {
     const grid = el('div', { class: `vn-library-grid sprites${ticking ? ' picking' : ''}` }, members.map(member => {
       const entry = entryOf(member)
       const thumb = el('div', { class: 'vn-library-sprite' }, [el('span', { class: 'muted small', text: '…' })])
-      const kindLabel = el('span', { class: 'muted small' })
+      const kindLabel = el('span', { class: 'muted small vn-sprite-source' })
       const style = styled ? styleFor(shown, member.id) : ''
       const slot = slotOf(member.id)
       const own = list[member.id]
@@ -4639,11 +4923,74 @@ export function initVn(deps) {
         el('div', { class: 'row' }, tools),
         slot ? null : oldRow(cardId, keptItems(cardId, kept[`sprite:${member.id}`]), t`旧立绘`, view => spriteTaken(cardId, view)),
         // The player too (名册's 主角): their faces show when they stand on the stage (常驻角色, 你说话时也上台).
-        pack?.cardId === cardId && pack.memberId === member.id ? packView(cardId, entry, member) : faceRow(cardId, entry, member, Boolean(drawn || member.ref), kept, slot),
+        !slot && pack?.cardId === cardId && pack.memberId === member.id && !pack.outfitId ? packView(cardId, entry, member) : faceRow(cardId, entry, member, Boolean(drawn || member.ref), kept, slot),
+        slot || member.player ? null : outfitLibrary(cardId, entry, member, kept, Boolean(drawn || member.ref)),
         member.wardrobe?.length ? outfitRow(cardId, entry, member, Boolean(drawn || member.ref || member.looks), kept, slot) : null,
       ])
     }))
     return [head, ticking?.bar(), grid].filter(Boolean)
+  }
+
+  const openWardrobes = new Set()
+  function outfitLibrary(cardId, entry, member, kept, canReference) {
+    const sets = Object.values(wardrobeOf(cardId, entry)).filter(outfit => outfit?.id && outfit.name)
+    const key = `${cardId}:${entry.id}`
+    const details = el('details', { class: 'vn-outfits', open: openWardrobes.has(key) })
+    details.addEventListener('toggle', () => {
+      if (!details.isConnected) return
+      if (details.open) openWardrobes.add(key)
+      else openWardrobes.delete(key)
+    })
+    const name = el('input', { type: 'text', maxlength: '48', placeholder: t`服装名称`, 'aria-label': t`服装名称` })
+    const readName = () => {
+      const value = cleanOutfitName(name.value)
+      if (!outfitKey(value) || outfitKey(value) === 'default') {
+        toast(t`请输入具体的服装名称`)
+        return ''
+      }
+      return value
+    }
+    const savePicture = async value => {
+      const file = await pickPicture()
+      if (!file) return
+      const url = `/api/cards/${cardId}/sprites/${entry.id}/outfits`
+      spriteTaken(cardId, await api(url, { method: 'PUT', body: { name: value, image: await asPng(file) } }))
+    }
+    const add = el('div', { class: 'row vn-outfit-add' }, [
+      name,
+      act(t`画新服装`, () => {
+        const value = readName()
+        if (!value) return
+        if (matchingOutfit(wardrobeOf(cardId, entry), value)?.sprite) return toast(t`这套服装已有立绘`)
+        drawNamedOutfit(cardId, entry, value)
+      }, { disabled: !canReference && !member.looks }),
+      act(t`上传`, async () => {
+        const value = readName()
+        if (!value) return
+        if (matchingOutfit(wardrobeOf(cardId, entry), value)?.sprite) return toast(t`这套服装已有立绘，可在服装下更换`)
+        await savePicture(value)
+      }),
+    ])
+    const panels = sets.map(outfit => {
+      const thumb = el('div', { class: 'vn-outfit-thumb' })
+      if (outfit.sprite) {
+        const url = `/api/sprites/${cardId}/${outfit.sprite.file}`
+        cutPicture(url).then(src => thumb.replaceChildren(zoomable(el('img', { src: src || url, alt: outfit.name }), outfit.name, Boolean(src))))
+      }
+      const slot = `outfit:${entry.id}:${outfit.id}:neutral`
+      const packHere = pack?.cardId === cardId && pack.memberId === member.id && pack.outfitId === outfit.id
+      const tools = el('div', { class: 'row' }, [
+        act(t`重画`, () => drawNamedOutfit(cardId, entry, outfit.name, true), { disabled: !canReference && !member.looks }),
+        act(t`上传`, () => savePicture(outfit.name)),
+      ])
+      return el('section', { class: 'vn-outfit' }, [
+        el('div', { class: 'vn-outfit-title' }, [thumb, el('div', {}, [el('b', { text: outfit.name }), tools])]),
+        oldRow(cardId, keptItems(cardId, kept[slot]), t`旧立绘`, view => spriteTaken(cardId, view)),
+        packHere ? packView(cardId, entry, member, outfit) : faceRow(cardId, entry, member, Boolean(outfit.sprite), kept, '', outfit),
+      ])
+    })
+    details.append(el('summary', { text: sets.length ? t`服装 · ${sets.length}` : t`服装` }), add, ...panels)
+    return details
   }
 
   /** 从人设图抠出: when its background can be cut out (as the stage would), the 人设图 becomes the 立绘. */
@@ -4651,9 +4998,7 @@ export function initVn(deps) {
     if (!(await cutPicture(`/api/cards/${cardId}/roster/${member.id}/ref`))) {
       return toast(t`${member.name}的人设图背景不是纯色，抠不出来：换一张白底的人设图，或者画一张立绘`, 6000)
     }
-    takeSprites(cardId, await api(`/api/cards/${cardId}/sprites/${member.id}`, { method: 'PUT', body: { fromRef: true } }))
-    cast.none.clear()
-    renderLibrary()
+    spriteTaken(cardId, await api(`/api/cards/${cardId}/sprites/${member.id}`, { method: 'PUT', body: { fromRef: true } }))
   })
 
   /**
@@ -4663,31 +5008,33 @@ export function initVn(deps) {
   const mayDrop = (cardId, picture, slot, who, what) => slot || !hasStyles(cast.art.get(cardId)) || !Object.keys(stylesOf(picture)).length || confirm(t`删除${who}的「${what}」？别的画风的这张也一起删。`)
 
   /** Someone's expressions: each drawn from their 立绘 (or uploaded), and 画一套 for the ones missing. */
-  function faceRow(cardId, entry, member, canDraw, kept = {}, slot = '') {
+  function faceRow(cardId, entry, member, canDraw, kept = {}, slot = '', outfit = null) {
     // 卡的画风: in another of the card's styles, that style's faces (uploaded, not drawn); one it has not shows the card's own.
-    const all = cast.faces.get(cardId)?.[member.id] ?? {}
+    const all = (outfit ? outfit.expressions : cast.faces.get(cardId)?.[member.id]) ?? {}
     const faces = slot ? Object.fromEntries(Object.entries(all).map(([name, face]) => [name, stylesOf(face)[slot]]).filter(([, face]) => face)) : all
     const stylePart = slot ? `?style=${encodeURIComponent(slot)}` : ''
     const names = EXPRESSIONS.filter(name => name !== 'neutral')
-    const queued = name => art.jobs.get(cardId)?.key === `face:${member.id}:${name}` || (art.queue.get(cardId) ?? []).some(job => job.key === `face:${member.id}:${name}`)
+    const base = spritePath(cardId, entry, outfit)
+    const queued = name => {
+      const key = faceKey(cardId, entry, name, outfit)
+      return art.jobs.get(cardId)?.key === key || (art.queue.get(cardId) ?? []).some(job => job.key === key)
+    }
     const cells = names.map(name => {
       const face = faces[name]
       const picture = el('div', { class: 'vn-face-pic' }, [el('span', { class: 'muted small', text: queued(name) ? '…' : '—' })])
       const showing = face ?? (slot ? all[name] : null)
       if (showing) cutPicture(`/api/sprites/${cardId}/${showing.file}`).then(src => src && picture.replaceChildren(zoomable(el('img', { src, alt: '' }), t`${entry.name} · ${FACE_LABEL[name]}`)))
       const tools = el('div', { class: 'vn-face-tools' }, [
-        slot ? null : act(face ? t`重画` : t`画`, () => drawFace(cardId, entry, name), { disabled: !canDraw || queued(name), title: canDraw ? '' : t`先画或上传立绘（或在名单里放人设图）` }),
+        slot ? null : act(face ? t`重画` : t`画`, () => drawFace(cardId, entry, name, {}, outfit), { disabled: !canDraw || queued(name), title: canDraw ? '' : t`先画或上传立绘（或在名单里放人设图）` }),
         act(t`传`, async () => {
           const file = await pickPicture()
           if (!file) return
-          takeSprites(cardId, await api(`/api/cards/${cardId}/sprites/${member.id}/expressions/${name}`, { method: 'PUT', body: { image: await asPng(file), ...(slot ? { style: slot } : {}) } }))
-          renderLibrary()
+          spriteTaken(cardId, await api(`${base}/expressions/${name}`, { method: 'PUT', body: { image: await asPng(file), ...(slot ? { style: slot } : {}) } }))
         }, { title: t`上传这个表情`, disabled: Boolean(slot && !all[name]) }),
-        face && !slot ? liveMade().button({ cardId, entryId: member.id, kind: 'face', key: name, name: entry.name, label: FACE_LABEL[name] }, { small: true }) : null,
+        face && !slot && !outfit ? liveMade().button({ cardId, entryId: member.id, kind: 'face', key: name, name: entry.name, label: FACE_LABEL[name] }, { small: true }) : null,
         face ? act('×', async () => {
           if (!mayDrop(cardId, face, slot, entry.name, FACE_LABEL[name])) return
-          takeSprites(cardId, await api(`/api/cards/${cardId}/sprites/${member.id}/expressions/${name}${stylePart}`, { method: 'DELETE' }))
-          renderLibrary()
+          spriteTaken(cardId, await api(`${base}/expressions/${name}${stylePart}`, { method: 'DELETE' }))
         }, { title: t`删除这个表情`, danger: true }) : null,
       ])
       return el('div', { class: 'vn-face', 'data-art': artKeys(`face:${member.id}:${name}`, `live:${member.id}:face:${name}`) }, [picture, el('span', { class: 'small', text: FACE_LABEL[name] }), tools])
@@ -4697,16 +5044,19 @@ export function initVn(deps) {
       el('div', { class: 'row vn-faces-head' }, [
         el('span', { class: 'muted small', text: t`表情 ${names.length - names.filter(name => !faces[name]).length}/${names.length}` }),
         slot ? null : el('span', { class: 'row' }, [
-          act(t`导入表情包`, () => importPack(cardId, entry, member), { title: t`SillyTavern 的表情包：一个 zip，或者一组按情绪命名的图片（joy.png、anger.png……）` }),
+          act(t`导入表情包`, () => importPack(cardId, entry, member, outfit), { title: t`SillyTavern 的表情包：一个 zip，或者一组按情绪命名的图片（joy.png、anger.png……）` }),
           act(t`画一套表情`, () => {
-            for (const name of missing) drawFace(cardId, entry, name)
+            for (const name of missing) drawFace(cardId, entry, name, {}, outfit)
             renderLibrary()
           }, { disabled: !canDraw || !missing.length, title: t`用现在的画图方式，在立绘上只改表情，缺的 ${missing.length} 个一个一个画` }),
         ]),
       ]),
       el('div', { class: 'vn-face-grid' }, cells),
       // Each expression's old pictures, named, in one row.
-      oldRow(cardId, names.flatMap(name => keptItems(cardId, kept[`face:${member.id}:${name}`], FACE_LABEL[name])), t`旧表情`, view => spriteTaken(cardId, view)),
+      slot ? null : oldRow(cardId, names.flatMap(name => {
+        const slot = outfit ? `outfit:${member.id}:${outfit.id}:${name}` : `face:${member.id}:${name}`
+        return keptItems(cardId, kept[slot], FACE_LABEL[name])
+      }), t`旧表情`, view => spriteTaken(cardId, view)),
     ])
   }
 
@@ -4749,7 +5099,7 @@ export function initVn(deps) {
         }, { disabled: !canDraw || !missing.length, title: t`在平时的立绘上只换衣服，缺的 ${missing.length} 套一套一套画` }),
       ]),
       el('div', { class: 'vn-face-grid' }, cells),
-      oldRow(cardId, member.wardrobe.flatMap(outfit => keptItems(cardId, kept[`outfit:${member.id}:${outfit.id}`], outfit.name)), t`旧衣服`, view => spriteTaken(cardId, view)),
+      slot ? null : oldRow(cardId, member.wardrobe.flatMap(outfit => keptItems(cardId, kept[`outfit:${member.id}:${outfit.id}`], outfit.name)), t`旧衣服`, view => spriteTaken(cardId, view)),
     ])
   }
 
@@ -4767,7 +5117,7 @@ export function initVn(deps) {
   const PICTURE_TYPES = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif' }
 
   /** Reads the pack the player picks and shows it against the expressions; nothing is kept until 导入. */
-  async function importPack(cardId, entry, member) {
+  async function importPack(cardId, entry, member, outfit = null) {
     const files = await pickFiles()
     if (!files.length) return
     // Each picture's path in the pack → its bytes, read when shown or taken.
@@ -4795,7 +5145,7 @@ export function initVn(deps) {
     const keys = new Set([entry.name, ...(entry.keys ?? [])].map(normalizePlace).filter(Boolean))
     const choice = Math.max(0, packs.findIndex(item => keys.has(normalizePlace(item.folder.split('/').pop()))))
     closePack()
-    pack = { cardId, memberId: member.id, packs, choice, load, replace: true, urls: new Map(), busy: '' }
+    pack = { cardId, memberId: member.id, outfitId: outfit?.id, packs, choice, load, replace: true, urls: new Map(), busy: '' }
     renderLibrary()
   }
 
@@ -4811,7 +5161,7 @@ export function initVn(deps) {
   }
 
   /** The pack against someone's expressions: which picture each takes, 导入 to keep them. */
-  function packView(cardId, entry, member) {
+  function packView(cardId, entry, member, outfit = null) {
     const current = pack.packs[pack.choice]
     const cells = EXPRESSIONS.map(name => {
       const path = current.faces[name]
@@ -4825,7 +5175,7 @@ export function initVn(deps) {
       ])
     })
     const taken = Object.keys(current.faces).filter(name => name !== 'neutral' || pack.replace)
-    const go = act(pack.busy || t`导入 ${taken.length} 张`, () => takePack(cardId, entry, member), { disabled: Boolean(pack.busy) || !taken.length })
+    const go = act(pack.busy || t`导入 ${taken.length} 张`, () => takePack(cardId, entry, member, outfit), { disabled: Boolean(pack.busy) || !taken.length })
     go.classList.add('primary')
     pack.go = go
     const folders = pack.packs.length > 1
@@ -4855,7 +5205,7 @@ export function initVn(deps) {
   }
 
   /** 导入: the pack's pictures become this one's 立绘 and expressions, one at a time. */
-  async function takePack(cardId, entry, member) {
+  async function takePack(cardId, entry, member, outfit = null) {
     const mine = pack
     const current = mine.packs[mine.choice]
     const jobs = Object.entries(current.faces).filter(([name]) => name !== 'neutral' || mine.replace)
@@ -4864,14 +5214,17 @@ export function initVn(deps) {
         mine.busy = t`导入中 ${i + 1}/${jobs.length}`
         if (mine.go) Object.assign(mine.go, { textContent: mine.busy, disabled: true })
         const image = await asPng(await mine.load.get(path)())
-        const url = name === 'neutral' ? `/api/cards/${cardId}/sprites/${member.id}` : `/api/cards/${cardId}/sprites/${member.id}/expressions/${name}`
-        takeSprites(cardId, await api(url, { method: 'PUT', body: { image } }))
+        const url = name === 'neutral'
+          ? `${spritePath(cardId, entry, null)}${outfit ? '/outfits' : ''}`
+          : `${spritePath(cardId, entry, outfit)}/expressions/${name}`
+        takeSprites(cardId, await api(url, { method: 'PUT', body: { image, ...(name === 'neutral' && outfit ? { name: outfit.name } : {}) } }))
       }
     } finally {
       mine.busy = ''
     }
     if (pack === mine) closePack()
     cast.none.clear()
+    drawStage()
     renderLibrary()
     toast(t`${entry.name}：导入了 ${jobs.length} 张`)
   }
@@ -4910,9 +5263,29 @@ export function initVn(deps) {
     const speaker = step.speaker
     const row = el('div', { class: ['vn-log-line', `vn-log-${step.kind}`, extra.class].filter(Boolean).join(' '), html: renderStory(step.text) })
     markSpeech(row)
-    const name = speaker ? el('b', { 'data-who': whoIs(speaker), style: `--who: ${hueOf(speaker)}`, text: t`${shownName(speaker)}：` }) : null
+    const name = speaker ? el('b', { 'data-learning-ignore': '', 'data-who': whoIs(speaker), style: `--who: ${hueOf(speaker)}`, text: t`${shownName(speaker)}：` }) : null
     if (name) (row.querySelector('p') ?? row).prepend(name)
     return row
+  }
+
+  function replayLine(chat, node, line) {
+    closeLog()
+    setAuto(false)
+    const latest = latestReply(chat)
+    if (node.id === latest?.id) state.replay = null
+    else {
+      const returnLine = state.replay?.returnLine ?? (state.node?.id === latest?.id ? state.index : 0)
+      state.replay = { chatId: chat.id, nodeId: node.id, returnLine }
+    }
+    state.jump = { key: `${chat.id}:${node.id}`, line, at: Date.now() }
+    render(chat)
+  }
+
+  function returnFromReplay() {
+    if (!state.replay) return
+    const chat = getChat()
+    const node = latestReply(chat)
+    if (node) replayLine(chat, node, Math.max(0, state.replay.returnLine))
   }
 
   /** The story in rounds: a turn and the reply to it. The opening is a round with no turn. */
@@ -4947,6 +5320,7 @@ export function initVn(deps) {
     return el('div', { class: `vn-log-action ${picked ? 'picked' : 'written'}` }, [
       el('span', { class: 'vn-log-action-tag', text: picked ? t`${userName} · 选项` : t`${userName} · 自己写` }),
       el('span', { class: 'vn-log-action-text', text: user.text }),
+      deps.learning?.assistant.messageButton(chat, user, { class: 'btn small ghost learning-vn-action' }),
     ])
   }
 
@@ -4954,7 +5328,7 @@ export function initVn(deps) {
    * A round as the 回看 shows it: what the player did and what came of it, the story, what it changed.
    * `now`: the reply on screen, as far as it has been read, each line a way back to it. `before`: the reply it follows.
    */
-  function roundRows(chat, round, now, userName, before) {
+  function roundRows(chat, round, now, userName, before, source) {
     const rows = []
     if (round.user && !round.user.auto) rows.push(actionRow(chat, round.user, before, userName))
     const results = round.live ? [live()?.outcome].filter(Boolean) : deps.turnResults?.(round.user) ?? []
@@ -4964,11 +5338,14 @@ export function initVn(deps) {
       if (step.where?.place && step.where.place !== place) rows.push(el('p', { class: 'vn-log-scene', text: (place = step.where.place) }))
     }
     if (now) {
-      state.steps.slice(0, Math.max(state.seen, state.index) + 1).forEach((step, i) => {
+      const through = source?.nodeId === round.reply?.id ? source.block : -1
+      state.steps.slice(0, Math.max(state.seen, state.index, through) + 1).forEach((step, i) => {
         if (step.type !== 'line') return
         placeRow(step)
         const row = logRow(step, { class: `vn-log-current${i === state.index ? ' here' : ''}` })
+        deps.learning?.vnReady(row, chat, round.reply, i, step.speaker)
         row.addEventListener('click', () => {
+          if (String(getSelection?.() ?? '').trim()) return
           closeLog()
           state.index = i
           showStep(false)
@@ -4976,10 +5353,32 @@ export function initVn(deps) {
         rows.push(row)
       })
     } else if (round.reply) {
-      for (const step of storyLines(chat, round.reply)) {
+      const { steps } = stepsOf(display(chat, round.reply, round.reply.id === latestReply(chat)?.id).shown, false)
+      steps.forEach((step, i) => {
+        if (step.type !== 'line') return
         placeRow(step)
-        rows.push(logRow(step))
-      }
+        const row = logRow(step, { class: 'vn-log-current' })
+        deps.learning?.vnReady(row, chat, round.reply, i, step.speaker)
+        if (!state.streaming) {
+          row.tabIndex = 0
+          row.setAttribute('role', 'button')
+          row.addEventListener('click', () => {
+            if (String(getSelection?.() ?? '').trim()) return
+            replayLine(chat, round.reply, i)
+          })
+          row.addEventListener('keydown', event => {
+            if (event.key !== 'Enter' && event.key !== ' ') return
+            event.preventDefault()
+            event.stopPropagation()
+            replayLine(chat, round.reply, i)
+          })
+        }
+        rows.push(row)
+      })
+    }
+    if (!now && round.reply) {
+      const review = deps.learning?.assistant.messageButton(chat, round.reply, { class: 'btn small ghost learning-vn-action' })
+      if (review) rows.push(review)
     }
     // Not what the reply on screen changed before it has come to that.
     const notes = round.reply && (!now || state.reached === state.key) ? changesOf(chat, round.reply) : []
@@ -4988,7 +5387,7 @@ export function initVn(deps) {
   }
 
   /** The story by rounds, with a way to any of them. The latest are drawn at once, the others as they come near. */
-  function openLog() {
+  function openLog(source = null) {
     setAuto(false)
     // The input box would cover its foot.
     compose(false)
@@ -5004,7 +5403,7 @@ export function initVn(deps) {
       const section = sections[i]
       if (!section || section.dataset.filled) return
       section.dataset.filled = 'yes'
-      section.append(...roundRows(chat, rounds[i], isNow(rounds[i]), userName, rounds[i - 1]?.reply))
+      section.append(...roundRows(chat, rounds[i], isNow(rounds[i]), userName, rounds[i - 1]?.reply, source))
     }
     const body = el('div', { class: 'vn-log-body' }, sections.length ? sections : [el('p', { class: 'vn-waiting', text: t`还没有内容` })])
     const jump = el('select', { class: 'vn-log-jump', 'aria-label': t`跳到某一轮` }, rounds.map((round, i) => el('option', { value: String(i), text: roundLabel(round) })))
@@ -5047,7 +5446,35 @@ export function initVn(deps) {
     const here = body.querySelector('.here')
     if (here) here.scrollIntoView({ block: 'center' })
     else body.scrollTop = body.scrollHeight
-    jump.value = String(Math.max(0, sections.length - 1))
+    const currentRound = rounds.findIndex(isNow)
+    jump.value = String(currentRound >= 0 ? currentRound : Math.max(0, sections.length - 1))
+    if (source) {
+      const i = rounds.findIndex(round => round.reply?.id === source.nodeId)
+      if (i >= 0) {
+        goTo(i)
+        return sections[i]
+      }
+    }
+  }
+
+  function findLearningSource(note, locate) {
+    const chat = getChat()
+    if (!chat || state.streaming) return null
+    if (!state.on) {
+      state.learningOpen = true
+      try { setOn(chat.cardId, true) } finally { state.learningOpen = false }
+    }
+    const section = openLog(note)
+    if (section) {
+      const roots = [...section.querySelectorAll('[data-learning-node]')]
+      const preferred = roots.find(root => Number(root.dataset.learningBlock) === note.block)
+      const range = preferred && locate(preferred, note)
+      if (range) return { root: preferred, range }
+      const matches = roots.map(root => ({ root, range: locate(root, note) })).filter(match => match.range)
+      if (matches.length === 1) return matches[0]
+    }
+    closeLog()
+    return null
   }
 
   function closeLog() {
@@ -5069,6 +5496,7 @@ export function initVn(deps) {
     advance()
   })
   root.addEventListener('wheel', event => {
+    if (box.contains(event.target) && box.scrollTop > 0) return
     if (event.deltaY < 0 && logBox.hidden && cgView.hidden && !event.target.closest('.vn-panel, .vn-pop, .vn-log')) openLog()
   }, { passive: true })
   lineBox.addEventListener('click', event => {
@@ -5080,6 +5508,9 @@ export function initVn(deps) {
   })
 
   document.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && !pop.hidden && !document.querySelector('dialog[open]')) {
+      return closePop()
+    }
     if (!state.on || root.hidden) return
     const target = event.target
     // Ctrl held: 快进 for as long as it is.
@@ -5094,10 +5525,11 @@ export function initVn(deps) {
       if (!pop.hidden) return closePop()
       if (!cgView.hidden) return leaveCg()
       if (!logBox.hidden) return closeLog()
+      if (!panel.hidden) return closePanel()
       if (!menu.hidden && target?.id !== 'input') return hideMenu()
       if (stage.classList.contains('vn-full') && target?.id !== 'input') return setFull(false)
       if (root.classList.contains('bare')) return root.classList.remove('bare')
-      if (stage.classList.contains('vn-compose') && target?.id === 'input') return compose(false)
+      if (stage.classList.contains('vn-compose')) return compose(false)
       return
     }
     if (target?.closest?.('input, textarea, select, [contenteditable="true"]') || event.isComposing) return
@@ -5149,7 +5581,10 @@ export function initVn(deps) {
       const choice = currentChoices()[Number(key) - 1]
       const gate = deps.pendingGate()
       if (gate && !isGenerating()) {
-        if (key === '1') (gate.kind === 'check' ? throwDie : intoFight)()
+        if (gate.kind === 'coc7') {
+          const option = gate.actions[Number(key) - 1]
+          if (option) takeCoC(gate, option)
+        } else if (key === '1') (gate.kind === 'check' ? throwDie : intoFight)()
         else if (key === '2' && (gate.choice || gate.leavable)) leaveFight()
         else if (key === '3' && gate.choice) dropFight()
         else if (key === (gate.choice ? '4' : '2') && gate.quick) quickFight()
@@ -5158,7 +5593,10 @@ export function initVn(deps) {
     else if (key === 'h' || key === 'H') root.classList.toggle('bare')
     else if (key === 'l' || key === 'L') (logBox.hidden ? openLog() : closeLog())
     else if (key === 'o' || key === 'O') (menu.hidden ? showMenu() : hideMenu())
-    else if ((key === 'i' || key === 'I') && deps.rulesRunning()) deps.openBag()
+    else if (key === 'i' || key === 'I') {
+      if (getChat()?.coc7) deps.openInvestigator(state.node)
+      else if (deps.rulesRunning()) deps.openBag()
+    }
     else if ((key === 't' || key === 'T') && getChat()?.book) deps.openBook?.()
     else if (key === 'f' || key === 'F') toggleFullscreen()
   }, { capture: true })
@@ -5179,6 +5617,7 @@ export function initVn(deps) {
     setHero('')
     cancelTyping()
     setSkipping(false)
+    deps.learning?.subtitles.line(subtitle, null)
     drawWait(null)
     setAuto(false)
     compose(false)
@@ -5199,8 +5638,14 @@ export function initVn(deps) {
     chapter.classList.remove('show')
     hud.clear()
     state.key = null
+    state.replay = null
     state.place = undefined
     state.day = null
+    state.steps = []
+    state.index = -1
+    state.node = null
+    state.readId = null
+    state.cardId = null
   }
 
   /**
@@ -5293,5 +5738,10 @@ export function initVn(deps) {
 
   // 创作角色卡's 备齐门面图: the same pictures 做成视觉小说 gets ready, without entering the mode.
   const prepareArt = (cardId, places = [], { faces = true, skipForms = false, map = null, creation = [] } = {}) => prepare(cardId, { places, faces, skipForms, map, creation })
-  return { openArtProgress: openProgress, chapterArt, artAuto: () => ({ scenes: prefs.newScene === 'auto', sprites: prefs.newSprite === 'auto' }), enter: cardId => setOn(cardId, true), artIdle: cardId => !art.jobs.has(cardId) && !art.queue.get(cardId)?.length, cgsOf, cgsShown, artStyleChanged, cgSrc, render, streamed, isOn, turnFlags, marks, makeReady, prepareArt, picturesChanged, refreshEnd, compose: openCompose, drawFoe, drawSkill, pictureFor, loadPictures, fightFigures, castPicture, cgsChanged, wearChanged }
+  const turnFormat = chat => ({ marks: marks(chat), outfits: Boolean(chat && isOn(chat.cardId) && followsOutfits(chat.cardId)) })
+  return { openArtProgress: openProgress, chapterArt, artAuto: () => ({ scenes: prefs.newScene === 'auto', sprites: prefs.newSprite === 'auto' }), enter: cardId => setOn(cardId, true), artIdle: cardId => !art.jobs.has(cardId) && !art.queue.get(cardId)?.length, cgsOf, cgsShown, artStyleChanged, cgSrc, render, streamed, isOn, toggleQuick: () => togglePop('voice'), turnFlags, turnFormat, marks, makeReady, prepareArt, picturesChanged, refreshEnd, refreshScenes, refreshCgs, compose: openCompose, drawFoe, drawSkill, pictureFor, loadPictures, fightFigures, cgsChanged, wearChanged, castPicture,
+    pauseForLearning: () => { if (state.on) { setAuto(false); setSkipping(false) } },
+    leaveForLearning: () => { if (state.on) setOn(state.cardId, false) },
+    findLearningSource,
+  }
 }

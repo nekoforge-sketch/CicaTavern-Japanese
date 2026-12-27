@@ -27,7 +27,26 @@ export const QWEN_VOICES = SYSTEM.map(([id]) => id)
 export const qwenDefaultVoices = () => SYSTEM.map(([id, name]) => ({ id, name: name() }))
 
 /** A provider on DashScope (the 通义千问 template, the international site, or a workspace address). */
-export const isDashscope = provider => Boolean(provider) && provider.api !== 'anthropic-messages' && /(^https?:\/\/[^/]*\.aliyuncs\.com)(\/|$)/i.test(String(provider.baseURL ?? ''))
+export function isDashscope(provider) {
+  if (!provider || provider.api === 'anthropic-messages') return false
+  try {
+    const url = new URL(provider.baseURL)
+    return url.protocol === 'https:' && /^(?:dashscope(?:-intl)?|[\w-]+\.[\w-]+\.maas)\.aliyuncs\.com$/.test(url.hostname)
+  } catch {
+    return false
+  }
+}
+
+function isNativeSpeechProvider(provider) {
+  if (isDashscope(provider)) return true
+  if (!provider || provider.api === 'anthropic-messages') return false
+  try {
+    const url = new URL(provider.baseURL)
+    return (url.protocol === 'http:' || url.protocol === 'https:') && ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)
+  } catch {
+    return false
+  }
+}
 
 /** DashScope's own API beside the provider's OpenAI-compatible address: https://<host>/api/v1. */
 export function dashscopeBase(provider) {
@@ -47,20 +66,21 @@ export function createQwenSource() {
   const voicesOf = media => (media.qwenTtsVoices?.length ? media.qwenTtsVoices : qwenDefaultVoices())
   const providerOf = ({ media, providers }) => providers.find(p => p.id === media.qwenTtsProvider)
   return {
-    id: 'qwen',
+    id: 'qwen-bailian',
     get label() {
       return msg`通义千问朗读`
     },
     chunkMax: 300,
     emotion: () => 'instruction',
     model: media => media.qwenTtsModel,
-    configured: ctx => Boolean(ctx.media.qwenTtsModel) && Boolean(providerOf(ctx)) && providerOf(ctx).api !== 'anthropic-messages',
-    list: ({ media }) => voicesOf(media).map(v => ({ ref: `qwen:${v.id}`, label: v.name ? `${v.name} · ${v.id}` : v.id })),
+    configured: ctx => Boolean(ctx.media.qwenTtsModel) && isNativeSpeechProvider(providerOf(ctx)),
+    list: ({ media }) => voicesOf(media).map(v => ({ ref: `qwen-bailian:${v.id}`, label: v.name ? `${v.name} · ${v.id}` : v.id })),
     target: rest => (rest ? { voice: rest } : null),
     async synth({ voice, text, instructions }, ctx) {
       const { media, proxy, signal } = ctx
       const provider = providerOf(ctx)
       if (!provider) throw httpError(400, msg`还没选通义千问朗读用的供应商：在「配图与朗读 → 朗读来源」里选用「通义千问」模板建的那个`)
+      if (!isNativeSpeechProvider(provider)) throw httpError(400, msg`（「${provider.name}」不是阿里云百炼的地址：要选用「通义千问」模板建的供应商）`)
       const model = media.qwenTtsModel
       const native = { ...provider, baseURL: dashscopeBase(provider) }
       let json

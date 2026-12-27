@@ -12,8 +12,11 @@
 //             upload the avatar, save it as a card and export the PNG.
 // The model works in the background; the window polls the draft while it does.
 import { t, zh } from '/i18n.js'
+import { BRICKS, COC7_INCOMPATIBLE_BRICKS, EFFECTS, EVENT_RATES, VARIABLE_TEMPLATES, bookValue, cleanPath, cleanStatusSpec, layoutFor, planMap, rangeOf, settlePicks, templateVariables } from '/shared/status.js'
+import { creationFieldPath, defaultInventoryPath } from '/shared/creation.js'
+import { openCreationDialog } from '/creation-dialog.js'
+import { COC7 } from '/shared/game/coc7.js'
 import { addsText } from '/game-growth.js'
-import { EFFECTS, EVENT_RATES, VARIABLE_TEMPLATES, bookValue, cleanPath, cleanStatusSpec, layoutFor, planMap, rangeOf, settlePicks, templateVariables } from '/shared/status.js'
 import { splitPath } from '/shared/vars.js'
 import { layoutTakes, statusBar } from '/status.js'
 import { REFERENCE_FILES, cutShort, cutShortNote, referenceBody, referenceChips } from '/talk.js'
@@ -83,18 +86,19 @@ function drawExamples(kind, shown = []) {
 }
 // The picks about the card before talking (server/forge/prompts.mjs CARD_CHOICES), in groups that combine.
 // one: a single value ('' = not said, the guide goes by the talk); many: any of them; flag: on or off.
+const RULE_SYSTEM_PICK = { key: 'ruleSystem', kind: 'one', label: t`规则系统`, defaultValue: 'cica', values: [['cica', t`CicaTavern 原生规则`], [COC7, t`CoC7 调查`]] }
 const OPTION_GROUPS = [
-  { key: 'cast', kind: 'one', label: t`人物`, values: [['', t`不定`], ['single', t`一个主角`], ['ensemble', t`几个主角（群像）`]], hint: t`群像：两到四个主要角色，各有目的，彼此之间也有关系。` },
+  { key: 'cast', kind: 'one', label: t`故事核心角色`, values: [['', t`随故事决定`], ['single', t`单核心人物`], ['ensemble', t`多人核心（群像）`]], hint: t`指由 AI 重点塑造的主要登场角色/同伴或攻略对象数量（群像为 2～4 位各有目的的关键人物），与上方你扮演的主角卡（PC）不冲突。` },
   { key: 'world', kind: 'flag', label: t`世界观`, values: [[false, t`不强调`], [true, t`重世界观`]], hint: t`地点、势力、规则写得具体，模型兼任叙述者，适合冒险、探索、模拟。可以和群像、玩法一起选。` },
-  { key: 'gender', kind: 'one', label: t`角色性别`, values: [['', t`不限`], ['female', t`女性`], ['male', t`男性`], ['mixed', t`男女都有`]], hint: t`核心角色的性别；给我灵感和交给 Cica 也按它来。` },
+  { key: 'gender', kind: 'one', label: t`AI 角色性别`, values: [['', t`不限`], ['female', t`女性`], ['male', t`男性`], ['mixed', t`男女都有`]], hint: t`AI 创作的核心角色的性别；给我灵感和交给 Cica 也按它来。` },
   // <user>'s own: how the card calls them. 不限 sends nothing; the summary says whose gender it is.
   { key: 'userGender', kind: 'one', label: t`你的性别`, values: [['', t`不限`], ['female', t`女`], ['male', t`男`]], short: label => t`你是${label}`, hint: t`你在故事里是男是女：角色怎么称呼你、用「他」还是「她」都按它写。这里不选，向导聊到你的身份时会问，你在聊天里说了也算。方案页还能改。` },
-  { key: 'play', kind: 'many', label: t`玩法`, values: [['bond', t`好感与关系阶段`], ['growth', t`成长与能力`], ['resources', t`经营与资源`], ['countdown', t`倒计时与事件`], ['explore', t`探索与线索`], ['battle', t`战斗与成长`]], hint: t`可多选。每种玩法记录对应的数值：好感和信任（性格随它分阶段）、等级和修为、金钱和物资、剩余天数、解锁的地点和线索。战斗与成长用应用内置的规则，不占变量，开局就有检定、回合制战斗、背包和升级。` },
+  { key: 'play', kind: 'many', label: t`玩法`, values: [['bond', t`好感与关系阶段`], ['growth', t`成长与能力`], ['resources', t`经营与资源`], ['countdown', t`倒计时与事件`], ['explore', t`探索与线索`], ['battle', t`战斗与成长`]], coc7Hidden: ['battle'], hint: t`可多选。每种玩法记录对应的数值：好感和信任（性格随它分阶段）、等级和修为、金钱和物资、剩余天数、解锁的地点和线索。战斗与成长用应用内置的规则，不占变量，开局就有检定、回合制战斗、背包和升级。` },
   { key: 'format', kind: 'one', label: t`格式`, values: [['', t`向导定`], ['text', t`纯文本卡`], ['mvu', t`MVU 变量卡`], ['mvu-ui', t`MVU + 美化状态栏`]], hint: t`纯文本：不记录数值。MVU：记录数值，每条回复下面有状态栏。美化状态栏：在 SillyTavern 里也显示成好看的面板（要装酒馆助手）。` },
   // Each shown as a small bar drawn in it (themeTile). The themes from before are being made anew; a draft that has one keeps it.
   { key: 'statusTheme', kind: 'one', tiles: true, label: t`状态栏样式`, values: [['plain', t`简洁`], ['editorial', t`文艺杂志`], ['meadow', t`晴野`], ['sigil', t`夜曜纹章`], ['daybreak', t`晨笺`], ['aquarelle', t`天光云影`], ['cobalt', t`钴蓝`], ['afterschool', t`放课后`], ['lineart', t`线稿`], ['signal', t`信号`], ['mercury', t`流银`], ['redink', t`赤墨`], ['kaleido', t`万华`], ['auto', t`按卡配色`]], when: options => options.format === 'mvu-ui' },
   // 高级选项: folded away, and nothing changes while none is picked. server/forge/bricks.mjs writes what the bricks put in a card.
-  { key: 'bricks', kind: 'many', advanced: true, label: t`玩法积木`, values: [['books', t`背包和册子`], ['selfcheck', t`写前自查`], ['events', t`随机事件`], ['judge', t`裁判表`], ['world', t`世界动态`], ['schedule', t`日程`], ['relations', t`关系网`], ['routes', t`路线与结局`], ['creation', t`建角页`]], about: {
+  { key: 'bricks', kind: 'many', advanced: true, label: t`玩法积木`, values: [['books', t`背包和册子`], ['selfcheck', t`写前自查`], ['events', t`随机事件`], ['judge', t`裁判表`], ['world', t`世界动态`], ['schedule', t`日程`], ['relations', t`关系网`], ['routes', t`路线与结局`], ['creation', t`建角页`]], coc7Hidden: COC7_INCOMPATIBLE_BRICKS, about: {
     books: t`玩的时候能增能减的记录：物品、认识的人、任务、回忆、线索。向导按卡定一到三本，状态栏里显示成表格。`,
     selfcheck: t`模型写之前先过一遍这张卡最容易写崩的地方，比如人物说话走样、设定前后打架。玩家看不到这段，每轮多写一小段。`,
     events: t`程序每轮抽一次，抽中了就发生：路上碰到的人、日常小事、远处传来的消息。不用记数值，纯文本卡也能用。`,
@@ -128,6 +132,7 @@ function optionsSummary(options) {
     const label = value && !(group.key === 'statusTheme' && value === 'plain') ? group.values.find(([key]) => key === value)?.[1] : ''
     return label ? [group.short ? group.short(label) : label] : []
   })
+  if (options.ruleSystem === COC7) words.unshift(t`CoC7 调查`)
   return words.length ? words.join(t`、`) : t`都交给向导`
 }
 // 出三版来挑: the angle each version takes (server/forge/prompts.mjs PLAN_ANGLES).
@@ -220,7 +225,7 @@ const SOURCE_ICONS = {
  * @param deps - { api, el, toast, guard, openProviders, onCardSaved, startChatWith, makeVisualNovel(cardId, places),
  *   pickDraw(options) (web/draw-choice.js: the 画图方式 and model for the avatar), openTrial(cardId, { changed }) (试玩体检) }
  */
-export function initForge({ api, el, toast, guard, saveDownload = null, exportPack = null, openProviders, openToolPrompts = null, onCardSaved, startChatWith, makeVisualNovel, prepareArt = null, pickDraw, openTrial, onClosed }) {
+export function initForge({ api, el, toast, guard, saveDownload = null, exportPack = null, openProviders, openOriginal = null, createOpeningPage = null, openToolPrompts = null, onCardSaved, startChatWith, makeVisualNovel, prepareArt = null, pickDraw, createVoicePicker = null, createAiVoiceControl = null, previewCastVoice = null, castVoiceName = null, openTrial, openRules, onClosed, onActorsChanged = null, onCreateActor = null, getBooks = () => [], onBooksChanged = null }) {
   const $ = id => document.getElementById(id)
   const dialog = $('forge-dialog')
   const state = {
@@ -234,10 +239,23 @@ export function initForge({ api, el, toast, guard, saveDownload = null, exportPa
     notes: new Map(), // plan section → comment
     planText: '',
     idea: '',
+    originalOpening: null,
+    originalPage: null,
+    originalSearch: null,
     references: [], // the home view's files, as the server read them, for the new draft
     homeReading: '', // which of them is open
     readingRef: '', // the draft's reference open above the box
     options: { ...NO_OPTIONS }, // the home view's picks for a new draft (OPTION_GROUPS)
+    brickEdit: null, // direct inline brick editor state ({ draftId, brick, data })
+    creationPreview: null, // ephemeral trial-fill preview on the plan page (no chat created)
+    actors: [], // standalone actors (PC / NPC) available to cast in a new story
+    actorIds: [],
+    playerActorId: '',
+    actorsOpen: true,
+    castSearch: '',
+    castCollapsed: new Set(),
+    worldbookIds: [],
+    referenceBookIds: [],
     ideas: [], // 给我灵感: the batch shown
     ideasSeen: [], // titles shown so far, for 换一批 to bring new ones
     ideasBusy: false,
@@ -296,14 +314,16 @@ export function initForge({ api, el, toast, guard, saveDownload = null, exportPa
     view.toPlans = el('button', { type: 'button', class: 'btn ghost', text: t`出三版来挑`, title: t`同一段讨论先写三版提纲：贴着聊的、更大胆的、换个切入的，挑一版再写成完整方案。比直接出方案多一次很短的请求。`, onclick: () => makePlan(true) })
     view.send = el('button', { type: 'button', class: 'btn primary', text: t`继续聊`, onclick: () => send() })
     view.back = el('button', { type: 'button', class: 'btn ghost', text: t`回去接着聊`, onclick: () => setStage('discuss') })
-    view.revise = el('button', { type: 'button', class: 'btn', text: t`按意见修改方案`, onclick: () => revise() })
+    view.revise = el('button', { type: 'button', class: 'btn', text: t`让 AI 修改`, onclick: () => revise() })
     view.write = el('button', { type: 'button', class: 'btn primary', text: t`开始写这张卡`, onclick: () => startWrite() })
+    view.investigator = el('button', { type: 'button', class: 'btn small', hidden: true, onclick: () => prepareInvestigator(state.draft) })
     view.rewriteAll = el('button', { type: 'button', class: 'btn ghost', text: t`按这个方案重写`, title: t`从头再写一遍：已写的内容和你的修改会被替换`, onclick: () => startWrite(true) })
     view.toLook = el('button', { type: 'button', class: 'btn', text: t`下一步：状态栏与门面`, title: t`调状态栏和开场页。可以跳过，写完卡再回来调`, onclick: () => setStage('look') })
     view.lookBack = el('button', { type: 'button', class: 'btn ghost', text: t`回到方案`, onclick: () => setStage('plan') })
     view.toPlanBack = el('button', { type: 'button', class: 'btn ghost', text: t`回到方案`, onclick: () => setStage('plan') })
     view.saved = el('span', { class: 'forge-count' })
     view.chat = el('button', { type: 'button', class: 'btn', text: t`开始对话`, onclick: () => startChat() })
+    view.rules = el('button', { type: 'button', class: 'btn', text: t`游戏规则`, onclick: () => openRules?.(state.draft?.card?.savedCardId) })
     // Opens the window only: nothing is sent until 开始试玩 there (every run costs).
     view.trial = el('button', { type: 'button', class: 'btn', text: t`试玩体检`, onclick: () => startTrial() })
     view.vn = el('button', { type: 'button', class: 'btn', text: t`做成视觉小说`, title: t`保存这张卡，开一个新对话进入视觉小说模式：选画图方式，备齐角色名册、立绘和表情，再给方案里的地点画背景`, onclick: () => startVn() })
@@ -314,18 +334,18 @@ export function initForge({ api, el, toast, guard, saveDownload = null, exportPa
       const link = new URL(view.png.href)
       saveDownload(link.pathname + link.search, view.png.download, 'image/png')
     } })
-    view.save = el('button', { type: 'button', class: 'btn primary', text: t`保存为角色卡`, onclick: () => saveCard() })
-    view.polishFoot = el('div', { class: 'forge-foot' }, [el('div', { class: 'forge-actions' }, [view.toPlanBack, el('span', { class: 'grow' }), view.saved, view.png, view.trial, view.vn, view.chat, view.save])])
+    view.save = el('button', { type: 'button', class: 'btn primary', text: t`保存故事`, onclick: () => saveCard() })
+    view.polishFoot = el('div', { class: 'forge-foot' }, [el('div', { class: 'forge-actions' }, [view.toPlanBack, el('span', { class: 'grow' }), view.saved, view.png, view.trial, view.rules, view.vn, view.chat, view.save])])
     // 剧本: on to 打磨与头像 (with a plot or without one).
     view.toPolish = el('button', { type: 'button', class: 'btn primary', text: t`下一步：打磨与头像`, onclick: () => setStage('polish') })
     view.plotFoot = el('div', { class: 'forge-foot' }, [el('div', { class: 'forge-actions' }, [el('span', { class: 'hint', text: t`剧本可以不写：不写，这张卡照样能玩，以后也能在「修改角色卡 → 剧本」里补。` }), el('span', { class: 'grow' }), view.toPolish])])
-    view.discussFoot = el('div', { class: 'forge-foot' }, [view.composer, el('div', { class: 'forge-actions' }, [view.attach, view.pickCount, el('span', { class: 'grow' }), view.undo, view.toPlans, view.toPlan, view.send])])
+    view.discussFoot = el('div', { class: 'forge-foot' }, [view.composer, el('div', { class: 'forge-actions' }, [view.attach, view.investigator, view.pickCount, el('span', { class: 'grow' }), view.undo, view.toPlans, view.toPlan, view.send])])
     view.planFoot = el('div', { class: 'forge-foot' }, [view.planText, el('div', { class: 'forge-actions' }, [view.back, view.lookBack, view.attachPlan, el('span', { class: 'grow' }), view.rewriteAll, view.revise, view.toLook, view.write])])
     view.body = el('div', { class: 'forge-body' }, [view.main, view.sketch])
     dialog.replaceChildren(
       el('div', { class: 'forge' }, [
         el('header', { class: 'forge-head' }, [
-          el('div', { class: 'forge-titles' }, [el('h2', { text: t`创作角色卡` }), view.title]),
+          el('div', { class: 'forge-titles' }, [el('h2', { text: t`创建故事` }), view.title]),
           view.steps,
           el('div', { class: 'forge-tools' }, [view.model, view.home, close]),
         ]),
@@ -341,8 +361,8 @@ export function initForge({ api, el, toast, guard, saveDownload = null, exportPa
   }
 
   /** One of the places a card can start from, on the start page: its picture, its name and a line on what it does. */
-  function sourceTile(icon, name, about, onclick) {
-    return el('button', { type: 'button', class: 'forge-source', onclick }, [
+  function sourceTile(icon, name, about, onclick, id) {
+    return el('button', { type: 'button', id, class: 'forge-source', onclick }, [
       el('span', { class: 'forge-source-icon', 'aria-hidden': 'true', html: SOURCE_ICONS[icon] }),
       el('span', { class: 'forge-source-text' }, [el('b', { text: name }), el('span', { text: about })]),
     ])
@@ -372,6 +392,8 @@ export function initForge({ api, el, toast, guard, saveDownload = null, exportPa
     }
     if (before?.id !== draft.id) {
       state.notes = new Map()
+      state.brickEdit = null
+      state.creationPreview = null
       state.avatarDesc = null
       state.planText = ''
       view.composer.value = ''
@@ -387,7 +409,10 @@ export function initForge({ api, el, toast, guard, saveDownload = null, exportPa
     const id = state.draft.id
     state.poll = setTimeout(async () => {
       try {
-        if (state.draft?.id === id) apply(await api(`/api/forge/${id}`))
+        const before = state.draft
+        if (before?.id !== id) return
+        const latest = await api(`/api/forge/${id}`)
+        if (state.draft === before) apply(latest)
       } catch {
         schedule()
       }
@@ -397,7 +422,7 @@ export function initForge({ api, el, toast, guard, saveDownload = null, exportPa
   // ─── Rendering ────────────────────────────────────────────────────────
   function render() {
     const draft = state.draft
-    view.title.textContent = draft ? draft.title : ''
+    view.title.textContent = draft ? [draft.title, draft.originalOpening?.name, draft.originalOpening?.label].filter(Boolean).join(' · ') : ''
     renderSteps()
     renderModels()
     view.home.hidden = !draft
@@ -556,8 +581,8 @@ export function initForge({ api, el, toast, guard, saveDownload = null, exportPa
   /** What the main column shows, as a key: it is redrawn only when this changes. */
   function mainKey(draft) {
     // The job counts by which one it is, not by its progress: fillBusy keeps that current.
-    const job = draft?.job ? [draft.job.kind, draft.job.step, draft.job.startedAt] : null
-    return draft ? JSON.stringify([draft.id, draft.stage, draft.rounds.length, draft.rounds.at(-1)?.assistant?.at, job, draft.error, draft.plan ? draft.updatedAt : '', draft.planOptions.map(option => option.written).join(), state.listEdit, state.editing, state.noteFor, [...state.open].join()]) : `home:${state.list.length}:${state.list.map(d => d.updatedAt).join()}`
+    const job = draft?.job ? [draft.job.kind, draft.job.step, draft.job.startedAt, draft.job.retry?.attempt ?? 0] : null
+    return draft ? JSON.stringify([draft.id, draft.stage, draft.rounds.length, draft.rounds.at(-1)?.assistant?.at, job, draft.error, draft.plan ? draft.updatedAt : '', draft.missingBricks ?? [], draft.planOptions.map(option => option.written).join(), state.listEdit, state.editing, state.noteFor, [...state.open].join()]) : `home:${state.list.length}:${state.list.map(d => d.updatedAt).join()}`
   }
 
   function renderMain() {
@@ -583,6 +608,295 @@ export function initForge({ api, el, toast, guard, saveDownload = null, exportPa
       else view.main.replaceChildren(threadView(draft))
     }, draft?.stage === 'discuss')
     if (first) view.main.scrollTop = draft && draft.stage !== 'discuss' ? 0 : view.main.scrollHeight
+  }
+
+  function castSummary(playerActorId, actorIds) {
+    const names = []
+    const pc = playerActorId ? state.actors.find(a => a.id === playerActorId) : null
+    if (pc) names.push(t`主角：${pc.name}`)
+    const npcs = (actorIds ?? []).map(id => state.actors.find(a => a.id === id)).filter(Boolean)
+    if (npcs.length) names.push(t`同伴：${npcs.map(a => a.name).join(t`、`)}`)
+    return names.length ? names.join(' · ') : t`未选人物卡（由 AI 创作）`
+  }
+
+  function worldbooksSummary({ worldbookIds, referenceBookIds }) {
+    const books = getBooks?.() ?? []
+    const names = ids => (ids ?? []).map(id => books.find(book => book.id === id)?.name).filter(Boolean).join(t`、`)
+    const mounted = names(worldbookIds)
+    const reference = names(referenceBookIds)
+    return [mounted ? t`随故事挂载：${mounted}` : '', reference ? t`仅供创作参考：${reference}` : ''].filter(Boolean).join(' · ')
+  }
+
+  function worldbooksPanel({ worldbookIds, referenceBookIds }, onApply, { disabled = false, onCancel = null, onStartBook = null } = {}) {
+    const mountedIds = new Set(worldbookIds ?? [])
+    const referenceIds = new Set(referenceBookIds ?? [])
+    const books = (getBooks?.() ?? []).filter(book => book.entries > 0 || mountedIds.has(book.id) || referenceIds.has(book.id))
+    const rows = books.map(book => {
+      const checked = mountedIds.has(book.id) || referenceIds.has(book.id)
+      const input = el('input', { type: 'checkbox', checked, disabled })
+      const mode = el('select', { 'aria-label': t`${book.name}的使用方式`, disabled: disabled || !checked, hidden: !checked }, [
+        el('option', { value: 'mount', text: t`随故事挂载` }),
+        el('option', { value: 'reference', text: t`仅供创作参考` }),
+      ])
+      mode.value = referenceIds.has(book.id) && !mountedIds.has(book.id) ? 'reference' : 'mount'
+      input.addEventListener('change', () => {
+        if (input.checked && rows.filter(row => row.input.checked).length > 12) {
+          input.checked = false
+          toast(t`最多选 12 本世界书`)
+          return
+        }
+        mode.hidden = mode.disabled = !input.checked
+        if (startBook) startBook.hidden = rows.filter(row => row.input.checked).length !== 1
+      })
+      return { id: book.id, input, mode, node: el('div', { class: 'forge-attach-row' }, [
+        el('label', { class: 'check-row', title: book.description || book.name }, [input, el('span', { text: book.name })]),
+        mode,
+      ]) }
+    })
+    const applyPick = guard(async () => {
+      confirmPick.disabled = true
+      for (const row of rows) { row.input.disabled = true; row.mode.disabled = true }
+      try {
+        await onApply({
+          worldbookIds: rows.filter(row => row.input.checked && row.mode.value === 'mount').map(row => row.id),
+          referenceBookIds: rows.filter(row => row.input.checked && row.mode.value === 'reference').map(row => row.id),
+        })
+      } finally {
+        confirmPick.disabled = disabled
+        for (const row of rows) { row.input.disabled = disabled; row.mode.disabled = disabled || !row.input.checked }
+      }
+    })
+    const confirmPick = el('button', { type: 'button', class: 'btn small primary', disabled, text: t`确定`, onclick: () => applyPick() })
+    const startBook = onStartBook ? el('button', {
+      type: 'button', class: 'btn small', hidden: rows.filter(row => row.input.checked).length !== 1,
+      text: t`照这本书制卡`, title: t`将选中的一本世界书作为原本，按所选详略把条目写进新卡`,
+      onclick: () => { const chosen = rows.find(row => row.input.checked); if (chosen) onStartBook(chosen.id) },
+    }) : null
+    return el('div', { class: 'forge-cast' }, [
+      books.length ? el('p', { class: 'hint', text: t`所选世界书都会供向导参考。随故事挂载的书也会在新对话中生效。` })
+        : el('p', { class: 'hint', text: t`应用里还没有世界书。可以先在「世界书 → 从小说抽取」里做一本，或者导入一本。` }),
+      ...rows.map(row => row.node),
+      el('div', { class: 'forge-attach-row' }, [confirmPick, startBook,
+        onCancel ? el('button', { type: 'button', class: 'btn ghost small', text: t`取消`, onclick: onCancel }) : null]),
+    ])
+  }
+
+  function matchesActorQuery(actor, query) {
+    if (!query) return true
+    const fields = [actor?.name, ...(Array.isArray(actor?.aliases) ? actor.aliases : [])]
+    return fields.some(value => String(value ?? '').toLowerCase().includes(query))
+  }
+
+  function bucketActorsByGroup(list) {
+    const buckets = new Map()
+    for (const actor of list) {
+      const raw = String(actor?.group ?? '').trim()
+      const key = raw || '__ungrouped__'
+      if (!buckets.has(key)) buckets.set(key, [])
+      buckets.get(key).push(actor)
+    }
+    return [...buckets.entries()]
+      .sort(([aKey], [bKey]) => {
+        if (aKey === '__ungrouped__') return 1
+        if (bKey === '__ungrouped__') return -1
+        return aKey.localeCompare(bKey, 'zh-Hans-CN')
+      })
+      .map(([key, items]) => ({
+        key,
+        label: key === '__ungrouped__' ? t`未分组` : key,
+        items,
+      }))
+  }
+
+  function castPanel(playerActorId, actorIds, onChange, { disabled = false } = {}) {
+    const pcs = state.actors.filter(a => a.kind === 'pc')
+    const npcs = state.actors.filter(a => a.kind !== 'pc')
+    const pickedNpcs = new Set(actorIds ?? [])
+    const nameCounts = new Map()
+    for (const a of state.actors) {
+      const k = String(a?.name ?? '')
+      nameCounts.set(k, (nameCounts.get(k) || 0) + 1)
+    }
+    const createForCast = kind => {
+      if (!onCreateActor || disabled) return
+      onCreateActor(kind, async saved => {
+        if (!saved?.id) return
+        const res = await api('/api/actors').catch(() => null)
+        if (Array.isArray(res?.actors)) state.actors = res.actors
+        else if (!state.actors.some(a => a.id === saved.id)) state.actors = [...state.actors, saved]
+        if (saved.kind === 'pc') onChange({ playerActorId: saved.id, actorIds: [...pickedNpcs] })
+        else {
+          const next = new Set(pickedNpcs)
+          next.add(saved.id)
+          onChange({ playerActorId, actorIds: [...next] })
+        }
+      })
+    }
+
+    const bodyEl = el('div', { class: 'forge-cast-body' })
+    const clearBtn = el('button', {
+      type: 'button',
+      class: 'btn ghost small forge-cast-clear',
+      text: t`清空筛选`,
+      hidden: !state.castSearch,
+      onclick: () => {
+        state.castSearch = ''
+        searchInput.value = ''
+        clearBtn.hidden = true
+        renderCastBody()
+        searchInput.focus()
+      },
+    })
+    const searchInput = el('input', {
+      type: 'search',
+      class: 'forge-cast-search',
+      value: state.castSearch,
+      placeholder: t`按名字或别名筛选人物卡`,
+      'aria-label': t`按名字或别名筛选人物卡`,
+      disabled,
+    })
+    searchInput.addEventListener('input', () => {
+      state.castSearch = searchInput.value
+      clearBtn.hidden = !state.castSearch
+      renderCastBody()
+    })
+
+    const renderActorChip = (actor, { isSelected, onToggle }) => {
+      const groupName = String(actor.group ?? '').trim()
+      const duplicateName = (nameCounts.get(String(actor.name ?? '')) || 0) > 1
+      const disambiguator = duplicateName
+        ? (actor.aliases?.[0] || actor.summary || groupName || actor.id.slice(-4))
+        : ''
+      const titleParts = [groupName ? `[${groupName}]` : `[${t`未分组`}]`, actor.name, actor.summary || actor.identity].filter(Boolean)
+      return el('button', {
+        type: 'button',
+        class: `chip${isSelected ? ' on' : ''}`,
+        disabled,
+        'data-actor-id': actor.id,
+        'data-actor-group': groupName,
+        title: `${titleParts.join(' · ')} (${actor.id})`,
+        onclick: () => onToggle(actor),
+      }, [
+        el('span', { text: actor.name }),
+        disambiguator ? el('span', { class: 'forge-cast-chip-meta', text: disambiguator }) : null,
+      ].filter(Boolean))
+    }
+
+    const renderGroupSections = (prefix, list, { query, isSelected, onToggle }) => {
+      const buckets = bucketActorsByGroup(list)
+      return buckets.map(bucket => {
+        const collapseKey = `${prefix}:${bucket.key}`
+        const collapsed = !query && state.castCollapsed.has(collapseKey)
+        const selectedInBucket = bucket.items.filter(isSelected).length
+        return el('div', {
+          class: `forge-cast-subgroup${collapsed ? ' collapsed' : ''}`,
+          'data-group-key': collapseKey,
+        }, [
+          el('button', {
+            type: 'button',
+            class: 'forge-cast-subgroup-head',
+            'aria-expanded': String(!collapsed),
+            onclick: () => {
+              if (state.castCollapsed.has(collapseKey)) state.castCollapsed.delete(collapseKey)
+              else state.castCollapsed.add(collapseKey)
+              renderCastBody()
+            },
+          }, [
+            el('span', { class: 'forge-cast-subgroup-caret', 'aria-hidden': 'true', text: collapsed ? '▸' : '▾' }),
+            el('span', { class: 'forge-cast-subgroup-title', text: bucket.label }),
+            el('span', { class: 'forge-cast-subgroup-count', text: selectedInBucket ? t`已选 ${selectedInBucket}/${bucket.items.length}` : String(bucket.items.length) }),
+          ]),
+          collapsed
+            ? null
+            : el('div', { class: 'forge-cast-picks' }, bucket.items.map(actor => renderActorChip(actor, {
+              isSelected: isSelected(actor),
+              onToggle,
+            }))),
+        ].filter(Boolean))
+      })
+    }
+
+    const renderCastBody = () => {
+      const q = state.castSearch.trim().toLowerCase()
+      const filteredPcs = pcs.filter(actor => matchesActorQuery(actor, q))
+      const filteredNpcs = npcs.filter(actor => matchesActorQuery(actor, q))
+      const visibleIds = new Set([...filteredPcs, ...filteredNpcs].map(a => a.id))
+      const hiddenSelectedCount = (playerActorId && !visibleIds.has(playerActorId) ? 1 : 0)
+        + [...pickedNpcs].filter(id => !visibleIds.has(id)).length
+      const modeHint = playerActorId || pickedNpcs.size
+        ? t`已选人物卡将保留原人物卡 ID 带入本剧；未点选但剧情需要的新角色仍由 AI 补充。`
+        : t`未选任何人物卡：由 AI 按想法创作全部角色。`
+
+      bodyEl.replaceChildren(
+        ...[
+          el('div', { class: 'forge-cast-group' }, [
+            el('div', { class: 'forge-cast-head' }, [
+              el('span', { class: 'forge-cast-label', text: t`我扮演谁（主角 PC）` }),
+              !disabled && onCreateActor ? el('button', {
+                type: 'button',
+                class: 'btn ghost small',
+                text: t`+ 新建主角卡`,
+                onclick: () => createForCast('pc'),
+              }) : null,
+            ].filter(Boolean)),
+            el('div', { class: 'forge-cast-picks' }, [
+              el('button', {
+                type: 'button',
+                class: `chip${!playerActorId ? ' on' : ''}`,
+                disabled,
+                text: t`默认身份（随故事设定）`,
+                title: t`不使用独立主角卡，按你在设定里选定的身份/性别开场`,
+                onclick: () => onChange({ playerActorId: '', actorIds: [...pickedNpcs] }),
+              }),
+            ]),
+            ...(!pcs.length
+              ? [el('p', { class: 'hint', text: t`人物库里还没有「玩家主角 (PC)」卡：可直接点右上方新建主角卡，或在左侧「人物」页把现有人物切换为 PC。` })]
+              : filteredPcs.length
+                ? renderGroupSections('pc', filteredPcs, {
+                  query: q,
+                  isSelected: actor => playerActorId === actor.id,
+                  onToggle: actor => onChange({ playerActorId: playerActorId === actor.id ? '' : actor.id, actorIds: [...pickedNpcs] }),
+                })
+                : [el('p', { class: 'hint', text: t`当前筛选下没有匹配的主角卡。` })]),
+          ]),
+          el('div', { class: 'forge-cast-group' }, [
+            el('div', { class: 'forge-cast-head' }, [
+              el('span', { class: 'forge-cast-label', text: t`同场 NPC / 同伴` }),
+              !disabled && onCreateActor ? el('button', {
+                type: 'button',
+                class: 'btn ghost small',
+                text: t`+ 新建 NPC`,
+                onclick: () => createForCast('npc'),
+              }) : null,
+            ].filter(Boolean)),
+            ...(!npcs.length
+              ? [el('p', { class: 'hint', text: t`暂无独立 NPC 人物卡：可直接点右上方新建，或直接交由 AI 创作。` })]
+              : filteredNpcs.length
+                ? renderGroupSections('npc', filteredNpcs, {
+                  query: q,
+                  isSelected: actor => pickedNpcs.has(actor.id),
+                  onToggle: actor => {
+                    const next = new Set(pickedNpcs)
+                    if (next.has(actor.id)) next.delete(actor.id)
+                    else next.add(actor.id)
+                    onChange({ playerActorId, actorIds: [...next] })
+                  },
+                })
+                : [el('p', { class: 'hint', text: t`当前筛选下没有匹配的同伴人物卡。` })]),
+          ]),
+          hiddenSelectedCount
+            ? el('p', { class: 'hint forge-cast-hidden-note', text: t`已有 ${hiddenSelectedCount} 位已选人物卡因当前筛选暂未显示，其 ID 选择已保留（清空筛选可查看）。` })
+            : null,
+          el('p', { class: 'hint', text: modeHint }),
+        ].filter(Boolean),
+      )
+    }
+
+    renderCastBody()
+    return el('div', { class: 'forge-cast' }, [
+      el('div', { class: 'forge-cast-toolbar' }, [searchInput, clearBtn]),
+      bodyEl,
+    ])
   }
 
   // ─── Home ─────────────────────────────────────────────────────────────
@@ -626,23 +940,28 @@ export function initForge({ api, el, toast, guard, saveDownload = null, exportPa
   }
 
   /** A draft begun from a book: the novel that was read ('novel'), or a worldbook kept here ({ bookId }). */
-  const startFrom = guard(async source => {
-    const draft = await api('/api/forge', { method: 'POST', body: { text: state.idea.trim(), model: state.homeModel, options: state.options, references: state.references, source } })
+  const startFrom = guard(async (source, books = state) => {
+    const draft = await api('/api/forge', { method: 'POST', body: { text: state.idea.trim(), model: state.homeModel, options: state.options, references: state.references, actorIds: state.actorIds, playerActorId: state.playerActorId, worldbookIds: books.worldbookIds, referenceBookIds: books.referenceBookIds, source } })
     state.idea = ''
     state.ideas = []
     state.references = []
+    state.actorIds = []
+    state.playerActorId = ''
+    state.worldbookIds = []
+    state.referenceBookIds = []
     state.homeReading = ''
     state.novelOpen = false
     state.bookPick = null
+    clearOriginalOpening()
     state.cross = null
     clearTimeout(state.novelPoll)
     apply(draft)
   })
 
-  const openBookPick = guard(async () => {
-    state.bookPick = state.bookPick ? null : { books: (await api('/api/worldbooks')).filter(book => book.entries > 0), id: '' }
+  function toggleBookPick() {
+    state.bookPick = !state.bookPick
     redrawHome()
-  })
+  }
 
   function novelHome() {
     const novel = state.novel?.novel
@@ -906,17 +1225,47 @@ export function initForge({ api, el, toast, guard, saveDownload = null, exportPa
     ])
   }
 
+  function clearOriginalOpening() {
+    const previous = state.originalOpening
+    state.originalOpening = null
+    state.originalSearch = null
+    if (previous) void api('/api/original-books/' + encodeURIComponent(previous.bookId) + '/opening/cancel',
+      { method: 'POST', body: { previewId: previous.previewId } }).catch(() => {})
+  }
+
+  function closeOriginalPage(search) {
+    if (search) state.originalSearch = search
+    state.originalPage?.dispose()
+    state.originalPage = null
+    redrawHome()
+    $('original-opening-open')?.focus()
+  }
+
+  function openOriginalPage() {
+    state.originalPage = createOpeningPage({
+      bookId: state.originalSearch?.bookId ?? state.originalOpening?.bookId,
+      query: state.originalSearch?.query ?? state.originalOpening?.query ?? state.idea.slice(0, 500),
+      onBack: closeOriginalPage,
+      onUse: opening => {
+        clearOriginalOpening()
+        state.originalOpening = opening
+        closeOriginalPage()
+      },
+    })
+    redrawHome()
+    view.main.scrollTop = 0
+    state.originalPage.node.querySelector('button')?.focus()
+  }
+
   function homeView() {
+    if (state.originalPage) return state.originalPage.node
     if (state.novelOpen) return novelHome()
     if (state.cross) return crossHome()
-    const pick = state.bookPick
-    const bookRow = pick ? el('div', { class: 'forge-attach-row' }, pick.books.length ? [
-      el('select', { 'aria-label': t`选一本世界书`, onchange: event => (pick.id = event.target.value) }, [
-        el('option', { value: '', text: t`选一本世界书…` }),
-        ...pick.books.map(book => el('option', { value: book.id, text: t`${book.name}（${book.entries} 条）`, selected: pick.id === book.id })),
-      ]),
-      el('button', { type: 'button', class: 'btn small', text: t`照这本世界书开始聊`, onclick: () => (pick.id ? startFrom({ bookId: pick.id }) : toast(t`先选一本世界书`)) }),
-    ] : [el('span', { class: 'hint', text: t`应用里还没有世界书。可以先在「世界书 → 从小说抽取」里做一本，或者导入一本。` })]) : null
+    const bookRow = state.bookPick ? worldbooksPanel(state, selection => {
+      Object.assign(state, selection)
+      toggleBookPick()
+    }, { onCancel: toggleBookPick, onStartBook: state.originalOpening ? null : id => startFrom({ bookId: id }, { worldbookIds: [], referenceBookIds: [] }) }) : null
+    const pickedBooks = worldbooksSummary(state)
     const idea = el('textarea', {
       class: 'forge-idea',
       rows: 3,
@@ -952,7 +1301,7 @@ export function initForge({ api, el, toast, guard, saveDownload = null, exportPa
       state.options = next
       if (exampleKind(next) !== kindBefore) state.examples = null
       redrawHome()
-    })
+    }, { hasPlayerActor: Boolean(state.playerActorId) })
     const ideas = state.ideas.length
       ? state.ideas.map(item => el('button', { type: 'button', class: 'forge-idea-card', onclick: () => fill(t`${item.title}：${item.pitch}`) }, [
           el('b', { text: item.title }),
@@ -967,10 +1316,19 @@ export function initForge({ api, el, toast, guard, saveDownload = null, exportPa
           } }),
         ]
     return el('div', { class: 'forge-home' }, [
-      el('h3', { class: 'forge-hero', text: t`想要一张什么样的卡？` }),
+      el('h3', { class: 'forge-hero', text: t`想要一个什么样的故事？` }),
       el('p', { class: 'forge-lead', text: t`一句话就够。说不清楚也没关系：向导会一轮轮给你几个具体的选择，每个选项都附一句试读，凭感觉挑，慢慢就聊清楚了。` }),
+      el('details', { class: 'forge-kind', open: state.actorsOpen !== false || Boolean(state.playerActorId || state.actorIds.length), ontoggle: event => (state.actorsOpen = event.target.open) }, [
+        el('summary', {}, [el('span', { text: t`带入已有人物卡（主角 PC 与同伴 NPC）` }), el('span', { class: 'hint', text: castSummary(state.playerActorId, state.actorIds) })]),
+        castPanel(state.playerActorId, state.actorIds, ({ playerActorId, actorIds }) => {
+          state.playerActorId = playerActorId
+          state.actorIds = actorIds
+          state.options = settlePicks(state.options, state.options, { hasPlayerActor: Boolean(playerActorId) })
+          redrawHome()
+        }),
+      ]),
       el('details', { class: 'forge-kind', open: state.optionsOpen !== false, ontoggle: event => (state.optionsOpen = event.target.open) }, [
-        el('summary', {}, [el('span', { text: t`卡的设定` }), el('span', { class: 'hint', text: optionsSummary(state.options) })]),
+        el('summary', {}, [el('span', { text: t`故事设定` }), el('span', { class: 'hint', text: optionsSummary(state.options) })]),
         kinds,
       ]),
       idea,
@@ -985,11 +1343,23 @@ export function initForge({ api, el, toast, guard, saveDownload = null, exportPa
         el('div', { class: 'forge-source-grid' }, [
           sourceTile('file', t`附文件`, t`设定、大纲、别人的卡，向导照着聊、照着写（只读前 6 万字；别人的卡默认只学结构）`, () => view.file.click()),
           sourceTile('novel', t`从小说开始`, t`整本小说读完再做卡，最多 1000 万字`, () => openNovel()),
-          sourceTile('book', t`用已有的世界书`, t`照应用里存着的一本世界书做卡，条目跟着这张卡`, () => openBookPick()),
+          sourceTile('book', t`用已有的世界书`, t`选择创作时参考的世界书，以及新故事默认挂载的世界书`, toggleBookPick),
           sourceTile('cross', t`穿书`, t`选几本读过的小说，在它们的世界之间穿越`, () => openCross()),
-        ]),
+          createOpeningPage ? sourceTile('book', state.originalOpening ? t`更换原作起点` : t`从原作图谱开局`, t`选择原作里的身份和事件时点`, openOriginalPage, 'original-opening-open') : null,
+          openOriginal ? sourceTile('novel', t`导入原作`, t`导入或查看用于关系图谱的原文`, () => openOriginal(() => dialog.close()), 'original-open') : null,
+        ].filter(Boolean)),
       ]),
+      state.originalOpening ? el('div', { class: 'forge-original-opening', 'data-forge-original-opening': '' }, [
+        el('span', { text: [state.originalOpening.name, state.originalOpening.label, state.originalOpening.player].join(' · ') }),
+        el('button', { type: 'button', class: 'btn ghost small', text: t`移除原作起点`, onclick: () => {
+          clearOriginalOpening()
+          redrawHome()
+        } }),
+      ]) : null,
       bookRow,
+      pickedBooks ? el('p', { class: 'hint', text: pickedBooks }) : null,
+      state.originalOpening && (pickedBooks || bookRow)
+        ? el('p', { class: 'hint', text: t`原作模式按已发布图谱的可见范围使用普通世界书条目。` }) : null,
       el('div', { class: 'forge-ideas-head' }, [
         el('span', { class: 'hint', text: state.ideas.length ? t`点一个填进上面，可以再改` : t`没想好？` }),
         el('span', { class: 'row' }, [
@@ -998,7 +1368,7 @@ export function initForge({ api, el, toast, guard, saveDownload = null, exportPa
         ]),
       ]),
       el('div', { class: `forge-ideas${state.ideas.length ? ' cards' : ''}` }, ideas),
-      el('div', { class: 'forge-start' }, [el('span', { class: 'hint', text: t`右上角可以换模型。写卡要动脑筋，强一点的模型效果更好。` }), el('button', { type: 'button', class: 'btn primary', text: t`开始聊`, onclick: () => start() })]),
+      el('div', { class: 'forge-start' }, [el('span', { class: 'hint', text: t`右上角可以换模型。写卡要动脑筋，强一点的模型效果更好。` }), el('button', { type: 'button', class: 'btn primary', disabled: Boolean(state.bookPick), text: t`开始聊`, onclick: () => start() })]),
       drafts.length ? el('h4', { class: 'forge-h', text: t`继续创作` }) : null,
       drafts.length ? el('ul', { class: 'forge-drafts' }, drafts) : null,
     ])
@@ -1046,14 +1416,17 @@ export function initForge({ api, el, toast, guard, saveDownload = null, exportPa
   // The job's progress (the reply as it streams in, the plan's length so far)
   // changes on every poll. It is filled into this block in place: rebuilding the
   // page for it replayed every bubble's fade-in, so the page flickered.
+  const isFillJob = job => Boolean(job && (job.kind === 'fill-bricks' || job.step === 'fill-bricks'))
+
   function busyBlock(draft) {
     const stop = el('button', { type: 'button', class: 'btn ghost small', text: t`停下`, onclick: () => stopJob() })
-    const voice = draft.job.kind === 'plan' ? null : el('div', { class: 'forge-voice' })
+    const planLike = draft.job.kind === 'plan' || draft.job.kind === 'fill-bricks'
+    const voice = planLike ? null : el('div', { class: 'forge-voice' })
     const label = document.createTextNode('')
     const working = el('p', { class: 'forge-working' }, [el('span', { class: 'dots' }), label])
     // A moving bar and the time it has taken: a plan's bar follows what is written of it, talk just moves.
     const fill = el('i')
-    const bar = el('div', { class: `forge-progress${draft.job.kind === 'plan' ? '' : ' unknown'}` }, fill)
+    const bar = el('div', { class: `forge-progress${planLike ? '' : ' unknown'}` }, fill)
     const clock = el('span', { class: 'forge-clock' })
     state.busy = { voice, working, label, fill, clock, startedAt: draft.job.startedAt }
     fillBusy(draft.job)
@@ -1063,11 +1436,17 @@ export function initForge({ api, el, toast, guard, saveDownload = null, exportPa
   function fillBusy(job) {
     const { voice, label, fill, clock } = state.busy
     if (clock) clock.textContent = elapsed(job.startedAt)
-    if (fill && job.kind === 'plan') fill.style.width = `${Math.round(Math.min(95, 4 + (job.chars ?? 0) / 80))}%`
+    const retryNote = job.retry ? t`（遇到限流，第 ${job.retry.attempt}/${job.retry.of} 次等待重试…）` : ''
+    if (fill && (job.kind === 'plan' || job.kind === 'fill-bricks')) fill.style.width = `${Math.round(Math.min(95, 4 + (job.chars ?? 0) / 80))}%`
+    if (isFillJob(job)) {
+      const text = t`正在定向补全缺失的玩法积木${job.chars ? t`（已写 ${job.chars} 字）` : ''}…` + retryNote
+      if (label.data !== text) label.data = text
+      return
+    }
     if (job.kind === 'plan') {
-      const text = job.more
+      const text = (job.more
         ? t`写到了模型单次输出的上限，正在从断开的地方接着写（第 ${job.more} 次${job.chars ? t`，已写 ${job.chars} 字` : ''}）。可以关掉窗口，回来再看。`
-        : t`正在把聊过的内容写成创作方案${job.chars ? t`（已写 ${job.chars} 字）` : ''}，通常要一两分钟。可以关掉窗口，回来再看。`
+        : t`正在把聊过的内容写成创作方案${job.chars ? t`（已写 ${job.chars} 字）` : ''}，通常要一两分钟。可以关掉窗口，回来再看。`) + retryNote
       if (label.data !== text) label.data = text
       return
     }
@@ -1077,7 +1456,7 @@ export function initForge({ api, el, toast, guard, saveDownload = null, exportPa
       voice.replaceChildren(...paragraphs.map(p => el('p', { text: p })))
       voice.dataset.shown = shown
     }
-    const text = paragraphs.length ? t`在想接下来问什么…` : t`向导在想…`
+    const text = (paragraphs.length ? t`在想接下来问什么…` : t`向导在想…`) + retryNote
     if (label.data !== text) label.data = text
   }
 
@@ -1088,7 +1467,7 @@ export function initForge({ api, el, toast, guard, saveDownload = null, exportPa
   }
 
   function errorBlock(error) {
-    return el('div', { class: 'forge-error' }, [
+    return el('div', { class: 'forge-error', ...(error.quotaExhausted ? { 'data-quota-exhausted': '1' } : {}) }, [
       el('p', { text: error.message }),
       el('div', { class: 'row' }, [el('button', { type: 'button', class: 'btn small', text: t`重试`, onclick: () => retry() })]),
       otherModel(error),
@@ -1216,6 +1595,8 @@ export function initForge({ api, el, toast, guard, saveDownload = null, exportPa
     view.send.disabled = busy || waiting || (!picks && !view.composer.value.trim())
     view.toPlan.disabled = view.toPlans.disabled = busy || !draft.rounds.some(r => r.assistant)
     view.attach.disabled = view.attachPlan.disabled = busy
+    view.investigator.hidden = draft.options.ruleSystem !== COC7
+    view.investigator.textContent = draft.coc7Start ? t`编辑调查员` : t`创建调查员`
     view.toPlan.classList.toggle('ready', draft.brief.readiness >= 75)
     view.undo.hidden = draft.rounds.length < 2
     view.undo.disabled = busy
@@ -1228,6 +1609,7 @@ export function initForge({ api, el, toast, guard, saveDownload = null, exportPa
     // 定方案 → 状态栏与门面 → 动笔: once written, the main button goes back to the card; writing again is the quiet one.
     // Before the first writing, the plan's main button is the next step; writing straight away stays beside it.
     const card = draft.card
+    const missingNames = (draft.missingBricks ?? []).map(brickLabel).join(t`、`)
     const looking = draft.stage === 'look'
     const onward = !looking && !card
     view.planText.hidden = looking
@@ -1239,16 +1621,24 @@ export function initForge({ api, el, toast, guard, saveDownload = null, exportPa
     view.toLook.classList.toggle('primary', onward && !notes)
     view.write.textContent = card?.writtenAt ? t`回到打磨` : card ? t`接着写` : onward ? t`直接开始写` : t`开始写这张卡`
     view.write.disabled = busy || Boolean(notes) || !draft.plan
-    view.write.title = notes ? t`先按意见改好方案，再动笔` : onward ? t`跳过状态栏与门面，现在就写。写完也可以回来调` : ''
+    view.write.title = notes ? t`先点「让 AI 修改」处理意见，再动笔` : missingNames ? t`以下玩法积木还缺内容：${missingNames}` : onward ? t`跳过状态栏与门面，现在就写。写完也可以回来调` : ''
     view.write.classList.toggle('primary', !notes && !onward)
     view.rewriteAll.hidden = !card || looking
     view.rewriteAll.disabled = busy
     // 打磨: save, then talk to it or take the PNG.
     const savedId = card?.savedCardId
-    view.save.textContent = savedId ? t`更新这张卡` : t`保存为角色卡`
-    view.save.disabled = busy
-    view.chat.hidden = !savedId
+    view.save.textContent = savedId ? t`更新这个故事` : t`保存故事`
+    view.save.disabled = busy || state.saving
+    view.save.title = missingNames ? t`以下玩法积木还缺内容：${missingNames}` : ''
+    view.chat.hidden = !savedId && draft.options.ruleSystem !== COC7
+    view.chat.disabled = busy || state.saving
+    view.chat.textContent = draft.options.ruleSystem === COC7
+      ? savedId && !card.changedSinceSave ? t`开始调查` : t`保存并开始调查`
+      : t`开始对话`
+    view.rules.hidden = !savedId || !openRules
+    view.rules.disabled = busy
     view.vn.hidden = !makeVisualNovel
+    view.vn.disabled = busy || state.saving
     // The phone app's WebView saves no download: the link is left out there, as in 修改角色卡.
     view.png.hidden = !savedId || (document.documentElement.dataset.edition === 'android' && !saveDownload)
     if (savedId) {
@@ -1276,7 +1666,7 @@ export function initForge({ api, el, toast, guard, saveDownload = null, exportPa
     }
     const brief = draft.brief
     // Only when the sketch changed: a rebuild replays every item's fade-in, and polls come every second.
-    const key = JSON.stringify([draft.id, brief, draft.options, draft.greetingCount, Boolean(draft.job), state.sketchOptionsOpen])
+    const key = JSON.stringify([draft.id, brief, draft.options, draft.playerActorId, draft.actorIds, state.actors.length, draft.greetingCount, Boolean(draft.job), state.sketchOptionsOpen, state.sketchCastOpen])
     if (!force && key === state.sketchShown) return
     // Do not pull an item out from under the user while they are editing it.
     if (view.sketch.contains(document.activeElement) && document.activeElement.matches('textarea, input')) return
@@ -1315,8 +1705,16 @@ export function initForge({ api, el, toast, guard, saveDownload = null, exportPa
     const busy = Boolean(draft.job)
     const options = { ...NO_OPTIONS, ...draft.options }
     const picks = el('details', { class: 'sketch-picks', open: state.sketchOptionsOpen === true, ontoggle: event => (state.sketchOptionsOpen = event.target.open) }, [
-      el('summary', {}, [el('span', { class: 'sketch-label', text: t`卡的设定` }), el('span', { class: 'hint', text: optionsSummary(options) })]),
-      optionsPanel(options, next => saveOptions({ options: next }), { compact: true, disabled: busy }),
+      el('summary', {}, [el('span', { class: 'sketch-label', text: t`故事设定` }), el('span', { class: 'hint', text: optionsSummary(options) })]),
+      optionsPanel(options, next => saveOptions({ options: next }), { compact: true, disabled: busy, hasPlayerActor: Boolean(draft.playerActorId) }),
+    ])
+    const cast = el('details', { class: 'sketch-picks', open: state.sketchCastOpen === true, ontoggle: event => (state.sketchCastOpen = event.target.open) }, [
+      el('summary', {}, [el('span', { class: 'sketch-label', text: t`登场人物` }), el('span', { class: 'hint', text: castSummary(draft.playerActorId, draft.actorIds) })]),
+      castPanel(draft.playerActorId, draft.actorIds, ({ playerActorId, actorIds }) => saveOptions({ playerActorId, actorIds }), { disabled: busy }),
+    ])
+    const books = el('details', { class: 'sketch-picks', open: state.sketchBooksOpen === true, ontoggle: event => (state.sketchBooksOpen = event.target.open) }, [
+      el('summary', {}, [el('span', { class: 'sketch-label', text: t`依托世界书` }), el('span', { class: 'hint', text: worldbooksSummary(draft) || t`不选` })]),
+      worldbooksPanel(draft, selection => saveOptions(selection), { disabled: busy }),
     ])
     const count = el('select', { disabled: busy, 'aria-label': t`开场白几个` }, [
       el('option', { value: '0', text: t`向导定（一般 2 个）` }),
@@ -1326,6 +1724,8 @@ export function initForge({ api, el, toast, guard, saveDownload = null, exportPa
     count.addEventListener('change', () => saveOptions({ greetingCount: Number(count.value) }))
     return el('div', { class: 'sketch-opts' }, [
       picks,
+      cast,
+      books,
       el('label', {}, [el('span', { class: 'sketch-label', text: t`开场白` }), count]),
     ])
   }
@@ -1529,22 +1929,28 @@ export function initForge({ api, el, toast, guard, saveDownload = null, exportPa
    * The picks as rows of buttons, one row per group (OPTION_GROUPS); `onChange(next)` gets
    * them all with the one changed. The status bar's look shows only with the styled bar.
    */
-  function optionsPanel(options, onChange, { compact = false, disabled = false } = {}) {
-    const row = group => {
-      const value = options[group.key]
+  function optionsPanel(options, onChange, { compact = false, disabled = false, hasPlayerActor = false } = {}) {
+    const coc7 = options.ruleSystem === COC7
+    const choices = (group, cards = false, tiles = false) => {
+      const value = options[group.key] ?? group.defaultValue
       const on = key => (group.kind === 'many' ? value.includes(key) : value === key)
       const pick = key => {
+        if (group === RULE_SYSTEM_PICK && on(key)) return
         const next = group.kind === 'many' ? (on(key) ? value.filter(v => v !== key) : [...value, key]) : key
-        onChange(settlePicks({ ...options, [group.key]: next }, options))
+        onChange(settlePicks({ ...options, [group.key]: next }, options, { hasPlayerActor }))
       }
-      // Bricks say what they do where there is room: each is a choice that costs something. Themes show themselves.
-      const cards = group.about && !compact
-      const tiles = group.tiles && !compact
-      const buttons = group.values.map(([key, label]) => {
+      const values = coc7 && group.coc7Hidden ? group.values.filter(([key]) => !group.coc7Hidden.includes(key)) : group.values
+      const buttons = values.map(([key, label]) => {
+        const lockedByPc = hasPlayerActor && ((group.key === 'userGender') || (group.key === 'bricks' && key === 'creation'))
         const button = el('button', {
-          type: 'button', class: cards ? 'forge-brick' : tiles ? 'forge-theme' : null, text: cards || tiles ? null : label, disabled, 'aria-pressed': String(on(key)),
-          title: tiles ? THEME_NOTES()[key] ?? null : null, onclick: () => pick(key),
-        }, cards ? [el('b', { text: label }), el('span', { text: group.about[key] })] : tiles ? themeTile(key, label) : [])
+          type: 'button',
+          class: cards ? 'forge-brick' : tiles ? 'forge-theme' : null,
+          text: cards || tiles ? null : label,
+          disabled: disabled || lockedByPc,
+          title: lockedByPc ? t`已带入独立主角卡，由主角卡设定接管` : tiles ? THEME_NOTES()[key] ?? null : null,
+          'aria-pressed': String(!lockedByPc && on(key)),
+          onclick: () => pick(key),
+        }, cards ? [el('b', { text: label }), el('span', { text: lockedByPc ? t`已选定独立主角卡，跳过开局捏人问卷。` : group.about[key] })] : tiles ? themeTile(key, label) : [])
         if (!tiles) return button
         // Each seen large (and the others from there), so the list itself can stay small.
         return el('div', { class: 'forge-theme-cell' }, [button, el('button', {
@@ -1552,10 +1958,27 @@ export function initForge({ api, el, toast, guard, saveDownload = null, exportPa
           onclick: () => themeViewer(group.values, key, { isOn: on, pick, disabled }),
         })])
       })
+      return el('div', { class: `${cards ? 'forge-bricks' : tiles ? 'forge-themes' : 'seg'}${group.kind === 'many' ? ' many' : ''}`, role: 'group', 'aria-label': group.label }, buttons)
+    }
+    const row = group => {
+      // Bricks say what they do where there is room: each is a choice that costs something. Themes show themselves.
+      const cards = group.about && !compact
+      const tiles = group.tiles && !compact
+      const play = group.key === 'play'
+      let hint = group.hint
+      if (hasPlayerActor && group.key === 'userGender') hint = t`已带入独立主角卡，身份、性别与称呼将优先按你的主角卡执行。`
+      if (coc7 && play) hint = t`开始创作后可以设定调查员的属性和技能。D100 检定由程序结算。`
+      if (coc7 && group.key === 'format') hint = t`格式只影响这张卡的剧情变量。选择纯文本卡也会记录调查员数值。`
       return el('div', { class: `forge-pick${cards || tiles ? ' wide' : ''}` }, [
         el('span', { class: 'forge-pick-label', text: group.label }),
-        el('div', { class: `${cards ? 'forge-bricks' : tiles ? 'forge-themes' : 'seg'}${group.kind === 'many' ? ' many' : ''}`, role: 'group', 'aria-label': group.label }, buttons),
-        !compact && group.hint ? el('p', { class: 'hint forge-pick-hint', text: group.hint }) : null,
+        play ? el('div', { class: 'forge-play-options' }, [
+          el('div', { class: 'forge-play-rules' }, [
+            el('span', { class: 'forge-pick-label', text: RULE_SYSTEM_PICK.label }),
+            choices(RULE_SYSTEM_PICK),
+          ]),
+          choices(group),
+        ]) : choices(group, cards, tiles),
+        !compact && hint ? el('p', { class: 'hint forge-pick-hint', text: hint }) : null,
       ])
     }
     const shown = OPTION_GROUPS.filter(group => !group.when || group.when(options))
@@ -1565,15 +1988,68 @@ export function initForge({ api, el, toast, guard, saveDownload = null, exportPa
     return el('div', { class: `forge-picks${compact ? ' compact' : ''}` }, [
       ...shown.filter(group => !group.advanced).map(row),
       el('details', { class: 'forge-advanced', open, ontoggle: event => (state.advancedOpen = event.target.open) }, [
-        el('summary', { text: t`高级选项` }),
-        compact ? null : el('p', { class: 'hint', text: t`想做复杂的卡再看这里，不选就和平常一样。` }),
+        el('summary', { text: t`进阶剧作与制卡积木` }),
+        compact ? null : el('p', { class: 'hint', text: t`一般玩故事可全部跳过；想加入日程表、关系网、多结局或复杂规则时再展开。` }),
         ...advanced.map(row),
-        options.formatBefore !== undefined ? el('p', { class: 'hint forge-pick-note', text: t`这块积木要记数值，格式改成了「MVU + 美化状态栏」。取消它就改回来。` }) : null,
+        options.formatBefore !== undefined ? el('p', { class: 'hint forge-pick-note', text: t`这块积木要记数值，格式改成了「数值 + 美化状态栏」。取消它就改回来。` }) : null,
       ]),
     ])
   }
 
   const saveOptions = guard(async patch => apply(await api(`/api/forge/${state.draft.id}`, { method: 'PUT', body: patch })))
+
+  function investigatorPanel(draft) {
+    if (draft.options.ruleSystem !== COC7) return null
+    const setup = draft.coc7Start
+    return el('section', { class: 'forge-investigator', 'aria-label': t`玩家调查员` }, [
+      el('div', {}, [
+        el('b', { text: t`玩家调查员` }),
+        setup ? el('span', { class: 'forge-investigator-name', text: setup.name }) : null,
+        el('p', { class: 'hint', text: setup
+          ? draft.card?.savedCardId && !draft.card.changedSinceSave
+            ? t`新开局会带入这张表。`
+            : t`已存入草稿，保存角色卡时会一起保存。`
+          : t`设置主角的职业、属性和技能。开局时也可以再调整。` }),
+      ]),
+      el('button', { type: 'button', class: 'btn small', text: setup ? t`编辑调查员` : t`创建调查员`, onclick: () => prepareInvestigator(draft) }),
+    ])
+  }
+
+  function combatPanel(draft) {
+    if (draft.plan?.ruleSystem !== COC7) return null
+    const count = draft.plan.coc7Combat?.roster.length ?? 0
+    return el('section', { class: 'forge-investigator', 'aria-label': t`参战角色` }, [
+      el('div', {}, [
+        el('b', { text: t`参战角色` }),
+        el('p', { class: 'hint', text: count ? t`已准备 ${count} 名参战角色` : t`给会参战的队友和敌人准备数值。` }),
+      ]),
+      el('button', { type: 'button', class: 'btn small', text: t`管理参战角色`, onclick: guard(async () => {
+        const { openCoCRoster } = await import('/coc7-roster.js')
+        openCoCRoster({
+          el, initial: draft.plan.coc7Combat,
+          suggest: source => api(`/api/forge/${draft.id}/coc7/suggest`, { method: 'POST', body: { source } }),
+          async save(coc7Combat) {
+            const next = await api(`/api/forge/${draft.id}`, { method: 'PUT', body: { coc7Combat } })
+            if (state.draft?.id === draft.id) apply(next)
+          },
+        })
+      }) }),
+    ])
+  }
+
+  const prepareInvestigator = guard(async draft => {
+    const { chooseInvestigator } = await import('/coc7.js')
+    if (document.querySelector('.coc7-setup[open]')) return
+    await chooseInvestigator(el, draft.title, {
+      prepare: true,
+      initial: draft.coc7Start,
+      defaultName: draft.plan?.user_role.name || state.settingsName,
+      async confirm(coc7Start) {
+        const next = await api(`/api/forge/${draft.id}`, { method: 'PUT', body: { coc7Start } })
+        if (state.draft?.id === draft.id) apply(next)
+      },
+    })
+  })
 
   function sketchItem(item) {
     const value = el('div', { class: 'sketch-value', tabindex: '0', role: 'button', title: t`点一下修改`, text: item.value || t`（空）` })
@@ -1697,13 +2173,15 @@ export function initForge({ api, el, toast, guard, saveDownload = null, exportPa
       section(t`概要`, [
         el('p', { class: 'plan-name', text: plan.name }),
         plan.summary ? el('p', { class: 'plan-summary', text: plan.summary }) : null,
+        plan.ruleSystem === COC7 ? el('span', { class: 'chip quiet', text: t`CoC7 调查` }) : null,
         draft.planModel ? el('p', { class: 'hint', text: t`方案由 ${draft.planModel} 写` }) : null,
       ]),
       plan.warnings.length ? el('div', { class: 'plan-warn' }, [el('b', { text: t`写之前看一眼` }), bullets(plan.warnings)]) : null,
       plan.assumptions.length
         ? section(t`向导补的设定`, [el('p', { class: 'hint', text: t`这些是你没说过、向导替你补上的。不合意的，在下面写一句就会改掉。` }), bullets(plan.assumptions, 'assumed')], 'lamp')
         : null,
-      section(t`你的身份`, [nameField(draft), genderField(draft), fields([[t`身份`, plan.user_role.identity], [t`限制`, plan.user_role.constraints]])]),
+      section(t`你的身份`, [investigatorPanel(draft), draft.options.ruleSystem === COC7 ? null : nameField(draft), genderField(draft), fields([[t`身份`, plan.user_role.identity], [t`限制`, plan.user_role.constraints]])]),
+      combatPanel(draft),
       section(t`舞台`, [
         fields([[t`类型`, WORLD_KIND.get(plan.world.kind) ?? plan.world.kind], [t`概述`, plan.world.overview]]),
         plan.world.rules.length ? el('h5', { text: t`和常识不同的规则` }) : null,
@@ -1717,7 +2195,7 @@ export function initForge({ api, el, toast, guard, saveDownload = null, exportPa
         plan.world.history.length ? el('h5', { text: t`往事` }) : null,
         plan.world.history.length ? bullets(plan.world.history.map(h => [h.event, h.impact].filter(Boolean).join(t`：`))) : null,
       ]),
-      section(t`角色`, [...[...core, ...npcs].map(c => listItem('characters', c, characterCard(c, fields, plan))), listAdd('characters')]),
+      section(t`角色`, [...[...core, ...npcs].map(c => listItem('characters', c, characterCard(c, fields, plan))), listAdd('characters'), newCharsExtractBar(draft)].filter(Boolean)),
       section(t`事件`, [
         el('p', { class: 'hint', text: t`到了时机才交给模型的事：对话里提到关键词，或者数值到了某个程度。` }),
         ...(plan.events ?? []).map((event, index) => listItem('events', event, el('ul', { class: 'plan-list' }, [eventRow(plan, event, index)]))),
@@ -1729,7 +2207,7 @@ export function initForge({ api, el, toast, guard, saveDownload = null, exportPa
         plan.play_rules.length ? bullets(plan.play_rules) : null,
       ]),
       plan.game ? section(t`战斗与成长`, gameSection(plan.game, fields)) : null,
-      plan.bricks?.length ? section(t`玩法积木`, brickSection(draft, fields, bullets)) : null,
+      (plan.bricks?.length || draft.options?.bricks?.length || draft.missingBricks?.length) ? section(t`玩法积木`, brickSection(draft, fields, bullets), '', 'bricks') : null,
       lookSummary(draft),
       section(t`开场白`, [
         plan.tracking.enabled ? el('p', { class: 'hint', text: t`每个开场是一个不同的起点。处境和状态栏初始值对不上的开场，带着自己的开局数值，玩家选这个开场时生效。` }) : null,
@@ -1742,12 +2220,14 @@ export function initForge({ api, el, toast, guard, saveDownload = null, exportPa
       section(t`世界书`, [
         el('p', { class: 'hint', text: t`常驻的每轮都在；「提到时」的只在对话里出现关键词时才交给模型，省上下文。这些按规则自动配好。` }),
         el('ul', { class: 'plan-entries' }, plan.entries.map(entryRow)),
+        worldbookExtractBar(draft),
       ]),
       section(t`头像`, [fields([[t`画谁`, plan.avatar.character], [t`样子`, plan.avatar.description], [t`画风`, plan.avatar.style ? t`${plan.avatar.style}（保存时写进「配图 → 画风」，立绘和背景都按它画）` : '']])]),
     ]
     return el('div', { class: 'forge-plan' }, [
-      draft.job?.kind === 'plan' ? busyBlock(draft) : draft.error ? errorBlock(draft.error) : null,
-      el('p', { class: 'forge-lead', text: t`方案出来了。哪里不合意，就在那一块点「提意见」写一句，写完点下面的「按意见修改方案」；也可以回去接着聊。` }),
+      (draft.job?.kind === 'plan' || draft.job?.kind === 'fill-bricks') ? busyBlock(draft) : draft.error ? errorBlock(draft.error) : null,
+      missingBricksBanner(draft),
+      el('p', { class: 'forge-lead', text: t`方案出来了。哪里想由 AI 改写，就在那一块点「提意见」并点下面的「让 AI 修改」；下方的开局问卷和随机事件也支持直接编辑保存，不消耗模型用量。` }),
       sourceRow(draft),
       draft.planOptions.length > 1 ? planOptions(draft) : null,
       ...sections,
@@ -1776,7 +2256,7 @@ export function initForge({ api, el, toast, guard, saveDownload = null, exportPa
         option.greetings.length ? el('span', { class: 'hint', text: t`开场：${option.greetings.join(t` / `)}` }) : null,
         option.picked
           ? el('span', { class: 'plan-option-now', text: t`下面是这一版` })
-          : el('button', { type: 'button', class: `btn small${option.written ? ' ghost' : ''}`, disabled: busy, text: option.written ? t`看这一版` : t`写这一版`, onclick: () => (option.written ? pickPlan(i) : writeOption(i)) }),
+          : el('button', { type: 'button', class: `btn small${option.written ? ' ghost' : ''}`, disabled: option.written ? (busy && !isFillJob(draft.job)) : busy, text: option.written ? t`看这一版` : t`写这一版`, onclick: () => (option.written ? pickPlan(i) : writeOption(i)) }),
       ]))),
     ])
   }
@@ -1836,11 +2316,12 @@ export function initForge({ api, el, toast, guard, saveDownload = null, exportPa
   function lookView(draft) {
     const written = Boolean(draft.card?.writtenAt)
     return el('div', { class: 'forge-plan forge-look' }, [
-      draft.job?.kind === 'plan' ? busyBlock(draft) : draft.error ? errorBlock(draft.error) : null,
+      (draft.job?.kind === 'plan' || draft.job?.kind === 'fill-bricks') ? busyBlock(draft) : draft.error ? errorBlock(draft.error) : null,
+      missingBricksBanner(draft),
       el('p', { class: 'forge-lead', text: written
         ? t`这张卡看起来的样子：每条回复下面的状态栏，和新对话最先看到的开场页。改了马上存进草稿，不用模型；卡已经保存过的，回到「打磨与头像」点「更新这张卡」才会改到卡上。`
         : t`这张卡看起来的样子：每条回复下面的状态栏，和新对话最先看到的开场页。改了马上存，不用模型。不想现在调，可以直接开始写，写完再回来。` }),
-      section(t`状态栏`, statusEditor(draft)),
+      section(t`状态栏`, statusEditor(draft), '', 'status'),
       section(t`门面`, frontEditor(draft)),
     ])
   }
@@ -2242,7 +2723,315 @@ export function initForge({ api, el, toast, guard, saveDownload = null, exportPa
     ]
   }
 
-  /** 玩法积木 in the plan: the works are the code's; this is what the model filled in, and what they add. */
+  const brickRootOf = plan => (plan?.creation?.root || (String(plan?.language ?? '').toLowerCase().startsWith('en') ? 'Protagonist' : '主角')) // i18n-ignore: MVU variable root
+
+  const openBrickEditor = (draft, brick) => {
+    const plan = draft.plan
+    if (brick === 'creation') {
+      state.brickEdit = {
+        draftId: draft.id,
+        brick: 'creation',
+        data: {
+          intro: plan.creation?.intro ?? '',
+          fields: (plan.creation?.fields ?? []).map(f => ({
+            label: f.label ?? '',
+            kind: f.kind ?? 'pick',
+            optionsText: (f.options ?? []).join(t`、`),
+            total: Number(f.total) || 6,
+            target: f.target === 'inventory' ? 'inventory' : 'background',
+            path: f.path ?? '',
+            note: f.note ?? '',
+            type: f.type ?? '',
+          })),
+        },
+      }
+    } else if (brick === 'events') {
+      state.brickEdit = {
+        draftId: draft.id,
+        brick: 'events',
+        data: {
+          rate: plan.random_events?.rate || 'normal',
+          groups: (plan.random_events?.groups ?? []).map(g => ({
+            when: g.when ?? '',
+            itemsText: (g.items ?? []).join('\n'),
+          })),
+        },
+      }
+    }
+  }
+
+  let fallbackPreviewDialog = null
+  const previewCreationForm = async draft => {
+    const plan = draft?.plan
+    if (!plan?.creation?.fields?.length) {
+      toast(t`请先添加至少一个开局问卷问题后再试填预览`)
+      return
+    }
+    const dialogNode = document.getElementById('creation-dialog')
+      ?? (fallbackPreviewDialog = fallbackPreviewDialog ?? document.body.appendChild(el('dialog', { class: 'dialog cr-modal' })))
+    const spec = { ...plan.creation, root: brickRootOf(plan) }
+    const result = await openCreationDialog({
+      dialog: dialogNode,
+      el,
+      creation: spec,
+      cardName: plan.name || draft.brief?.title || '',
+      previewOnly: true,
+      variables: plan.tracking?.variables ?? [],
+      initialAnswers: state.creationPreview?.draftId === draft.id ? state.creationPreview.answers : null,
+    })
+    if (!result?.answers) return
+    state.creationPreview = { draftId: draft.id, answers: result.answers, previewState: result.previewState }
+    toast(t`试填完成：以下仅为开局写入模拟结果，未创建对话。`)
+    refreshBricksSection(draft)
+  }
+
+  function refreshBricksSection(draft) {
+    const sec = view.main.querySelector('[data-forge-section="bricks"]')
+    if (sec) {
+      const head = sec.firstElementChild
+      const note = sec.lastElementChild?.tagName === 'TEXTAREA' ? sec.lastElementChild : null
+      const fields = rows => el('dl', { class: 'plan-fields' }, rows.filter(([, value]) => value && (!Array.isArray(value) || value.length)).flatMap(([label, value]) => [
+        el('dt', { text: label }),
+        el('dd', Array.isArray(value) ? { class: 'chips' } : { text: value }, Array.isArray(value) ? value.map(item => el('span', { class: 'chip', text: item })) : []),
+      ]))
+      const bullets = items => el('ul', { class: 'plan-list' }, items.map(item => el('li', { text: item })))
+      sec.replaceChildren(...[head, ...brickSection(draft, fields, bullets), note].filter(Boolean))
+      return
+    }
+    state.shown = ''
+    renderMain()
+  }
+
+  function buildCreationEditor(draft) {
+    const plan = draft.plan
+    const edit = state.brickEdit
+    const data = edit.data
+    const root = brickRootOf(plan)
+    const variables = plan.tracking?.variables ?? []
+    const bookDefault = defaultInventoryPath({ root }, variables)
+    const rowsBox = el('div', { class: 'brick-editor-rows' })
+
+    const drawRows = () => {
+      rowsBox.replaceChildren(...data.fields.map((row, idx) => {
+        const isPoints = row.kind === 'points'
+        const isPick = row.kind === 'pick'
+        const labelInput = el('input', { value: row.label, maxlength: '10', placeholder: t`问题名（如 随身物品 / 出身）`, 'aria-label': t`问题名称` })
+        labelInput.oninput = () => { row.label = labelInput.value }
+
+        const kindSelect = el('select', { 'aria-label': t`问题类型` }, [
+          el('option', { value: 'pick', text: t`单选选项`, selected: row.kind === 'pick' }),
+          el('option', { value: 'text', text: t`自由输入`, selected: row.kind === 'text' }),
+          el('option', { value: 'points', text: t`分配点数`, selected: row.kind === 'points' }),
+        ])
+        kindSelect.onchange = () => {
+          row.kind = kindSelect.value
+          if (row.kind === 'points') row.target = 'background'
+          drawRows()
+        }
+
+        const optionsInput = el('input', { value: row.optionsText, placeholder: isPoints ? t`分配项，用逗号或顿号分隔（如 观察、口才）` : t`选项，用逗号或顿号分隔（如 笔记本电脑、录音笔）`, 'aria-label': t`选项列表` })
+        optionsInput.oninput = () => { row.optionsText = optionsInput.value }
+
+        const totalInput = el('input', { type: 'number', min: '1', max: '40', value: String(row.total ?? 6), 'aria-label': t`可分配点数` })
+        totalInput.oninput = () => { row.total = Number(totalInput.value) || 6 }
+
+        const targetSelect = el('select', { 'aria-label': t`答案写入位置` }, [
+          el('option', { value: 'background', text: t`仅作背景（写入变量）`, selected: row.target !== 'inventory' }),
+          el('option', { value: 'inventory', text: t`加入开局背包（按「物品 × 1」写入）`, selected: row.target === 'inventory' }),
+        ])
+        const pathInput = el('input', { value: row.path, placeholder: row.target === 'inventory' ? bookDefault : `${root}.${row.label || t`问题名`}`, 'aria-label': t`变量路径` })
+        pathInput.oninput = () => { row.path = pathInput.value }
+        const varChips = variables.length
+          ? el('div', { class: 'row', style: 'gap:4px;flex-wrap:wrap;margin-top:4px' }, variables.slice(0, 6).map(v => el('button', {
+            type: 'button',
+            class: 'btn small ghost',
+            text: v.label && v.label !== v.path ? `${v.label} (${v.path})` : v.path,
+            onclick: () => {
+              row.path = v.path
+              pathInput.value = v.path
+            },
+          })))
+          : null
+        targetSelect.onchange = () => {
+          row.target = targetSelect.value
+          if (row.target === 'inventory' && (!row.path.trim() || row.path === `${root}.${row.label}`)) {
+            row.path = bookDefault
+            pathInput.value = bookDefault
+          } else if (row.target === 'background' && row.path === bookDefault) {
+            row.path = ''
+            pathInput.value = ''
+          }
+          pathInput.placeholder = row.target === 'inventory' ? bookDefault : `${root}.${row.label || t`问题名`}`
+        }
+
+        const noteInput = el('input', { value: row.note, maxlength: '60', placeholder: t`说明（可选，显示在问题旁）`, 'aria-label': t`说明` })
+        noteInput.oninput = () => { row.note = noteInput.value }
+
+        return el('div', { class: 'brick-editor-item', 'data-creation-field-row': String(idx) }, [
+          el('div', { class: 'brick-editor-row' }, [
+            labelInput,
+            kindSelect,
+            el('button', { type: 'button', class: 'btn small ghost danger', text: t`删除`, onclick: () => { data.fields.splice(idx, 1); drawRows() } }),
+          ]),
+          isPick ? el('label', { class: 'brick-editor-sub' }, [el('span', { text: t`选项（至少 2 个）` }), optionsInput]) : null,
+          isPoints ? el('div', { class: 'brick-editor-row' }, [
+            el('label', { class: 'brick-editor-sub' }, [el('span', { text: t`总点数` }), totalInput]),
+            el('label', { class: 'brick-editor-sub grow' }, [el('span', { text: t`属性项（至少 2 项）` }), optionsInput]),
+          ]) : null,
+          !isPoints ? el('div', { class: 'brick-editor-row' }, [
+            el('label', { class: 'brick-editor-sub' }, [el('span', { text: t`答案去向` }), targetSelect]),
+            el('div', { class: 'brick-editor-sub grow' }, [
+              el('span', { text: t`写入变量路径` }),
+              pathInput,
+              varChips,
+            ].filter(Boolean)),
+          ]) : null,
+          el('label', { class: 'brick-editor-sub' }, [el('span', { text: t`说明` }), noteInput]),
+        ].filter(Boolean))
+      }))
+      if (!data.fields.length) {
+        rowsBox.replaceChildren(el('p', { class: 'hint', text: t`还没有问题，点下面「添加问题」新建，或留空保存将把此积木标为待补齐。` }))
+      }
+    }
+    drawRows()
+
+    const introInput = el('input', { value: data.intro, maxlength: '120', placeholder: t`开局前对玩家说的一句话` })
+    introInput.oninput = () => { data.intro = introInput.value }
+
+    const saveBtn = el('button', {
+      type: 'button',
+      class: 'btn small primary',
+      'data-action': 'save-creation-brick',
+      text: t`保存问卷配置`,
+      onclick: guard(async () => {
+        const splitOpts = raw => String(raw ?? '').split(/[,，、\n]/).map(s => s.trim()).filter(Boolean)
+        const fields = []
+        for (const r of data.fields) {
+          const label = String(r.label ?? '').trim()
+          if (!label) throw new Error(t`每个问题都要写上名称`)
+          const options = splitOpts(r.optionsText)
+          if (r.kind !== 'text' && options.length < 2) throw new Error(t`「${label}」至少要写 2 个选项`)
+          const path = cleanPath(String(r.path ?? '').replace(/[{}\s]+/g, ''))
+          fields.push({
+            label,
+            kind: r.kind,
+            options: r.kind === 'text' ? [] : options,
+            note: String(r.note ?? '').trim(),
+            ...(r.kind === 'points' ? { total: Number(r.total) || 6 } : {}),
+            ...(r.target === 'inventory' && r.kind !== 'points' ? { target: 'inventory' } : {}),
+            ...(path && r.kind !== 'points' ? { path } : {}),
+            ...(r.type === 'list' && r.kind !== 'points' ? { type: 'list' } : {}),
+          })
+        }
+        const next = await api(`/api/forge/${draft.id}`, {
+          method: 'PUT',
+          body: { planCreation: { intro: String(data.intro ?? '').trim(), fields } },
+        })
+        state.brickEdit = null
+        state.creationPreview = null
+        apply(next)
+        toast(t`已保存开局问卷配置`)
+      }),
+    })
+
+    return el('div', { class: 'brick-editor-panel', 'data-brick-editor': 'creation' }, [
+      el('label', { class: 'brick-editor-sub' }, [el('span', { text: t`卷首引导语` }), introInput]),
+      rowsBox,
+      el('div', { class: 'brick-editor-actions' }, [
+        el('button', {
+          type: 'button',
+          class: 'btn small ghost',
+          'data-action': 'add-creation-field',
+          text: t`+ 添加问题`,
+          onclick: () => {
+            data.fields.push({ label: '', kind: 'pick', optionsText: '', total: 6, target: 'background', path: '', note: '', type: '' })
+            drawRows()
+          },
+        }),
+        el('span', { class: 'grow' }),
+        el('button', { type: 'button', class: 'btn small ghost', text: t`取消`, onclick: () => { state.brickEdit = null; refreshBricksSection(draft) } }),
+        saveBtn,
+      ]),
+    ])
+  }
+
+  function buildEventsEditor(draft) {
+    const edit = state.brickEdit
+    const data = edit.data
+    const groupsBox = el('div', { class: 'brick-editor-rows' })
+
+    const rateSelect = el('select', { 'aria-label': t`触发频率` }, [
+      ['rare', t`偶尔（约每 ${EVENT_RATES.rare} 轮一次）`],
+      ['normal', t`适中（约每 ${EVENT_RATES.normal} 轮一次）`],
+      ['often', t`频繁（约每 ${EVENT_RATES.often} 轮一次）`],
+    ].map(([value, text]) => el('option', { value, text, selected: data.rate === value })))
+    rateSelect.onchange = () => { data.rate = rateSelect.value }
+
+    const drawGroups = () => {
+      groupsBox.replaceChildren(...data.groups.map((group, idx) => {
+        const whenInput = el('input', { value: group.when, maxlength: '60', placeholder: t`触发场合（可留空，如：夜巡时 / 雨天在集市）`, 'aria-label': t`触发场合` })
+        whenInput.oninput = () => { group.when = whenInput.value }
+        const itemsArea = el('textarea', { rows: 3, placeholder: t`每行一条随机事件（每组至少 2 条）`, 'aria-label': t`事件条目` }, group.itemsText)
+        itemsArea.oninput = () => { group.itemsText = itemsArea.value }
+        return el('div', { class: 'brick-editor-item', 'data-event-group-row': String(idx) }, [
+          el('div', { class: 'brick-editor-row' }, [
+            whenInput,
+            el('button', { type: 'button', class: 'btn small ghost danger', text: t`删除这组`, onclick: () => { data.groups.splice(idx, 1); drawGroups() } }),
+          ]),
+          itemsArea,
+        ])
+      }))
+      if (!data.groups.length) {
+        groupsBox.replaceChildren(el('p', { class: 'hint', text: t`还没有事件组，点「添加事件组」创建，或留空保存将把此积木标为待补齐。` }))
+      }
+    }
+    drawGroups()
+
+    const saveBtn = el('button', {
+      type: 'button',
+      class: 'btn small primary',
+      'data-action': 'save-events-brick',
+      text: t`保存随机事件`,
+      onclick: guard(async () => {
+        const groups = data.groups.map(g => ({
+          when: String(g.when ?? '').trim(),
+          items: String(g.itemsText ?? '').split(/\n+/).map(s => s.trim()).filter(Boolean),
+        })).filter(g => g.items.length > 0 || g.when)
+        for (const g of groups) {
+          if (g.items.length < 2) throw new Error(t`每组随机事件至少填 2 条，或删掉空组`)
+        }
+        const next = await api(`/api/forge/${draft.id}`, {
+          method: 'PUT',
+          body: { planRandomEvents: { rate: data.rate, groups } },
+        })
+        state.brickEdit = null
+        apply(next)
+        toast(t`已保存随机事件配置`)
+      }),
+    })
+
+    return el('div', { class: 'brick-editor-panel', 'data-brick-editor': 'events' }, [
+      el('label', { class: 'brick-editor-sub' }, [el('span', { text: t`发生频率` }), rateSelect]),
+      groupsBox,
+      el('div', { class: 'brick-editor-actions' }, [
+        el('button', {
+          type: 'button',
+          class: 'btn small ghost',
+          'data-action': 'add-event-group',
+          text: t`+ 添加事件组`,
+          onclick: () => {
+            data.groups.push({ when: '', itemsText: '' })
+            drawGroups()
+          },
+        }),
+        el('span', { class: 'grow' }),
+        el('button', { type: 'button', class: 'btn small ghost', text: t`取消`, onclick: () => { state.brickEdit = null; refreshBricksSection(draft) } }),
+        saveBtn,
+      ]),
+    ])
+  }
+
+  /** 玩法积木 in the plan: shows every selected brick cleanly, exposes direct form editors + trial fill preview. */
   function brickSection(draft, fields, bullets) {
     const plan = draft.plan
     const books = plan.tracking.variables.filter(v => v.type === 'book')
@@ -2254,35 +3043,116 @@ export function initForge({ api, el, toast, guard, saveDownload = null, exportPa
     const routes = plan.routes
     const form = plan.creation
     const cost = draft.brickCost
+    const missingSet = new Set(draft.missingBricks ?? [])
+    const busy = Boolean(draft.job) || state.saving
+    const allowPlanMutation = (!draft.job || isFillJob(draft.job)) && !state.saving
+    const activeSet = new Set([...(draft.options?.bricks ?? []), ...(plan.bricks ?? []), ...missingSet])
+    const activeBricks = BRICKS.filter(b => activeSet.has(b))
+    const root = brickRootOf(plan)
+
+    const summaryFor = brick => {
+      if (brick === 'books' && books.length) {
+        return bullets(books.map(v => t`${v.label || v.path}：每行记${v.columns.join(t`、`)}`))
+      }
+      if (brick === 'selfcheck' && plan.selfcheck?.length) return bullets(plan.selfcheck)
+      if (brick === 'events' && events?.groups.length) {
+        return el('div', {}, [
+          el('p', { class: 'hint', text: t`约每 ${EVENT_RATES[events.rate]} 轮触发一次` }),
+          ...events.groups.map(group => fields([[group.when || t`名单`, group.items]])),
+        ])
+      }
+      if (brick === 'judge' && judge?.ranks.length) {
+        return fields([
+          [t`比什么`, judge.measure],
+          [t`什么时候判`, judge.when],
+          [t`等级`, judge.ranks.join(' < ')],
+          [t`差距`, judge.gaps.map(gap => t`差 ${gap.gap}：${gap.result}`)],
+          [t`已知`, judge.known.map(item => `${item.name} ${item.rank}`)],
+          [t`运气`, judge.dice ? t`平手看骰子` : t`不看运气`],
+        ])
+      }
+      if (brick === 'world' && moves?.lines.length) {
+        return el('div', {}, [
+          el('p', { class: 'hint', text: t`约每 ${EVENT_RATES[moves.rate]} 轮推动一步` }),
+          fields(moves.lines.map(line => [line.name, line.stages.join(' → ')])),
+        ])
+      }
+      if (brick === 'schedule' && schedule?.people.length) {
+        return el('div', {}, [
+          el('p', { class: 'hint', text: schedule.periods.join(' → ') }),
+          fields(schedule.people.map(person => [person.name, [...schedule.periods.map((period, i) => (person.slots[i] ? t`${period}：${person.slots[i]}` : '')).filter(Boolean), person.off ? t`不照日程的时候：${person.off}` : ''].filter(Boolean)])),
+        ])
+      }
+      if (brick === 'relations' && relations?.pairs.length) {
+        return fields(relations.pairs.map(pair => [t`${pair.a}和${pair.b}`, pair.knot ? t`${pair.now}。没解开的事：${pair.knot}` : pair.now]))
+      }
+      if (brick === 'routes' && routes?.routes.length) {
+        return fields(routes.routes.map(route => [route.name, [t`走上这条线：${route.enter || t`看故事怎么走`}`, t`节点：${route.marks.join(' → ')}`, t`结局：${route.ending}`]]))
+      }
+      if (brick === 'creation' && form?.fields.length) {
+        return el('div', {}, [
+          form.intro ? el('p', { class: 'hint', text: form.intro }) : null,
+          fields(form.fields.map(field => {
+            const path = creationFieldPath(field, root, plan.tracking?.variables ?? [])
+            const where = field.target === 'inventory'
+              ? t`加入开局背包（${path} × 1）`
+              : field.kind === 'points' ? t`分配点数到 ${root}.*` : t`仅作背景（${path}）`
+            const vals = field.kind === 'text' ? t`玩家自己写` : field.kind === 'points' ? t`${field.total} 点分给：${field.options.join(t`、`)}` : field.options.join(t`、`)
+            return [field.label, `${vals} · ${where}`]
+          })),
+        ].filter(Boolean))
+      }
+      return el('p', { class: 'hint', text: brick === 'creation' || brick === 'events' ? t`目前还没有可写入成品的内容，可点「直接编辑」填写，或点「补齐这项」让 AI 补全。` : t`目前还没有可写入成品的内容，可点「补齐这项」生成或点「提意见」。` })
+    }
+
+    const previewSummary = () => {
+      if (state.creationPreview?.draftId !== draft.id || !state.creationPreview?.previewState) return null
+      return el('div', { class: 'brick-preview-result', 'data-creation-preview-result': '1' }, [
+        el('strong', { text: t`最近一次试填写入预览（未创建对话）` }),
+        el('pre', { text: JSON.stringify(state.creationPreview.previewState, null, 2) }),
+      ])
+    }
+
     return [
-      el('p', { class: 'hint', text: t`机关由程序写好，下面是向导填的内容。想改就点「提意见」写一句。` }),
+      el('p', { class: 'hint', text: t`已选积木都在这里：支持直接编辑的项修改后可直接保存（不花模型用量），标为「待补齐」的项也可以一键定向补齐。` }),
       cost ? el('p', { class: 'hint', text: t`这些规则常驻约 ${cost.always} 字，模型每轮大概多写 ${cost.reply} 字。` }) : null,
-      books.length ? el('h5', { text: t`册子` }) : null,
-      books.length ? bullets(books.map(v => t`${v.label || v.path}：每行记${v.columns.join(t`、`)}`)) : null,
-      plan.selfcheck?.length ? el('h5', { text: t`写前自查` }) : null,
-      plan.selfcheck?.length ? bullets(plan.selfcheck) : null,
-      events?.groups.length ? el('h5', { text: t`随机事件（约 ${EVENT_RATES[events.rate]} 轮一次）` }) : null,
-      ...(events?.groups ?? []).map(group => fields([[group.when || t`名单`, group.items]])),
-      judge?.ranks.length ? el('h5', { text: t`裁判表` }) : null,
-      judge?.ranks.length ? fields([
-        [t`比什么`, judge.measure],
-        [t`什么时候判`, judge.when],
-        [t`等级`, judge.ranks.join(' < ')],
-        [t`差距`, judge.gaps.map(gap => t`差 ${gap.gap}：${gap.result}`)],
-        [t`已知`, judge.known.map(item => `${item.name} ${item.rank}`)],
-        [t`运气`, judge.dice ? t`平手看骰子` : t`不看运气`],
-      ]) : null,
-      moves?.lines.length ? el('h5', { text: t`世界动态（约 ${EVENT_RATES[moves.rate]} 轮动一步）` }) : null,
-      moves?.lines.length ? fields(moves.lines.map(line => [line.name, line.stages.join(' → ')])) : null,
-      schedule?.people.length ? el('h5', { text: t`日程（${schedule.periods.join(' → ')}）` }) : null,
-      schedule?.people.length ? fields(schedule.people.map(person => [person.name, [...schedule.periods.map((period, i) => (person.slots[i] ? t`${period}：${person.slots[i]}` : '')).filter(Boolean), person.off ? t`不照日程的时候：${person.off}` : ''].filter(Boolean)])) : null,
-      relations?.pairs.length ? el('h5', { text: t`关系网` }) : null,
-      relations?.pairs.length ? fields(relations.pairs.map(pair => [t`${pair.a}和${pair.b}`, pair.knot ? t`${pair.now}。没解开的事：${pair.knot}` : pair.now])) : null,
-      routes?.routes.length ? el('h5', { text: t`路线与结局（状态栏里不显示）` }) : null,
-      routes?.routes.length ? fields(routes.routes.map(route => [route.name, [t`走上这条线：${route.enter || t`看故事怎么走`}`, t`节点：${route.marks.join(' → ')}`, t`结局：${route.ending}`]])) : null,
-      form?.fields.length ? el('h5', { text: t`建角页` }) : null,
-      form?.fields.length ? fields(form.fields.map(field => [field.label, field.kind === 'text' ? t`玩家自己写` : field.kind === 'points' ? t`${field.total} 点分给：${field.options.join(t`、`)}` : field.options])) : null,
-    ]
+      el('div', { class: 'brick-cards' }, activeBricks.map(brick => {
+        const isMissing = missingSet.has(brick)
+        const isEditing = state.brickEdit?.draftId === draft.id && state.brickEdit.brick === brick
+        const editable = brick === 'creation' || brick === 'events'
+        return el('div', { class: `brick-card${isMissing ? ' is-missing' : ''}`, 'data-brick': brick }, [
+          el('div', { class: 'brick-card-head' }, [
+            el('div', { class: 'brick-card-title' }, [
+              el('h5', { text: brickLabel(brick) }),
+              el('span', { class: `chip ${isMissing ? 'warn' : 'ok'}`, 'data-brick-status': isMissing ? 'missing' : 'ready', text: isMissing ? t`待补齐` : t`已就绪` }),
+            ]),
+            el('div', { class: 'brick-card-actions' }, [
+              isMissing ? el('button', { type: 'button', class: 'btn small', disabled: busy, text: t`补齐这项`, onclick: () => fillMissingBrick(brick) }) : null,
+              brick === 'creation' && form?.fields?.length
+                ? el('button', { type: 'button', class: 'btn small ghost', 'data-action': 'preview-creation-brick', text: t`预览开局问卷`, onclick: () => previewCreationForm(draft) })
+                : null,
+              editable
+                ? el('button', {
+                    type: 'button',
+                    class: 'btn small ghost',
+                    disabled: !allowPlanMutation,
+                    'data-action': `edit-${brick}-brick`,
+                    text: isEditing ? t`收起编辑` : t`直接编辑`,
+                    onclick: () => {
+                      state.brickEdit = isEditing ? null : (openBrickEditor(draft, brick), state.brickEdit)
+                      refreshBricksSection(draft)
+                    },
+                  })
+                : null,
+            ].filter(Boolean)),
+          ]),
+          isEditing
+            ? (brick === 'creation' ? buildCreationEditor(draft) : buildEventsEditor(draft))
+            : summaryFor(brick),
+          brick === 'creation' && !isEditing ? previewSummary() : null,
+        ].filter(Boolean))
+      })),
+    ].filter(Boolean)
   }
 
   /** An event in the plan: when it comes in, and whether it made it into the card (it needs a way to come in). */
@@ -2330,12 +3200,83 @@ export function initForge({ api, el, toast, guard, saveDownload = null, exportPa
     ])
   }
 
-  function section(title, children, tone = '') {
+  function focusBrickFix(brick) {
+    const key = brick === 'books' ? 'status' : 'bricks'
+    const target = view.main.querySelector(`[data-forge-section="${key}"]`)
+    if (target) {
+      if ((brick === 'creation' || brick === 'events') && state.draft?.plan) {
+        openBrickEditor(state.draft, brick)
+        refreshBricksSection(state.draft)
+        const cardNode = view.main.querySelector(`[data-brick="${brick}"]`)
+        if (cardNode) {
+          cardNode.scrollIntoView({ behavior: 'smooth', block: 'center' })
+          cardNode.querySelector('input, textarea, select')?.focus()
+          return
+        }
+      }
+      target.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      const noteToggle = target.querySelector('header button')
+      const note = target.querySelector('textarea.plan-note')
+      if (brick !== 'books' && note?.hidden && noteToggle) noteToggle.click()
+      else if (note && !note.hidden) note.focus()
+      else target.querySelector('input, textarea, button')?.focus()
+      return
+    }
+    view.planText?.focus()
+  }
+
+  const fillMissingBrick = guard(async brick => {
+    const draft = state.draft
+    if (!draft) return
+    const next = await api(`/api/forge/${draft.id}/fill-bricks`, { method: 'POST', body: { bricks: [brick] } })
+    apply(next)
+  })
+
+  const fixMissingBrick = guard(async brick => {
+    const draft = state.draft
+    if (!draft) return
+    if (draft.stage !== 'plan') {
+      const next = await api(`/api/forge/${draft.id}`, { method: 'PUT', body: { stage: 'plan' } })
+      apply(next)
+      await new Promise(resolve => requestAnimationFrame(resolve))
+    }
+    focusBrickFix(brick)
+  })
+
+  const cancelMissingBrick = guard(async brick => {
+    const draft = state.draft
+    if (!draft) return
+    const next = await api(`/api/forge/${draft.id}`, { method: 'PUT', body: { cancelBricks: [brick] } })
+    apply(next)
+    toast(t`已取消积木「${brickLabel(brick)}」`)
+  })
+
+  /** Unified blocker banner shown on both plan and polish views when selected bricks lack valid config or compiled artifacts. */
+  function missingBricksBanner(draft) {
+    const missing = draft?.missingBricks ?? []
+    if (!missing.length) return null
+    const busy = Boolean(draft.job) || state.saving
+    const allowPlanMutation = (!draft.job || isFillJob(draft.job)) && !state.saving
+    return el('section', { class: 'plan-warn', 'data-missing-bricks': missing.join(',') }, [
+      el('b', { text: t`以下玩法积木还缺内容，暂时不能写卡或发布：${missing.map(brickLabel).join(t`、`)}` }),
+      el('p', { class: 'hint', style: 'margin:4px 0 8px', text: t`可以直接定向补齐、手动修正方案，或取消对应的积木后再继续。` }),
+      el('ul', { class: 'plan-list', style: 'margin:0' }, missing.map(brick => el('li', { style: 'display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap' }, [
+        el('span', {}, [el('b', { text: brickLabel(brick) }), el('span', { class: 'hint', text: t`（缺少可写入成品的配置或编译产物）` })]),
+        el('div', { class: 'row', style: 'gap:6px;flex-wrap:wrap' }, [
+          el('button', { type: 'button', class: 'btn small', disabled: busy, text: t`补齐这项`, onclick: () => fillMissingBrick(brick) }),
+          el('button', { type: 'button', class: 'btn small ghost', disabled: !allowPlanMutation, text: t`手动修正`, onclick: () => fixMissingBrick(brick) }),
+          el('button', { type: 'button', class: 'btn small ghost', disabled: !allowPlanMutation, text: t`取消此积木`, onclick: () => cancelMissingBrick(brick) }),
+        ]),
+      ]))),
+    ])
+  }
+
+  function section(title, children, tone = '', sectionKey = '') {
     const note = el('textarea', { class: 'plan-note', rows: 2, placeholder: t`关于「${title}」想怎么改`, oninput: () => { state.notes.set(title, note.value); updateFoot() } })
     note.value = state.notes.get(title) ?? ''
     note.hidden = !note.value
     const toggle = el('button', { type: 'button', class: 'btn ghost small', text: t`提意见`, onclick: () => { note.hidden = !note.hidden; if (!note.hidden) note.focus() } })
-    return el('section', { class: `plan-card ${tone}` }, [el('header', {}, [el('h4', { text: title }), toggle]), ...children.filter(Boolean), note])
+    return el('section', { class: `plan-card ${tone}`, ...(sectionKey ? { 'data-forge-section': sectionKey } : {}) }, [el('header', {}, [el('h4', { text: title }), toggle]), ...children.filter(Boolean), note])
   }
 
   // ─── 动笔 ─────────────────────────────────────────────────────────────
@@ -2359,6 +3300,8 @@ export function initForge({ api, el, toast, guard, saveDownload = null, exportPa
       el('h3', { class: 'forge-hero', text: running ? t`正在写这张卡` : draft.error ? t`写到一半停下了` : t`还差几步` }),
       overall,
       el('p', { class: 'forge-lead', text: running ? t`按方案一步步写：先写世界和角色，后面的参照前面的保持一致；最后检查一遍套话和前后矛盾。可以关掉窗口，回来再看。` : t`已经写好的部分都留着，从停下的地方接着写。` }),
+      investigatorPanel(draft),
+      missingBricksBanner(draft),
       el('ol', { class: 'write-steps' }, steps),
       draft.error ? el('div', { class: 'forge-error' }, [el('p', { text: draft.error.message }), running ? null : otherModel(draft.error)]) : null,
       el('div', { class: 'row' }, [
@@ -2435,7 +3378,8 @@ export function initForge({ api, el, toast, guard, saveDownload = null, exportPa
     const checks = card.checks ?? []
     const byOrder = [...card.entries].sort((a, b) => a.order - b.order)
     return el('div', { class: 'forge-polish' }, [
-      draft.error && draft.error.kind !== 'avatar' ? errorBlock(draft.error) : null,
+      draft.job?.kind === 'fill-bricks' ? busyBlock(draft) : draft.error && draft.error.kind !== 'avatar' ? errorBlock(draft.error) : null,
+      missingBricksBanner(draft),
       avatarHero(draft),
       el('section', { class: 'plan-card' }, [
         el('header', {}, [el('h4', { text: t`剧本` })]),
@@ -2470,9 +3414,10 @@ export function initForge({ api, el, toast, guard, saveDownload = null, exportPa
         draft.source ? el('p', { class: 'hint', text: t`名字只有一个字的条目会带上但先关着（一个字的关键词到处都会触发）。要用就在「修改角色卡」里给它加个长一点的关键词再打开。` }) : null,
         sourceRow(draft),
         ...byOrder.map(entry => entryBlock(entry, { busy, working: working(entry.name) })),
+        worldbookExtractBar(draft),
       ]),
       valuesPreview(draft),
-      rosterPreview(draft.plan),
+      newCharsExtractBar(draft, { voices: true }),
       el('section', { class: 'plan-card' }, [
         el('header', {}, [el('h4', { text: t`卡片信息` })]),
         pieceBlock({ target: 'description', title: t`角色描述（发给模型，几行速览）`, text: card.description, busy, noRewrite: true }),
@@ -2568,6 +3513,340 @@ export function initForge({ api, el, toast, guard, saveDownload = null, exportPa
       parts.push(el('details', { class: 'values-entry' }, [el('summary', { text: t`${entry.name}（此时发给模型的样子）` }), el('pre', { text: entry.text })]))
     }
     return parts
+  }
+
+  async function refreshActors() {
+    const actorsRes = await api('/api/actors').catch(() => null)
+    if (Array.isArray(actorsRes?.actors)) state.actors = actorsRes.actors
+    return state.actors
+  }
+
+  /** Actors in library matching a planned character by name or alias (hint only — never auto-linked). */
+  function actorNamesakesFor(char, actors = state.actors) {
+    const ownNames = new Set([char?.name, ...(char?.aliases ?? [])].map(s => String(s ?? '').trim().toLowerCase()).filter(Boolean))
+    if (!ownNames.size) return []
+    return (actors ?? []).filter(a => [a?.name, ...(a?.aliases ?? [])].some(s => ownNames.has(String(s ?? '').trim().toLowerCase())))
+  }
+
+  /**
+   * Reusable per-character cast destination panel ("新建人物" / "关联已有" / "仅留本剧").
+   * Shared by both the inline Forge bar and the pre-save confirmation dialog for new stories.
+   */
+  function buildCastPlanPanel(draft, { voices = false } = {}) {
+    const chars = draft?.plan?.characters ?? []
+    if (!chars.length) return null
+    const actors = state.actors ?? []
+    const actorsById = new Map(actors.map(a => [a.id, a]))
+    const bindings = Array.isArray(draft?.castBindings) ? draft.castBindings : []
+    const boundIds = new Set([...(draft?.actorIds ?? []), draft?.playerActorId].filter(Boolean))
+    const errBox = el('p', { class: 'hint forge-cast-error', hidden: true })
+    let voiceRows = new Map((draft.npcVoiceRows ?? []).map(row => [row.key, row]))
+    let aiVoiceControl = null
+    const castingLanguage = () => aiVoiceControl?.querySelector('[data-voice-pick-scope="language"]')?.value
+
+    const rows = chars.map(c => {
+      const key = String(c.id || c.name || '').trim()
+      const namesakes = actorNamesakesFor(c, actors)
+      const savedBinding = bindings.find(b => b.key === key) ?? (!c.id ? bindings.find(b => b.name && b.name === c.name) : null) ?? null
+      const savedValid = savedBinding && (savedBinding.mode === 'local' || (savedBinding.actorId && actorsById.has(savedBinding.actorId)))
+      const boundNamesake = namesakes.find(a => boundIds.has(a.id)) ?? null
+
+      let initMode = 'create'
+      let initActorId = namesakes[0]?.id ?? actors[0]?.id ?? ''
+      let initKind = 'npc'
+      let initLinkConfirmed = false
+
+      if (savedBinding?.confirmed && savedValid) {
+        initMode = savedBinding.mode
+        initKind = savedBinding.kind === 'pc' ? 'pc' : 'npc'
+        if (savedBinding.mode === 'link') {
+          initActorId = savedBinding.actorId
+          initLinkConfirmed = true
+        }
+      } else if (boundNamesake) {
+        initMode = 'link'
+        initActorId = boundNamesake.id
+        initKind = boundNamesake.kind === 'pc' ? 'pc' : 'npc'
+        initLinkConfirmed = true
+      }
+
+      const modeSel = el('select', { class: 'forge-cast-mode', 'aria-label': t`${c.name} 去向` }, [
+        el('option', { value: 'create', text: t`新建人物`, selected: initMode === 'create' }),
+        el('option', { value: 'link', text: t`关联已有`, selected: initMode === 'link', disabled: !actors.length }),
+        el('option', { value: 'local', text: t`仅留本剧`, selected: initMode === 'local' }),
+      ])
+      const roleSel = el('select', { class: 'forge-cast-role', 'aria-label': t`${c.name} 角色定位` }, [
+        el('option', { value: 'npc', text: 'NPC', selected: initKind !== 'pc' }),
+        el('option', { value: 'pc', text: t`主角 PC`, selected: initKind === 'pc' }),
+      ])
+
+      const sortedActors = [
+        ...namesakes,
+        ...actors.filter(a => !namesakes.some(n => n.id === a.id)),
+      ]
+      const actorSel = el('select', { class: 'forge-cast-actor', 'aria-label': t`${c.name} 关联人物卡` }, sortedActors.length
+        ? sortedActors.map(a => {
+            const isNamesake = namesakes.some(n => n.id === a.id)
+            const roleTag = a.kind === 'pc' ? 'PC' : 'NPC'
+            return el('option', {
+              value: a.id,
+              text: isNamesake ? t`${a.name}（${roleTag} · 同名参考）` : t`${a.name}（${roleTag}）`,
+              selected: a.id === initActorId,
+            })
+          })
+        : [el('option', { value: '', text: t`人物库暂无可用人物` })])
+      const linkCheck = el('input', { type: 'checkbox', class: 'forge-link-confirm', checked: initLinkConfirmed })
+      const linkCheckText = el('span')
+      const linkBox = el('div', { class: 'forge-cast-link-box' }, [
+        actorSel,
+        el('label', { class: 'forge-cast-link-check' }, [linkCheck, linkCheckText]),
+      ])
+
+      const boundDoneTag = savedValid && (savedBinding.mode === 'create' || savedBinding.mode === 'link') && savedBinding.actorId
+        ? el('span', { class: 'tag', text: savedBinding.mode === 'create' ? t`已新建并绑定` : t`已关联绑定` })
+        : null
+      const namesakeHint = namesakes.length
+        ? el('div', {
+            class: 'forge-cast-namesake hint',
+            text: t`提示：人物库已有同名/同别名「${namesakes.map(a => a.name).join(t`、`)}」（新建将创建新卡；如需关联请切到「关联已有」并打勾确认）`,
+          })
+        : null
+
+      const canSetVoice = () => voices && voiceRows.has(key) && (modeSel.value === 'local' || roleSel.value !== 'pc')
+      const currentVoice = () => {
+        const saved = voiceRows.get(key)
+        const selected = modeSel.value === 'link' && linkCheck.checked && actorsById.get(actorSel.value)
+        // Pending bindings have not reached the draft yet. Treat their original voice as assigned, too.
+        if (saved && selected?.voice && saved.origin !== 'story' && saved.voiceActorId !== selected.id) return { ...saved, voice: selected.voice, origin: 'actor' }
+        return saved
+      }
+      const voiceState = voices ? el('span', { class: 'forge-cast-voice-state' }) : null
+      const preview = voices && previewCastVoice ? el('button', {
+        type: 'button', class: 'btn ghost small forge-cast-voice-preview', text: t`试听`,
+        'aria-label': t`试听${c.name}的音色`, onclick: () => previewCastVoice(preview, currentVoice()?.voice || '', castingLanguage()),
+      }) : null
+      const editVoice = voices && createVoicePicker ? el('button', {
+        type: 'button', class: 'btn small forge-cast-voice-edit', disabled: Boolean(draft.job),
+        onclick: () => editNpcVoice(draft.id, currentVoice(), updateVoiceRows, castingLanguage),
+      }) : null
+      const voiceBox = voices ? el('div', { class: 'forge-cast-voice' }, [voiceState, preview, editVoice].filter(Boolean)) : null
+      const syncVoice = () => {
+        if (!voiceBox) return
+        voiceBox.hidden = !canSetVoice()
+        const info = currentVoice()
+        if (voiceBox.hidden || !info) return
+        const voice = info.voice
+        voiceState.textContent = voice ? castVoiceName?.(voice) || voice : info.keepDefault ? t`同对白音色` : t`未配音`
+        voiceState.title = info.origin === 'actor' ? t`沿用人物卡音色 · ${voice}` : voice || ''
+        if (preview) preview.disabled = Boolean(draft.job) || !voice
+        if (editVoice) editVoice.textContent = voice ? t`更换音色` : t`选择音色`
+      }
+
+      const syncRow = () => {
+        const mode = modeSel.value
+        roleSel.hidden = mode === 'local'
+        linkBox.hidden = mode !== 'link'
+        const chosen = actorsById.get(actorSel.value)
+        linkCheckText.textContent = chosen
+          ? t`确认关联已有「${chosen.name}」并参演本剧（不覆盖其基础人设）`
+          : t`确认关联选定人物并参演本剧`
+        syncVoice()
+        aiVoiceControl?.refreshScope?.()
+      }
+      actorSel.addEventListener('change', () => {
+        const chosen = actorsById.get(actorSel.value)
+        if (chosen) roleSel.value = chosen.kind === 'pc' ? 'pc' : 'npc'
+        // Switching to a different actor requires fresh explicit confirmation unless it matches the already confirmed bound one.
+        linkCheck.checked = Boolean(savedValid && savedBinding.mode === 'link' && savedBinding.actorId === actorSel.value && savedBinding.confirmed)
+        errBox.hidden = true
+        syncRow()
+      })
+      modeSel.addEventListener('change', () => {
+        errBox.hidden = true
+        syncRow()
+      })
+      linkCheck.addEventListener('change', () => { errBox.hidden = true; syncRow() })
+      roleSel.addEventListener('change', () => { errBox.hidden = true; syncRow() })
+      syncRow()
+
+      const row = el('div', { class: 'forge-cast-row', 'data-char-key': key }, [
+        el('div', { class: 'forge-cast-head' }, [
+          el('div', { class: 'forge-cast-who' }, [
+            el('b', { text: c.name }),
+            el('span', { class: 'tag off', text: c.kind === 'core' ? t`核心` : t`配角` }),
+            boundDoneTag,
+            c.identity ? el('span', { class: 'hint', text: c.identity }) : null,
+          ].filter(Boolean)),
+          el('div', { class: 'forge-cast-controls' }, [modeSel, roleSel]),
+          voiceBox,
+        ].filter(Boolean)),
+        linkBox,
+        namesakeHint,
+        voices && c.looks_tags ? el('details', { class: 'forge-cast-looks hint' }, [
+          el('summary', { text: t`立绘外观` }),
+          el('p', { text: [c.looks_tags, c.outfit_tags].filter(Boolean).join(' · ') }),
+        ]) : null,
+      ].filter(Boolean))
+
+      return { char: c, key, modeSel, roleSel, actorSel, linkCheck, row, canSetVoice, currentVoice, syncVoice }
+    })
+
+    const validate = () => {
+      const pcActorOrKey = new Set()
+      for (const r of rows) {
+        const mode = r.modeSel.value
+        if (mode === 'link') {
+          if (!r.actorSel.value) return t`请为「${r.char.name}」选择要关联的人物卡，或改为「新建人物」「仅留本剧」`
+          if (!r.linkCheck.checked) return t`请勾选确认「${r.char.name}」关联已有角色卡后再继续`
+        }
+        if (mode !== 'local' && r.roleSel.value === 'pc') {
+          pcActorOrKey.add(mode === 'link' ? `actor:${r.actorSel.value}` : `create:${r.key}`)
+        }
+      }
+      if (pcActorOrKey.size > 1) return t`一个故事只能设定 1 位主角 PC，请把多余角色改回 NPC`
+      return ''
+    }
+
+    const collectItems = () => rows.map(r => {
+      const mode = r.modeSel.value
+      const kind = r.roleSel.value === 'pc' ? 'pc' : 'npc'
+      return {
+        key: r.key,
+        name: r.char.name,
+        mode,
+        kind,
+        ...(mode === 'link' ? { actorId: r.actorSel.value, confirmed: r.linkCheck.checked } : {}),
+      }
+    })
+
+    const commit = async () => {
+      const msgText = validate()
+      if (msgText) {
+        errBox.textContent = msgText
+        errBox.hidden = false
+        throw new Error(msgText)
+      }
+      errBox.hidden = true
+      const res = await api(`/api/forge/${draft.id}/actors`, {
+        method: 'POST',
+        body: { items: collectItems(), bindToDraft: true },
+      })
+      await refreshActors()
+      await onActorsChanged?.()
+      if (res.draft) apply(res.draft)
+      return res
+    }
+
+    const node = el('div', { class: 'forge-cast-panel' }, [
+      el('div', { class: 'forge-cast-list' }, rows.map(r => r.row)),
+      errBox,
+    ])
+    // Updating a voice must preserve the unconfirmed destination, role and link controls on this form.
+    function updateVoiceRows(next) {
+      const current = state.draft
+      if (current?.id !== draft.id || current.stage !== 'polish' || current.updatedAt > next.updatedAt) return
+      if (!node.isConnected) { apply(next); return }
+      voiceRows = new Map((next.npcVoiceRows ?? []).map(row => [row.key, row]))
+      for (const row of rows) row.syncVoice()
+      state.draft = next
+      state.shown = mainKey(next)
+      updateFoot()
+      aiVoiceControl?.refreshScope?.()
+    }
+    const unvoiced = () => rows.filter(row => {
+      const info = row.currentVoice()
+      return row.canSetVoice() && !info.voice && !info.keepDefault
+    })
+    if (voices && createAiVoiceControl && draft.npcVoiceRows?.length && !draft.job) aiVoiceControl = createAiVoiceControl({
+      kind: 'cast', draftId: draft.id,
+      getTargets: () => unvoiced().map(({ key, char }) => {
+        const personality = typeof char.personality === 'string' ? char.personality
+          : [char.personality?.base, ...(char.personality?.main ?? []), ...(char.personality?.accent ?? [])].filter(Boolean).join(t`、`)
+        const profile = [char.identity, char.gender, char.age ? t`年龄 ${char.age}` : '', char.voice, personality, char.role, char.relationship].filter(Boolean).join(' · ')
+        return { key, name: char.name, profile }
+      }),
+      onApply: async (picks, scope) => {
+        if (!node.isConnected || !dialog.open || state.draft?.id !== draft.id || state.draft.stage !== 'polish') return 0
+        const allowed = new Set(unvoiced().map(row => row.key))
+        const fillMissingRosterVoices = picks.filter(pick => allowed.has(pick.key))
+        if (!fillMissingRosterVoices.length) return 0
+        const next = await api(`/api/forge/${draft.id}`, { method: 'PUT', body: { fillMissingRosterVoices, voicePickScope: scope } })
+        updateVoiceRows(next)
+        return next.filledVoiceCount
+      },
+    })
+    return { node, rows, errBox, validate, collectItems, commit, aiVoiceControl }
+  }
+
+  /** Allow previewing & binding all planned characters via 新建人物 / 关联已有 / 仅留本剧. */
+  function newCharsExtractBar(draft, { voices = false } = {}) {
+    const panel = buildCastPlanPanel(draft, { voices })
+    if (!panel) return null
+    const applyBtn = el('button', {
+      type: 'button',
+      class: 'btn small primary',
+      text: t`✨ 确认存入人物库`,
+      onclick: guard(async () => {
+        const res = await panel.commit()
+        const count = (res.created?.length ?? 0) + (res.linked?.length ?? 0)
+        toast(count ? t`已更新 ${count} 位角色的人物库绑定（新建 ${res.created?.length ?? 0}，关联 ${res.linked?.length ?? 0}）` : t`已更新角色去向设定（仅留本剧）`)
+      }),
+    })
+    return el('div', { class: 'plan-card lamp forge-cast-bar', ...(voices ? { 'data-forge-section': 'cast' } : {}) }, [
+      el('div', { class: 'row', style: 'justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap' }, [
+        el('div', { style: 'min-width:0;flex:1 1 220px' }, [
+          el('b', { text: voices ? t`登场人物` : t`角色去向与存入人物库` }),
+          el('p', { class: 'hint', style: 'margin:2px 0 0', text: voices ? t`选择人物去向，给 NPC 配音。音色随草稿保存，保存故事后用于朗读。` : t`人物库保存基础人设；立绘、LoRA、音色与阶段关系由本故事保存。同名只作提示，关联已有卡需打勾确认。` }),
+        ]),
+        applyBtn,
+      ]),
+      panel.aiVoiceControl, panel.node,
+    ].filter(Boolean))
+  }
+
+  const editNpcVoice = guard(async (draftId, row, onSaved = apply, getLanguage = null) => {
+    let value = row.voice
+    const picker = await createVoicePicker({ value, empty: t`同对白音色`, getLanguage, onChange: voice => { value = voice } })
+    if (!dialog.open || state.draft?.id !== draftId || state.draft.stage !== 'polish') return
+    const cancel = el('button', { type: 'button', class: 'btn ghost', text: t`取消`, onclick: () => sheet.close() })
+    const save = el('button', { type: 'button', class: 'btn primary', text: t`保存到草稿`, onclick: guard(async () => {
+      save.disabled = cancel.disabled = true
+      try {
+        if (value !== row.voice) {
+          const next = await api(`/api/forge/${draftId}`, { method: 'PUT', body: { rosterVoice: { key: row.key, voice: value } } })
+          if (state.draft?.id === draftId) onSaved(next)
+        }
+        sheet.close()
+      } finally {
+        save.disabled = cancel.disabled = false
+      }
+    }) })
+    const sheet = el('dialog', { class: 'dialog', 'aria-label': t`NPC 音色`, oncancel: event => { if (save.disabled) event.preventDefault() } }, [
+      el('h2', { text: row.name }), picker, el('div', { class: 'row end' }, [cancel, save]),
+    ])
+    document.body.append(sheet)
+    sheet.addEventListener('close', () => sheet.remove(), { once: true })
+    sheet.showModal()
+  })
+
+  /** Extract the plan/written lore entries into a reusable standalone worldbook in the user's library. */
+  function worldbookExtractBar(draft) {
+    if (!draft?.plan && !draft?.card) return null
+    const already = Boolean(draft.extractedBookId)
+    return el('div', { class: 'plan-card lamp', style: 'display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-top:8px' }, [
+      el('span', { class: 'hint', text: already ? t`已沉淀一份独立世界书并挂载，修改设定后可点击同步更新，供其他故事复用。` : t`可将本故事的世界观、地点、势力与设定词条沉淀为独立世界书，供其他故事复用。` }),
+      el('button', {
+        type: 'button',
+        class: 'btn small primary',
+        text: already ? t`🔄 同步更新独立世界书` : t`📚 沉淀为独立世界书`,
+        onclick: guard(async () => {
+          const res = await api(`/api/forge/${draft.id}/worldbook`, { method: 'POST', body: { mount: true } })
+          await onBooksChanged?.()
+          if (res.draft) apply(res.draft)
+          toast(t`已沉淀世界书「${res.book?.name || ''}」（${res.entryCount ?? 0} 条词条）`)
+        }),
+      }),
+    ])
   }
 
   /** Who goes into 配图与朗读 → 角色名册 when the card is saved, and how they look there. */
@@ -2701,16 +3980,26 @@ export function initForge({ api, el, toast, guard, saveDownload = null, exportPa
 
   // ─── Actions ──────────────────────────────────────────────────────────
   const start = guard(async () => {
-    const text = state.idea.trim()
-    if (!text && !state.references.length) {
+    if (state.bookPick) return
+    const text = state.idea.trim() || state.originalOpening?.query || ''
+    if (!text && !state.references.length && !state.worldbookIds.length && !state.referenceBookIds.length && !state.originalOpening) {
       toast(t`先说说你想要一张什么样的卡，一句话也行`)
       return
     }
     await offerCopy(text, state.references, changeHomeMode)
-    const draft = await api('/api/forge', { method: 'POST', body: { text, model: state.homeModel, options: state.options, references: state.references } })
+    const original = state.originalOpening
+    const draft = await api('/api/forge', { method: 'POST', body: { text, model: state.homeModel, options: state.options, references: state.references, actorIds: state.actorIds, playerActorId: state.playerActorId, worldbookIds: state.worldbookIds, referenceBookIds: state.referenceBookIds,
+      ...(original ? { originalOpening: { bookId: original.bookId, previewId: original.previewId, characterId: original.characterId } } : {}) } })
     state.idea = ''
+    state.originalOpening = null
+    state.originalSearch = null
     state.ideas = []
     state.references = []
+    state.actorIds = []
+    state.playerActorId = ''
+    state.worldbookIds = []
+    state.referenceBookIds = []
+    state.bookPick = false
     state.homeReading = ''
     apply(draft)
   })
@@ -2820,8 +4109,22 @@ export function initForge({ api, el, toast, guard, saveDownload = null, exportPa
     apply(next)
   })
 
+  async function refreshOnMissingBricks(error, draftId) {
+    if (!Array.isArray(error?.missingBricks) || state.draft?.id !== draftId) return
+    const latest = await api(`/api/forge/${draftId}`).catch(() => null)
+    if (latest && state.draft?.id === draftId) apply(latest)
+  }
+
   // `model`: 换这个模型重写, another model for this retry only.
-  const retry = guard(async (model = '') => apply(await api(`/api/forge/${state.draft.id}/retry`, { method: 'POST', body: model ? { model } : {} })))
+  const retry = guard(async (model = '') => {
+    const draftId = state.draft?.id
+    try {
+      apply(await api(`/api/forge/${draftId}/retry`, { method: 'POST', body: model ? { model } : {} }))
+    } catch (error) {
+      await refreshOnMissingBricks(error, draftId)
+      throw error
+    }
+  })
   const undo = guard(async () => {
     if (!confirm(t`撤回你上一次的回答和向导对它的回复？`)) return
     apply(await api(`/api/forge/${state.draft.id}/undo`, { method: 'POST' }))
@@ -2835,7 +4138,12 @@ export function initForge({ api, el, toast, guard, saveDownload = null, exportPa
     if (draft.card?.writtenAt && !restart) return setStage('polish')
     if (restart && !confirm(t`按现在的方案从头再写一遍？已经写好的内容和你的修改都会被替换（头像保留）。`)) return
     state.open = new Set()
-    apply(await api(`/api/forge/${draft.id}/write`, { method: 'POST', body: { restart } }))
+    try {
+      apply(await api(`/api/forge/${draft.id}/write`, { method: 'POST', body: { restart } }))
+    } catch (error) {
+      await refreshOnMissingBricks(error, draft.id)
+      throw error
+    }
   })
 
   const rewrite = guard(async (target, note) => {
@@ -2882,28 +4190,118 @@ export function initForge({ api, el, toast, guard, saveDownload = null, exportPa
     apply(await api(`/api/forge/${state.draft.id}/avatar`, { method: 'PUT', body: { image } }))
   })
 
-  const saveCard = guard(async () => {
+  async function saveDraftCard() {
+    if (state.saving) return null
     const draft = state.draft
+    state.saving = true
+    updateFoot()
+    try {
+      return await saveDraftCardNow(draft)
+    } finally {
+      state.saving = false
+      updateFoot()
+    }
+  }
+
+  /** Before saving a new story card, confirm how planned characters map to Actor Library / local roster / defaultCast. */
+  async function confirmCastBeforeSave(draft) {
+    if (draft.card?.savedCardId || !(draft.plan?.characters?.length)) return draft
+    await refreshActors()
+    const latest = state.draft?.id === draft.id ? state.draft : draft
+    const panel = buildCastPlanPanel(latest)
+    if (!panel) return latest
+    const hasCreationBrick = (latest.options?.bricks ?? []).includes('creation')
+    return await new Promise(resolve => {
+      let settled = false
+      const busyNote = el('span', { class: 'hint', hidden: true, text: t`正在保存人物设定…` })
+      const cancelBtn = el('button', { type: 'button', class: 'btn ghost', text: t`取消保存` })
+      const confirmBtn = el('button', { type: 'button', class: 'btn primary', text: t`确认人选并保存故事卡` })
+      const dialog = el('dialog', { class: 'dialog forge-cast-dialog' }, [
+        el('h2', { text: t`保存新故事 · 确认人物去向` }),
+        el('p', { class: 'hint', text: t`保存后将把已确认的人物卡写入新对话默认阵容并在角色名册关联 actorId。人物库保存基础人设，本剧立绘、LoRA、音色与阶段关系留在故事中。` }),
+        hasCreationBrick
+          ? el('p', { class: 'hint', text: t`当前启用了「开局捏人问卷」：若将某位角色设为「主角 PC」，将改用该人物卡开局并自动取消问卷。` })
+          : null,
+        panel.node,
+        el('div', { class: 'row forge-copy-actions', style: 'margin-top:12px;align-items:center' }, [busyNote, cancelBtn, confirmBtn]),
+      ].filter(Boolean))
+      const done = value => {
+        if (settled) return
+        settled = true
+        dialog.close()
+        dialog.remove()
+        resolve(value)
+      }
+      cancelBtn.onclick = () => done(null)
+      dialog.oncancel = event => {
+        event.preventDefault()
+        done(null)
+      }
+      confirmBtn.onclick = async () => {
+        confirmBtn.disabled = true
+        cancelBtn.disabled = true
+        busyNote.hidden = false
+        try {
+          const res = await panel.commit()
+          done(res?.draft ?? state.draft ?? latest)
+        } catch {
+          confirmBtn.disabled = false
+          cancelBtn.disabled = false
+          busyNote.hidden = true
+        }
+      }
+      document.body.append(dialog)
+      dialog.showModal()
+    })
+  }
+
+  async function saveDraftCardNow(draft) {
+    const readyDraft = await confirmCastBeforeSave(draft)
+    if (!readyDraft) return null
+    draft = readyDraft
     const avatar = draft.card.avatar ? await pngOf(`/api/forge/${draft.id}/avatar?t=${encodeURIComponent(draft.card.avatar.at)}`) : nameCard(draft.plan.name)
-    let result = await api(`/api/forge/${draft.id}/save`, { method: 'POST', body: { avatar, ask: true } })
+    let result
+    try {
+      result = await api(`/api/forge/${draft.id}/save`, { method: 'POST', body: { avatar, ask: true } })
+    } catch (error) {
+      await refreshOnMissingBricks(error, draft.id)
+      throw error
+    }
     // Edited since in 修改角色卡 or 检查这张卡 (say from 试玩体检 here): updating puts the draft back over that.
     if (result.changedElsewhere) {
-      const picture = result.pictureChanged ? `\n\n${t`头像在别处换过：更新会换回向导里的头像，现在这张收进「旧图」，在「修改角色卡」里还能换回来。`}` : ''
-      if (!confirm(t`「${result.card.name}」保存之后在别处改过（比如「修改角色卡」「检查这张卡」）。更新会用向导里的内容整张换掉，那些修改会没有。还要更新吗？` + picture)) return
-      result = await api(`/api/forge/${draft.id}/save`, { method: 'POST', body: { avatar } })
+      const picture = result.pictureChanged ? `\n\n${t`头像在别处换过：更新会换回向导里的头像，现在这张收进「旧图」，在「编辑故事」里还能换回来。`}` : ''
+      if (!confirm(t`「${result.card.name}」保存之后在别处改过（比如「编辑故事」「检查故事」）。更新会用向导里的内容整张换掉，那些修改会没有。还要更新吗？` + picture)) return
+      try {
+        result = await api(`/api/forge/${draft.id}/save`, { method: 'POST', body: { avatar } })
+      } catch (error) {
+        await refreshOnMissingBricks(error, draft.id)
+        throw error
+      }
     }
+    if (state.draft?.id !== draft.id) return null
     apply(result.draft)
     await onCardSaved?.(result.card.id)
     if (result.plotWriting) toast(t`剧本在后台写，写好后在「修改角色卡 → 剧本」里，开新对话时也能选。`, 8000)
     if (result.updated) toast(t`「${result.card.name}」已更新，原来的对话都还在。`)
-    else toast(t`已保存为角色卡「${result.card.name}」，在左边的角色卡列表里。角色名册（长相、衣着）也一起建好了。`, 8000, { action: { text: t`写一张新卡`, run: () => goHome() } })
-  })
+    else toast(t`已保存为故事「${result.card.name}」，在左边的故事列表里。登场人物名册（长相、衣着）也一起建好了。`, 8000, { action: { text: t`写一个新故事`, run: () => goHome() } })
+    return result.card.id
+  }
+
+  const saveCard = guard(saveDraftCard)
+
+  async function cardForPlay() {
+    const { card, options } = state.draft
+    if (!card.savedCardId || (options.ruleSystem === COC7 && card.changedSinceSave)) return saveDraftCard()
+    return card.savedCardId
+  }
 
   const startChat = guard(async () => {
-    const id = state.draft?.card?.savedCardId
-    if (!id) return
+    const draftId = state.draft.id
+    const cast = { actorIds: state.draft?.actorIds ?? [], playerActorId: state.draft?.playerActorId ?? '' }
+    const id = await cardForPlay()
+    if (!id || state.draft?.id !== draftId || !dialog.open) return
     dialog.close()
-    await startChatWith?.(id)
+    await startChatWith?.(id, cast)
   })
 
   // 试玩体检 on the saved card, over this window: closing it comes back here.
@@ -2915,20 +4313,21 @@ export function initForge({ api, el, toast, guard, saveDownload = null, exportPa
 
   // 做成视觉小说: a new chat with the card, in the mode, and its pictures drawn (the plan's places get backgrounds).
   const startVn = guard(async () => {
-    // Not saved yet: saved first (the visual novel plays the saved card).
-    if (!state.draft?.card?.savedCardId) await saveCard()
-    const id = state.draft?.card?.savedCardId
-    if (!id) return
+    const draftId = state.draft.id
+    const cast = { actorIds: state.draft?.actorIds ?? [], playerActorId: state.draft?.playerActorId ?? '' }
+    const id = await cardForPlay()
+    if (!id || state.draft?.id !== draftId || !dialog.open) return
     const places = (state.draft.plan?.world?.places ?? []).map(place => place.name)
     dialog.close()
-    await makeVisualNovel?.(id, places)
+    await makeVisualNovel?.(id, places, cast)
   })
 
   /** 门面 → 备齐门面图: the card saved first (pictures are a saved card's), then its 立绘, 表情 and places drawn. */
   const preparePictures = guard(async ({ faces = true, scenes = true, forms = true, map = true, creation = true } = {}) => {
-    if (!state.draft?.card?.savedCardId) await saveCard()
-    const id = state.draft?.card?.savedCardId
-    if (!id) return
+    const draftId = state.draft?.id
+    if (!draftId) return
+    const id = state.draft.card?.savedCardId || await saveDraftCard()
+    if (!id || state.draft?.id !== draftId || !dialog.open) return
     const places = scenes ? (state.draft.plan?.world?.places ?? []).map(place => place.name) : []
     const extra = extraPictures(state.draft.plan)
     // 形态 are in the cast once saved (rosterOf): not ticked, they are left undrawn for now.
@@ -3046,6 +4445,8 @@ export function initForge({ api, el, toast, guard, saveDownload = null, exportPa
 
   // Closed while something is being written: it goes on on the server, and the chip follows it.
   dialog.addEventListener('close', () => {
+    state.originalPage?.dispose()
+    state.originalPage = null
     clearTimeout(state.poll)
     watchBackground()
     onClosed?.()
@@ -3059,8 +4460,12 @@ export function initForge({ api, el, toast, guard, saveDownload = null, exportPa
       chip.hidden = true
       if (!view.main) layout()
       await loadModels()
-      const persona = await api('/api/persona').catch(() => null)
+      const [persona, actorsRes] = await Promise.all([
+        api('/api/persona').catch(() => null),
+        api('/api/actors').catch(() => null),
+      ])
       state.settingsName = /^(你|you)?$/i.test(String(persona?.name ?? '').trim()) ? '' : persona.name.trim()
+      state.actors = Array.isArray(actorsRes?.actors) ? actorsRes.actors : []
       if (!dialog.open) dialog.showModal()
       if (id) await openDraft(id)
       else if (state.draft) {

@@ -6,11 +6,14 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import path from 'node:path'
 import { cleanProxySetting } from './proxy.mjs'
+import { cleanReplyPace } from './reply-pace.mjs'
 import { cleanBasic, cleanBuiltinEdits, cleanVn } from '../web/shared/basic.js'
 import { cleanAppearance } from '../web/shared/appearance.js'
 import { cleanList, DEFAULT_ITEM, defaultOf } from '../web/shared/personas.js'
 import { cleanCompaction, cleanMemory, cleanToolPrompts } from './context.mjs'
 import { span } from './perf.mjs'
+import { createActors } from './actors.mjs'
+import { createCastBatchManager } from './cast-batch.mjs'
 
 /** @param dir - the edition's folder under the home directory (edition.mjs dataDir). */
 export function defaultDataRoot(dir = '.agent-tavern') {
@@ -28,9 +31,10 @@ function checkId(id) {
   return id
 }
 
-export function httpError(status, message) {
+export function httpError(status, message, extra = null) {
   const error = new Error(message)
   error.status = status
+  if (extra && typeof extra === 'object') Object.assign(error, extra)
   return error
 }
 
@@ -215,7 +219,7 @@ export async function renameOver(from, to) {
  * Read-change-save, one at a time per key: two at once, each saving what it read, lost the other's change.
  * A section already holding the key (a helper it calls) goes straight on, so nesting never waits on itself.
  */
-function createLocks() {
+export function createLocks() {
   const tails = new Map() // key → the latest section's promise
   const held = new AsyncLocalStorage() // the keys the running code holds
   return function locked(key, fn) {
@@ -247,9 +251,30 @@ async function listJson(dir, damaged) {
   return items
 }
 
+export const DEFAULT_LOCAL_EMBEDDING = Object.freeze({ url: 'http://127.0.0.1:11434', model: 'qwen3-embedding:0.6b' })
+
+export function localEmbeddingUrl(value) {
+  const url = typeof value === 'string' ? URL.parse(value.trim()) : null
+  if (!url || url.protocol !== 'http:' || !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
+      || url.username || url.password || url.href !== url.origin + '/') {
+    throw httpError(400, '请输入本机 Ollama 的 HTTP 服务地址，例如 http://127.0.0.1:11434。')
+  }
+  return url.origin
+}
+
+export function cleanLocalEmbedding(value) {
+  const url = localEmbeddingUrl(value?.url)
+  const model = typeof value?.model === 'string' ? value.model.trim() : ''
+  if (!/^[a-z0-9][a-z0-9_.:/-]{0,159}$/i.test(model)) throw httpError(400, '请输入有效的 Ollama 模型名称。')
+  return { url, model }
+}
+
 export const DEFAULT_SETTINGS = Object.freeze({
   model: 'sonnet',
+  localEmbedding: DEFAULT_LOCAL_EMBEDDING,
   effort: 'low',
+  codexEfforts: Object.freeze({}),
+  modelEfforts: Object.freeze({}),
   thinking: 'off',
   showReasoning: false, // 显示思考过程: the model's own thinking, when its API gives it, shown folded above each reply
   language: '简体中文', // the language the model writes the story in
@@ -259,7 +284,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   stateRefreshEvery: 5,
   statePresent: true, // 只发在场角色的变量: a long state goes without the groups of characters not around (present.mjs)
   autoFillUpdate: true, // 自动补写变量: a reply without a readable update block gets one right after the turn
-  autoFillChoices: true, // 自动补写选项: a built-in preset's reply without its <choices> gets them right after the turn
+  autoFillChoices: 'preset', // Booleans remain compatible with the upstream on/off setting.
   autoContinue: true, // 自动续写: a reply cut at the output limit is written on from there, into the same reply
   replyToTop: true, // a reply written to its end is shown from its first line (not in the visual novel mode)
   dynamicStrip: 'rare', // when piled-up <动态设定> copies are stripped: 'often' | 'rare' | 'off' (dynamic.mjs)
@@ -271,6 +296,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   memory: null, // 长期记忆（Beta）: { enabled, tidy: { enabled, every, model }, budget } (memory.mjs cleanMemory); null = all off
   toolPrompts: null, // 内置功能的附加提示词: { memory, check, forge, helper } (context.mjs cleanToolPrompts); null = none
   replyLength: 0, // target reply length in characters; 0 = no requirement
+  defaultReplyPace: null,
   presetId: '', // SillyTavern preset for new chats; empty = the built-in preset (basic.mjs)
   basic: null, // the built-in preset's options (web/shared/basic.js); null = their defaults
   vn: null, // the visual novel preset's (视觉小说预设, the same file); null = its defaults
@@ -410,10 +436,19 @@ export function createStore(root = defaultDataRoot(), { subscription = true, lan
   /** The settings a saved file means, cleaned as every read cleans them. */
   const settingsFrom = file => {
     const saved = { ...DEFAULT_SETTINGS, ...file }
+    try {
+      saved.localEmbedding = cleanLocalEmbedding(saved.localEmbedding)
+    } catch (error) {
+      if (error.status !== 400) throw error
+      saved.localEmbedding = DEFAULT_LOCAL_EMBEDDING
+    }
     return lockSettings({ ...saved, basic: cleanBasic(saved.basic), vn: cleanVn(saved.vn), basicEdits: cleanBuiltinEdits(saved.basicEdits), vnEdits: cleanBuiltinEdits(saved.vnEdits), appearance: cleanAppearance(saved.appearance), globalBookIds: cleanIds(saved.globalBookIds), globalVars: cleanVars(saved.globalVars), pluginWriters: cleanPluginWriters(saved.pluginWriters), workshopRegexSeen: (Array.isArray(saved.workshopRegexSeen) ? saved.workshopRegexSeen : []).filter(one => /^[0-9a-f]{64}$/.test(String(one))).slice(-2000), compaction: cleanCompaction(saved.compaction), memory: cleanMemory(saved.memory), toolPrompts: cleanToolPrompts(saved.toolPrompts), quickReplies: cleanQuickReplies(saved.quickReplies) })
   }
 
-  return {
+  const actors = createActors(root)
+  let castBatch
+
+  const store = {
     dirs,
     /** Call `listener({ kind: 'chat' | 'card', id, cardId?, deleted? })` on each change; returns the way to stop. */
     onChange(listener) {
@@ -436,8 +471,13 @@ export function createStore(root = defaultDataRoot(), { subscription = true, lan
     withChat(id, fn) {
       return locked(`chat:${id}`, fn)
     },
+    /** Run `fn` (its getCard … saveCard of card `id`) serialized against other writers on that card. */
+    withCard(id, fn) {
+      return locked(`card:${checkId(id)}`, fn)
+    },
     async init() {
       for (const dir of Object.values(dirs)) await mkdir(dir, { recursive: true })
+      await castBatch.recoverCastSaves()
     },
 
     async getSettings() {
@@ -459,13 +499,40 @@ export function createStore(root = defaultDataRoot(), { subscription = true, lan
         for (const key of Object.keys(DEFAULT_SETTINGS)) {
           if (patch[key] !== undefined) next[key] = patch[key]
         }
+        if (patch.codexEffortPatch && typeof patch.codexEffortPatch === 'object' && !Array.isArray(patch.codexEffortPatch)) {
+          next.codexEfforts = { ...current.codexEfforts }
+          for (const [model, effort] of Object.entries(patch.codexEffortPatch).slice(0, 100)) {
+            if (!/^[a-z0-9][a-z0-9._-]{0,159}$/.test(model) || model === 'constructor' || model === 'prototype') continue
+            if (effort === '') delete next.codexEfforts[model]
+            else if (typeof effort === 'string' && /^[a-z][a-z0-9_-]{0,23}$/.test(effort)) next.codexEfforts[model] = effort
+          }
+        }
+        if (patch.modelEffortPatch) {
+          next.modelEfforts = { ...current.modelEfforts }
+          for (const role of ['chat', 'helper']) {
+            const edits = patch.modelEffortPatch[role]
+            if (!edits || typeof edits !== 'object' || Array.isArray(edits)) continue
+            const saved = { ...next.modelEfforts[role] }
+            for (const [ref, effort] of Object.entries(edits).slice(0, 200)) {
+              if (/^[a-z0-9][a-z0-9_-]{0,31}\/[a-z0-9][a-z0-9_.:/-]{0,199}$/i.test(ref) &&
+                  typeof effort === 'string' && /^(?:[a-z][a-z0-9_-]{0,23})?$/.test(effort)) saved[ref] = effort
+            }
+            next.modelEfforts[role] = saved
+          }
+        }
+        if (patch.defaultReplyPace !== undefined) {
+          const pace = cleanReplyPace(patch.defaultReplyPace)
+          if (pace === undefined) throw httpError(400, '全局回复节奏设置无效。')
+          next.defaultReplyPace = pace
+        }
+        if (patch.localEmbedding !== undefined) next.localEmbedding = cleanLocalEmbedding(patch.localEmbedding)
         if (next.listen !== 'lan') next.listen = 'local'
         if (next.subscription !== 'off') next.subscription = 'on'
         next.proxy = cleanProxySetting(next.proxy)
         if (!['often', 'rare', 'off'].includes(next.dynamicStrip)) next.dynamicStrip = 'rare'
         if (!['off', 'keyword', 'all'].includes(next.worldRecursion)) next.worldRecursion = 'off'
         next.autoFillUpdate = next.autoFillUpdate !== false
-        next.autoFillChoices = next.autoFillChoices !== false
+        if (typeof next.autoFillChoices !== 'boolean') next.autoFillChoices = 'preset'
         next.autoContinue = next.autoContinue !== false
         next.statePresent = next.statePresent !== false
         next.replyToTop = next.replyToTop !== false
@@ -797,19 +864,49 @@ export function createStore(root = defaultDataRoot(), { subscription = true, lan
       return chat
     },
     /** `keepTime`: a change no one made to the story (housekeeping): the chat keeps its place in the lists. */
-    async saveChat(chat, { keepTime = false } = {}) {
+    async saveChat(chat, { keepTime = false, silent = false } = {}) {
+      castBatch.assertNotBlocked({ chatId: chat.id })
       if (!keepTime || !chat.updatedAt) chat.updatedAt = new Date().toISOString()
       const timing = span('chat.write')
       await writeJson(chatFile(chat.id), chat)
       timing()
-      changed({ kind: 'chat', id: chat.id, cardId: chat.cardId })
+      if (!silent) changed({ kind: 'chat', id: chat.id, cardId: chat.cardId })
       return chat
     },
-    async deleteChat(id) {
-      await rm(chatFile(id), { force: true })
-      changed({ kind: 'chat', id, deleted: true })
+    async restoreChat(chat) {
+      await writeJson(chatFile(chat.id), chat)
+      return chat
     },
+    deleteChat(id) {
+      return locked(`chat:${id}`, async () => {
+        castBatch.assertNotBlocked({ chatId: id })
+        await rm(chatFile(id), { force: true })
+        changed({ kind: 'chat', id, deleted: true })
+      })
+    },
+    writeJournalFile: writeJson,
+    removeJournalFile: file => rm(file, { force: true }),
+    actors,
+    commitCastSaveBatch: plan => castBatch.commitCastSaveBatch(plan),
+    recoverCastSaves: () => castBatch.recoverCastSaves(),
   }
+
+  castBatch = createCastBatchManager({
+    root,
+    getChat: id => store.getChat(id),
+    saveChatSilent: chat => store.saveChat(chat, { silent: true }),
+    restoreChat: chat => store.restoreChat(chat),
+    withChat: (id, fn) => store.withChat(id, fn),
+    actors,
+    writeJson: (file, journal) => store.writeJournalFile(file, journal),
+    readJsonFile,
+    removeFile: file => store.removeJournalFile(file),
+    httpError,
+    notifyChange: changed,
+  })
+  actors.setWriteGuard(actorId => castBatch.assertNotBlocked({ actorIds: [actorId] }))
+
+  return store
 }
 
 function pick(object, keys) {

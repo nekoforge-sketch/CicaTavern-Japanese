@@ -47,9 +47,9 @@ const SETTINGS_OF = {
   books: ['globalBookIds'],
   providers: ['model', 'media'],
 }
-const LOCAL_SETTINGS = new Set(['listen', 'proxy', 'subscription', 'privacyNotice'])
+const LOCAL_SETTINGS = new Set(['listen', 'proxy', 'subscription', 'privacyNotice', 'localEmbedding'])
 // 配图 and 朗读 settings that name this machine's own services.
-const LOCAL_MEDIA = ['comfyUrl', 'sdUrl', 'ttsUrl']
+const LOCAL_MEDIA = ['comfyUrl', 'sdUrl', 'ttsUrl', 'sttUrl', 'sttLocalModel']
 
 const settingsKind = key => Object.keys(SETTINGS_OF).find(kind => SETTINGS_OF[kind].includes(key)) ?? 'settings'
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b)
@@ -1000,8 +1000,8 @@ export function createBackup(store, { version = '0.0.0', edition = '', platform 
     }
     if (isRecord(patch.media)) {
       // This device's own addresses stay; a value this build would refuse leaves the 配图 and 朗读 settings as they are.
-      const local = Object.fromEntries(LOCAL_MEDIA.filter(key => current.media?.[key] !== undefined).map(key => [key, current.media[key]]))
-      patch.media = { ...current.media, ...patch.media, ...local }
+      const incomingMedia = Object.fromEntries(Object.entries(patch.media).filter(([key]) => !LOCAL_MEDIA.includes(key)))
+      patch.media = { ...current.media, ...incomingMedia }
       try {
         cleanMedia(patch.media)
       } catch {

@@ -8,6 +8,7 @@ import { risuBlocks } from './shared/risu.js'
 import { CHOICES_BLOCK, REASONING, SELF_CHECK_BLOCK, TIME_BOX_BLOCK } from './shared/basic.js'
 import { frameKeys, frameShim, libraryTags, replaceViewportHeight } from './compat.js'
 import { mayUseIndexedDb } from './frame-idb.js'
+import { hideCocProposal } from './shared/game/coc7.js'
 
 const PLACEHOLDER = /<StatusPlaceHolderImpl\s*\/>/i
 // Written here, not imported from shared/plot.js: this file loads with the page, and a new file is only served once the
@@ -96,10 +97,11 @@ export function blockShown(text, partial = false) {
 }
 
 /** Text streamed so far, with finished bookkeeping blocks removed and an unfinished one hidden. */
-export function streamingText(text) {
-  const written = guarded(stripHidden(String(text ?? '')), out => out.replace(OPEN_HIDDEN, '').replace(OPEN_PLOT_MARK, '')).trimEnd()
+export function streamingText(text, coc7 = false) {
+  const source = String(text ?? '')
+  const written = guarded(stripHidden(coc7 ? hideCocProposal(source) : source), out => out.replace(OPEN_HIDDEN, '').replace(OPEN_PLOT_MARK, '')).trimEnd()
   // What comes after a stop will not be kept: it does not show on the way either.
-  return blockShown(shownMarks ? shownMarks.strip(shownMarks.cut(written)) : written, true)
+  return blockShown(!coc7 && shownMarks ? shownMarks.strip(shownMarks.cut(written)) : written, true)
 }
 
 export function usesStatusPlaceholder(scripts) {
@@ -121,11 +123,11 @@ export function withoutOwnStatus(scripts) {
  * @param withStatus - append the MVU status placeholder (the latest reply only).
  * @param variables - { local, global }: the chat's and the app's variables, for {{getvar::…}} and the like.
  */
-export function displayOf(node, { scripts, names, depth, withStatus, variables = {} }) {
+export function displayOf(node, { scripts, names, depth, withStatus, variables = {}, coc7 = false }) {
   // Before the regex: the words come out of what was written, not out of the HTML a card's regex builds.
   let text = blockShown(node.raw ?? node.text ?? '')
   if (node.role === 'user' && !scripts.length) return text
-  if (shownMarks && node.role !== 'user') text = shownMarks.strip(text)
+  if (!coc7 && shownMarks && node.role !== 'user') text = shownMarks.strip(text)
   // The status bar always goes after the story: models often write the placeholder first,
   // or before their variable-update block.
   if (withStatus || PLACEHOLDER.test(text)) text = `${text.replace(/<StatusPlaceHolderImpl\s*\/>/gi, '').trimEnd()}\n\n<StatusPlaceHolderImpl/>`

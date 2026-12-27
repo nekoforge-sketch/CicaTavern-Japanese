@@ -20,7 +20,7 @@ import { keepToSchema } from '../schema.mjs'
 import { decoratorsOf, hasTemplate, splitDecorators, templateSyntaxError } from '../template.mjs'
 import { EXTENSIBLE_MARK, entryText, initialState, inPrefix, isConstant, isDynamic, isInitvar } from '../worldbook.mjs'
 import { DICE_TOKEN, JUDGE, KEPT_DEPTH, RULE_TAGS, SELF_CHECK, WORLD_TOKEN, diceLine, diceScript, eventLine, eventScript, eventToken, judgeScripts, readDraw, selfCheckScripts, tokenFind, worldLine, worldMoveScript } from './bricks.mjs'
-import { CREATION_TAG, creationOf } from './creation.mjs'
+import { CREATION_TAG, PAGE_SCRIPT, creationOf, formScript } from './creation.mjs'
 import { drawsOwnBar, statusChange, statusLines } from './status.mjs'
 import { onOf } from './regex-edit.mjs'
 import { INIT_BLOCK, madeHere } from './st-export.mjs'
@@ -553,8 +553,9 @@ export function bricksOf(card) {
   })
   const page = scripts.find(script => script.findRegex.includes('CreationPage')) ?? null
   const opening = greetingList(card).some(text => text.includes(CREATION_TAG))
-  const mark = creationOf(scripts)?.mark.trim() ?? ''
-  const creation = page || opening ? { page, opening, mark, rule: live.find(entry => entry.keys.includes(mark)) ?? null } : null
+  const mark = (creationOf(scripts)?.mark ?? (card.creation ? '【建角】' : '')).trim()
+  const nativeCreation = Boolean(card.creation?.fields?.length)
+  const creation = nativeCreation || page || opening ? { native: nativeCreation, page, opening, mark, rule: live.find(entry => entry.keys.includes(mark)) ?? null } : null
   return { selfcheck: rule(RULE_TAGS.selfcheck), events, judge: rule(RULE_TAGS.judge), world: rule(RULE_TAGS.world), schedule: rule(RULE_TAGS.schedule), relations: rule(RULE_TAGS.relations), routes: rule(RULE_TAGS.routes), worldDraw: scripts.find(script => drawName(script) === WORLD_NAME) ?? null, creation, books: booksInRules(live.map(entry => entry.content)), tokens, draws: draws.sort((a, b) => a.group - b.group) }
 }
 
@@ -669,7 +670,7 @@ function drawFindings({ card, scripts, bricks }) {
 
 /** 建角页: a form that cannot show, one the card no longer opens on, one whose answers no rule reads. */
 function creationFindings({ bricks }) {
-  if (!bricks.creation) return []
+  if (!bricks.creation || bricks.creation.native) return []
   const { page, opening, mark, rule } = bricks.creation
   const out = []
   if (opening && (!page || page.disabled)) {
@@ -810,3 +811,65 @@ export function cardFacts(card, { helpers = null } = {}) {
   }
 }
 
+/**
+ * Verify that the compiled SillyTavern card output actually contains the active
+ * entries, scripts, openings, and MVU structures required for each selected brick.
+ */
+export function compiledMissingBricks(raw, normalizedCard, plan, card, pickedBricks = []) {
+  const picked = [...new Set(Array.isArray(pickedBricks) ? pickedBricks : [])]
+  if (!picked.length) return []
+  const data = raw?.data ?? raw ?? {}
+  const scripts = Array.isArray(normalizedCard?.regexScripts) ? normalizedCard.regexScripts : []
+  const entries = Array.isArray(normalizedCard?.book?.entries) ? normalizedCard.book.entries : []
+  const live = entries.filter(entry => entry.enabled !== false && String(entry.content ?? '').trim())
+  const found = bricksOf(normalizedCard)
+  const hasScript = id => scripts.some(script => script && script.id === id && !script.disabled)
+  const writtenGreetings = (card?.greetings ?? []).filter(g => String(g?.text ?? '').trim())
+  const missing = []
+
+  for (const brick of picked) {
+    if (brick === 'books') {
+      const hasInit = entries.some(entry => isInitvar(entry) && String(entry.content ?? '').trim())
+      const hasMvu = Boolean(data.extensions?.tavern_helper || normalizedCard?.mvuSchema)
+      if (!found.books.length || !hasInit || !hasMvu) missing.push('books')
+    } else if (brick === 'selfcheck') {
+      const hasModel = hasScript('cicatavern-self-check-prompt') || scripts.some(s => !s.disabled && effectOf(s) !== 'display' && coversBlock(s, SELF_CHECK))
+      const hasPlayer = hasScript('cicatavern-self-check-display') || scripts.some(s => !s.disabled && effectOf(s) !== 'prompt' && coversBlock(s, SELF_CHECK))
+      if (!found.selfcheck || !hasModel || !hasPlayer) missing.push('selfcheck')
+    } else if (brick === 'events') {
+      const hasDraws = found.draws.length > 0 && found.draws.every(d => d.script && d.items.length >= 2 && drawWorks(d.script, eventToken(d.group - 1)))
+      const hasEcho = hasScript('cicatavern-event-echo-prompt') && hasScript('cicatavern-event-echo-display')
+      if (!found.events || !hasDraws || !hasEcho) missing.push('events')
+    } else if (brick === 'judge') {
+      const hasScripts = hasScript('cicatavern-judge-prompt') && hasScript('cicatavern-judge-display') && hasScript('cicatavern-judge-hide')
+      const hasDice = !plan?.judge?.dice || scripts.some(s => !s.disabled && (s.id === 'cicatavern-judge-dice' || drawWorks(s, DICE_TOKEN)))
+      if (!found.judge || !hasScripts || !hasDice) missing.push('judge')
+    } else if (brick === 'world') {
+      const hasRule = Boolean(found.world) && found.world.content.includes(WORLD_TOKEN)
+      const hasDraw = Boolean(found.worldDraw && drawWorks(found.worldDraw, WORLD_TOKEN))
+      if (!hasRule || !hasDraw) missing.push('world')
+    } else if (brick === 'schedule') {
+      if (!found.schedule) missing.push('schedule')
+    } else if (brick === 'relations') {
+      if (!found.relations) missing.push('relations')
+    } else if (brick === 'routes') {
+      if (!found.routes) missing.push('routes')
+    } else if (brick === 'creation') {
+      const firstMes = String(data.first_mes ?? '')
+      const alts = Array.isArray(data.alternate_greetings) ? data.alternate_greetings : []
+      const hasOpening = firstMes.includes(CREATION_TAG)
+      const keepsGreetings = !writtenGreetings.length || (alts.length >= writtenGreetings.length && !alts.some(g => String(g ?? '').includes(CREATION_TAG)))
+      const pageScript = formScript(scripts)
+      const hideScript = scripts.find(s => s?.id === `${PAGE_SCRIPT}-hide`)
+      const hasPageScript = Boolean(pageScript && !pageScript.disabled && String(pageScript.findRegex ?? '').includes('CreationPage') && hideScript && !hideScript.disabled)
+      const spec = creationOf(scripts)
+      const mark = spec?.mark?.trim() ?? ''
+      const hasRule = Boolean(mark && Array.isArray(spec?.fields) && spec.fields.length > 0 && live.some(e => Array.isArray(e.keys) && e.keys.includes(mark)))
+      const hasLegacy = hasOpening && keepsGreetings && hasPageScript && hasRule
+      const normGreetings = greetingList(normalizedCard).filter(g => String(g ?? '').trim())
+      const hasNative = !hasOpening && !pageScript && Boolean(normalizedCard?.creation?.fields?.length) && (!writtenGreetings.length || (normGreetings.length >= writtenGreetings.length && !normGreetings.some(g => String(g ?? '').includes(CREATION_TAG))))
+      if (!hasLegacy && !hasNative) missing.push('creation')
+    }
+  }
+  return missing
+}

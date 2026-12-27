@@ -11,7 +11,7 @@ import { estimateCost } from '../models.mjs'
 import { hasUpdateBlock, usesMvu } from '../mvu.mjs'
 import { chatTemplates, replyBlocks } from '../prompt.mjs'
 import { storyPath } from '../recap.mjs'
-import { isProviderRef, refLabel } from '../providers.mjs'
+import { isProviderRef, refLabel, textProviders } from '../providers.mjs'
 import { applyScripts } from '../regex-guard.mjs'
 import { applyWrites, displayText } from '../state.mjs'
 import { httpError } from '../store.mjs'
@@ -21,12 +21,12 @@ import { PLACEMENT } from '../../web/shared/regex.js'
 import { cleanPath, joinPath } from '../../web/shared/status.js'
 import { getPath, unwrap } from '../../web/shared/vars.js'
 import { booksForCard, chatScripts, createChat, pathTo, presetFor } from '../chats.mjs'
-import { asksChoices } from '../basic.mjs'
+import { asksChoices, conditionalChoices } from '../basic.mjs'
 import { constantEntries, isConstant, lateEntries } from '../worldbook.mjs'
 import { autoCommands, startBattle, step } from '../../web/shared/game/battle.js'
 import { encounterSetup } from '../../web/shared/game/encounter.js'
 import { rulesOn, sheetOf, sheetOnPath } from '../../web/shared/game/sheet.js'
-import { CREATION_TAG, creationOf, randomSheet } from './creation.mjs'
+import { CREATION_TAG, creationOf, creationRequiredForGreeting, randomCreationAnswers, randomSheet } from './creation.mjs'
 import { LONG_TOKENS, TALK_TOKENS, looseJson, section } from './prompts.mjs'
 
 const PREFIX = 'edit-trial-'
@@ -517,7 +517,7 @@ export function estimateRun(card, books, rounds) {
 const standing = books => [...constantEntries(books), ...lateEntries(books)]
 
 // What of a card a run plays with: a report made on other values of these may no longer hold.
-const PLAYED = ['name', 'description', 'personality', 'scenario', 'firstMes', 'alternateGreetings', 'mesExample', 'systemPrompt', 'postHistoryInstructions', 'depthPrompt', 'book', 'regexScripts', 'statusBar', 'mvuSchema', 'userName', 'worldbookIds']
+const PLAYED = ['name', 'description', 'personality', 'scenario', 'firstMes', 'alternateGreetings', 'mesExample', 'systemPrompt', 'postHistoryInstructions', 'depthPrompt', 'book', 'regexScripts', 'statusBar', 'mvuSchema', 'userName', 'worldbookIds', 'creation']
 
 /** A short mark of the card as played, kept with the report to tell when the card has moved on since. */
 export function playedMark(card) {
@@ -580,7 +580,7 @@ export function createTrial({ store, engine, load, save, serial, run, jobs, remo
       // Who the stand-in plays as, and the kinds there are to pick from.
       player: cleanPlayer(session.player),
       players: PLAYER_KINDS,
-      estimate: { ready, model: ready ? (refLabel(ref, await store.getProviders()) ?? ref) : '', input, output, cost: ready ? estimateCost(ref.slice(ref.indexOf('/') + 1), { input, output }) : null },
+      estimate: { ready, model: ready ? (refLabel(ref, await textProviders(store)) ?? ref) : '', input, output, cost: ready ? estimateCost(ref.slice(ref.indexOf('/') + 1), { input, output }) : null },
       job: job ? { step: job.step, startedAt: job.startedAt } : null,
       error: session.error ?? null,
       report: session.report ? { ...session.report, outdated: reportOutdated(session.report, card) } : null,
@@ -602,7 +602,7 @@ export function createTrial({ store, engine, load, save, serial, run, jobs, remo
       fields,
       events,
       book: rulesOn(book) ? book : null,
-      needs: roundNeeds({ mvu: usesMvu(card, books), choices: asksChoices(chat), blocks: replyBlocks(standing(books), scripts), fields }),
+      needs: roundNeeds({ mvu: usesMvu(card, books), choices: asksChoices(chat) && !conditionalChoices(chat), blocks: replyBlocks(standing(books), scripts), fields }),
       keyed: books.flatMap(book => book.entries).filter(entry => entry.enabled !== false && !entry.constant && entry.keys?.length).map(entry => entry.comment).filter(Boolean),
     }
   }
@@ -705,7 +705,8 @@ export function createTrial({ store, engine, load, save, serial, run, jobs, remo
     const { session } = await loadTrial(cardId)
     // One left behind by a run the app did not live through.
     for (const old of await store.listChats(cardId)) if (old.trial) await store.deleteChat(old.id).catch(() => {})
-    const chat = await createChat(store, cardId, 0)
+    const initialAnswers = creationRequiredForGreeting(card.creation, 0) ? randomCreationAnswers(card.creation) : null
+    const chat = await createChat(store, cardId, 0, null, ...(initialAnswers ? [{ creation: initialAnswers }] : []))
     playing.set(cardId, chat.id)
     try {
       await store.withChat(chat.id, async () => {

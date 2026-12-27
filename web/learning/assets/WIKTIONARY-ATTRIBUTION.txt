@@ -1,0 +1,6 @@
+中文维基词典贡献者；Wiktextract / Kaikki.org（Tatu Ylonen 等）。
+https://kaikki.org/zhwiktionary/index.html
+CC BY-SA 4.0 / GFDL
+https://creativecommons.org/licenses/by-sa/4.0/
+每条释义保留中文维基词典来源链接。
+仅保留日语且含实际释义的记录；合并同词同读音，建立词形及读音索引。未生成或翻译释义。

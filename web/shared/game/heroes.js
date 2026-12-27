@@ -141,7 +141,10 @@ export function withWrites(state, writes) {
  * played. Read from `state`, whoever it says is played now.
  */
 export function swapWrites(book, state, to) {
-  const root = selfRoot(book)
+  // Older cards can keep a contact book and private notes under 主角 even when
+  // only the two 群像 bindings were added. Move those with the player too.
+  const root = selfRoot(book) ?? (isRecord(state?.主角) &&
+    ![book.bindings.hero, book.bindings.heroes].some(p => splitPath(p)[0] === '主角') ? '主角' : null)
   const said = unwrap(getPath(state ?? {}, book.bindings.hero))
   const from = typeof said === 'string' ? said.trim() : ''
   const kept = unwrap(getPath(state ?? {}, book.bindings.heroes))

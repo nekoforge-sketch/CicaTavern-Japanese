@@ -3,7 +3,7 @@
 // The provider's address, key and direct/proxy setting come from
 // providers.json; 配图与朗读 picks the provider, the model and the voices.
 // gpt-4o-mini-tts takes `instructions`: the reply's [emotion] tags become those.
-import { providerError, providerRequest } from '../providers.mjs'
+import { fetchBytes, providerError, providerRequest } from '../providers.mjs'
 import { httpError } from '../store.mjs'
 import { audioOf } from './cloud.mjs'
 import { msg } from '../i18n.mjs'
@@ -18,8 +18,33 @@ export const takesInstructions = model => /^gpt-4o(-mini)?-tts\b/i.test(String(m
 /** Voices offered while none are listed in the settings: the model's usual ones, when known. */
 export function defaultVoices(model) {
   if (/CosyVoice2/i.test(model)) return cosyVoices().map(([id, name]) => ({ id: `${model}:${id}`, name }))
+  if (/^qwen-audio-3\.\d+-tts-/i.test(model)) return [{ id: 'longanqian', name: '' }]
   if (/^(gpt-4o(-mini)?-tts|tts-1)/i.test(model)) return OPENAI_VOICES.map(id => ({ id, name: '' }))
   return []
+}
+
+function isQwenPlatformTts(provider, model) {
+  return /qianwenaiapi\.com/i.test(provider?.baseURL ?? '') || /^qwen-audio-3\.\d+-tts-/i.test(String(model ?? ''))
+}
+
+async function synthQwenPlatform(provider, { model, voice, text }, { proxy, signal }) {
+  const origin = new URL(provider.baseURL).origin
+  const result = await providerRequest({ ...provider, baseURL: origin }, '/api/v1/services/audio/tts/SpeechSynthesizer', {
+    body: {
+      model,
+      input: { text, voice: voice || 'longanqian', format: 'mp3', sample_rate: 24000 },
+    },
+    signal,
+    proxy: proxy(),
+  })
+  const parsed = JSON.parse(result.buffer.toString('utf8'))
+  const audio = parsed?.output?.audio
+  if (audio?.data) return audioOf(Buffer.from(audio.data, 'base64'))
+  if (audio?.url) {
+    const fetched = await fetchBytes(audio.url, { signal, proxy: proxy() })
+    return audioOf(fetched.buffer, { contentType: fetched.contentType })
+  }
+  throw new Error(parsed?.message || 'Empty audio response')
 }
 
 /** The /audio/speech body. */
@@ -63,6 +88,14 @@ export function createOpenaiSource() {
       if (!speaks(provider)) throw httpError(400, msg`${provider.name} 是 Anthropic 接口，没有朗读接口`)
       // The model belongs to the provider picked in the settings; another provider's would be a guess.
       if (provider.id !== media.ttsProvider) throw httpError(400, msg`${provider.name} 不是「配图与朗读」里选的朗读供应商：给这张卡重新选音色，或者把朗读供应商换回它`)
+      if (isQwenPlatformTts(provider, media.ttsModel)) {
+        try {
+          return await synthQwenPlatform(provider, { model: media.ttsModel, voice, text }, { proxy, signal })
+        } catch (error) {
+          if (signal?.aborted) throw error
+          throw httpError(502, error.providerStatus ? providerError(provider, error) : msg`${provider.name}：${error.message}`)
+        }
+      }
       const body = speechRequest({ model: media.ttsModel, voice, text, instructions: takesInstructions(media.ttsModel) ? instructions : '' })
       let result
       try {

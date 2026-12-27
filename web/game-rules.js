@@ -43,7 +43,7 @@ const THEMES = () => ({
 
 /** @param deps - { el, api, toast, chatId (an open chat with the card, or ''), state (its variables, or null), drawFoe (name, done), drawSkill (name, note, done), onChange (the rules changed), viewPicture (src, caption, meta, options: the image viewer) } */
 export async function openGameRules(card, deps) {
-  const { el, api, toast, chatId, state, drawFoe, drawSkill, onChange, viewPicture } = deps
+  const { el, api, toast, chatId, state, drawFoe, drawSkill, onChange, viewPicture, activeCoC } = deps
   const packPath = '/api/genre-packs'
   const [book, details, packs] = await Promise.all([api(`/api/cards/${card.id}/game`), api(`/api/cards/${card.id}`).catch(() => null), api(packPath).catch(() => null)])
   const builtInThemes = THEMES()
@@ -82,6 +82,28 @@ export async function openGameRules(card, deps) {
   // What is drawn from more than one setting is drawn again after any of them is saved.
   let afterSave = () => {}
   const failed = error => toast(error.message)
+  const combatSummary = el('span', { class: 'hint' })
+  const combatText = () => {
+    const count = book.coc7Combat?.roster.length ?? 0
+    combatSummary.textContent = count ? t`已准备 ${count} 名参战角色` : t`给会参战的队友和敌人准备数值。`
+  }
+  combatText()
+  const manageCombat = async () => {
+    const { openCoCRoster } = await import('/coc7-roster.js')
+    openCoCRoster({
+      el, initial: book.coc7Combat,
+      suggest: source => api(`/api/cards/${card.id}/game/coc7/suggest`, { method: 'POST', body: { chatId, source } }),
+      async save(coc7Combat) {
+        await save({ coc7Combat })
+        combatText()
+      },
+    })
+  }
+  const system = el('select', { 'aria-label': t`新对话的规则系统` }, [
+    el('option', { value: 'cica', text: t`CicaTavern 原生规则`, selected: book.system !== 'coc7' }),
+    el('option', { value: 'coc7', text: t`CoC7 调查`, selected: book.system === 'coc7' }),
+  ])
+  const systemRow = row(t`规则系统`, t`新对话使用这里选的规则。CoC7 在开局时选择调查员。`, system)
   const choice = (label, value, options, change) => {
     const select = el('select', { 'aria-label': label }, options.map(([key, text]) => el('option', { value: key, text, selected: key === value })))
     select.addEventListener('change', () => save(change(select.value)).catch(failed))
@@ -584,6 +606,17 @@ export async function openGameRules(card, deps) {
     await openGameRules(card, { ...deps, scrollTop: main.scrollTop })
     dialog.close()
   }
+  system.addEventListener('change', async () => {
+    system.disabled = true
+    try {
+      await save({ system: system.value })
+      await again()
+    } catch (error) {
+      system.value = book.system ?? 'cica'
+      system.disabled = false
+      failed(error)
+    }
+  })
   // 题材包: what one would set is shown first, each part to take or leave.
   const packBox = el('div')
   const list = words => words.join(t`、`)
@@ -1307,10 +1340,16 @@ export async function openGameRules(card, deps) {
       el('div', { class: 'gr-top' }, [
         el('button', { class: 'btn small primary dialog-x', value: 'close', text: t`完成` }),
         el('h2', { text: t`「${card.name}」的游戏规则` }),
-        el('p', { class: 'hint', text: t`打开后，成败、物品和数值由程序计算，模型只按结果写故事。只对这张卡生效，随时可以关掉，已有的对话不受影响。` }),
+        systemRow,
+        el('p', { class: 'hint', hidden: Boolean(book.system === 'coc7' || activeCoC), text: t`打开后，成败、物品和数值由程序计算，模型只按结果写故事。只对这张卡生效，随时可以关掉，已有的对话不受影响。` }),
       ]),
-      nav,
-      main,
+      ...(book.system === 'coc7' || activeCoC ? [
+        el('p', { class: 'hint', text: t`程序处理 D100 检定、奖惩骰和理智损失。调查员的属性与技能在开局时填写。` }),
+        el('div', { class: 'cp-row' }, [
+          el('div', { class: 'cp-text' }, [el('span', { class: 'cp-title', text: t`参战角色` }), combatSummary]),
+          el('button', { type: 'button', class: 'btn small', text: t`管理参战角色`, onclick: () => manageCombat().catch(failed) }),
+        ]),
+      ] : [nav, main]),
     ]),
   ])
   dialog.addEventListener('close', () => dialog.remove())

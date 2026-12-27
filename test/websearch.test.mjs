@@ -164,23 +164,24 @@ test('a relay that refuses the search tool: the error says 联网 may be why, an
   const relay = await strictRelay(t, 'tools')
   const error = await complete(relay.provider, 'claude-opus-5-5', asked({ webSearch: true })).catch(e => e)
   assert.ok(error instanceof Error)
-  // Its words read like a refused thinking field: tried once without, refused again, so the tool was the cause.
-  assert.equal(relay.requests.length, 2)
+  // An explicit tool refusal must not make a second, billable attempt with thinking disabled.
+  assert.equal(relay.requests.length, 1)
   assert.ok(relay.requests[0].thinking && relay.requests[0].tools)
-  assert.ok(!relay.requests[1].thinking && relay.requests[1].tools)
-  assert.match(providerError(relay.provider, error), /「联网」.*地球图标关掉再试。）$/, 'after the provider\'s words, however long')
+  assert.equal(error.searchUnsupported, true)
+  assert.match(providerError(relay.provider, error), /（当前模型连接拒绝了联网搜索。）$/, 'hint follows even a long error')
 
-  // Without 联网 the model still thinks; with it again, thinking is tried again.
   assert.equal((await complete(relay.provider, 'claude-opus-5-5', asked())).text, STORY)
-  assert.ok(relay.requests.at(-1).thinking)
+  assert.ok(relay.requests.at(-1).thinking && !relay.requests.at(-1).tools)
   await complete(relay.provider, 'claude-opus-5-5', asked({ webSearch: true })).catch(() => {})
-  assert.ok(relay.requests.at(-2).thinking)
+  assert.equal(relay.requests.length, 3)
+  assert.ok(relay.requests.at(-1).thinking && relay.requests.at(-1).tools)
 
-  // Said for refusals and broken servers, not for a bad key or a rate limit.
-  for (const [code, hinted] of [[500, true], [422, true], [401, false], [429, false]]) {
+  // Only a capability rejection should turn off the switch. Transport, key and quota errors are distinct.
+  for (const [code, hinted] of [[500, false], [403, true], [422, true], [401, false], [429, false]]) {
     relay.answerWith(code)
     const failed = await complete(relay.provider, 'claude-opus-5-5', asked({ webSearch: true })).catch(e => e)
-    assert.equal(/「联网」/.test(providerError(relay.provider, failed)), hinted, String(code))
+    assert.equal(Boolean(failed.searchUnsupported), hinted, String(code))
+    assert.equal(/拒绝了联网搜索/.test(providerError(relay.provider, failed)), hinted, String(code))
   }
 })
 

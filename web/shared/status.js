@@ -620,15 +620,24 @@ export const SCALES = {
 export const cleanScale = value => (value && Object.hasOwn(SCALES, value) ? value : '')
 export const limitsOf = scale => SCALES[cleanScale(scale)]
 
+export const COC7_INCOMPATIBLE_BRICKS = ['judge', 'creation']
+
 /**
  * The picks after one change, as they can stand together:
+ * - CoC7 has its own checks and investigator creation;
  * - 裁判表 and 战斗与成长 are two ways of judging, and the one picked last stays;
  * - 册子 and 裁判表 keep values: the format moves to a card with variables, and back when they go
  *   (`formatBefore`, so the page can say so). 纯文本 picked by hand takes those bricks away instead.
  */
-export function settlePicks(next, before = {}) {
+export function settlePicks(next, before = {}, { hasPlayerActor = false } = {}) {
   const out = { ...next, bricks: [...(next.bricks ?? [])], play: [...(next.play ?? [])] }
-  if (out.bricks.includes('judge') && out.play.includes('battle')) {
+  if (hasPlayerActor) {
+    out.bricks = out.bricks.filter(brick => brick !== 'creation')
+  }
+  if (out.ruleSystem === 'coc7') {
+    out.play = out.play.filter(play => play !== 'battle')
+    out.bricks = out.bricks.filter(brick => !COC7_INCOMPATIBLE_BRICKS.includes(brick))
+  } else if (out.bricks.includes('judge') && out.play.includes('battle')) {
     if (before.play?.includes('battle')) out.play = out.play.filter(play => play !== 'battle')
     else out.bricks = out.bricks.filter(brick => brick !== 'judge')
   }
@@ -1237,6 +1246,125 @@ export function skinClass(css) {
 /** The CSS as the page loads it: every rule reaching only into the bar that wears `scope`. `over`: worn over a theme. */
 export const scopedSkinCss = (css, scope = skinClass(css), over = false) => printSkin(skinTree(css), scope, over).join('\n')
 
+const HEX_COLOR = /^#[0-9a-f]{6}$/i
+const LITERAL_BG = /#[0-9a-f]{3,8}\b|rgb\(|rgba\(|hsl\(|hsla\(|hwb\(|lab\(|lch\(|oklab\(|oklch\(|linear-gradient\(|radial-gradient\(|conic-gradient\(|\b(?:white|black|ivory|beige|linen|snow|seashell|cornsilk|floralwhite|ghostwhite|whitesmoke|aliceblue)\b/i
+const SKIP_BG_SELECTOR = /\.cover\b|::?(?:before|after)|:hover\b|aria-(?:selected|pressed|expanded)="true"|\.status-meter\b|\.status-badge\b|\.status-flag\b|\.status-title\b|\.status-app-count\b|\.status-app-dot\b|\.status-phone-notch\b|\.status-phone-home\b|\.status-tag\.new\b|\.status-row\.changed\b|\.status-table thead\b|\.status-bar\.collapsed\b/i
+const LOOK_BACKGROUND = /var\(\s*--pic-/i
+const BASE_BG_HANDLED = /^(?:\.status-bar|\.status-group|\.status-panel|\.status-card|\.status-toggle|\.status-page|\.status-tab|\.status-tag|\.status-long|\.status-art|\.status-app|\.status-app-icon|\.status-phone-frame|\.status-phone-screen)$/i
+
+const hexRgb = hex => [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16))
+const rgbHex = rgb => `#${rgb.map(v => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0')).join('')}`
+const mixHex = (a, b, t) => {
+  const [r1, g1, b1] = hexRgb(a)
+  const [r2, g2, b2] = hexRgb(b)
+  return rgbHex([r1 + (r2 - r1) * t, g1 + (g2 - g1) * t, b1 + (b2 - b1) * t])
+}
+const hexLuminance = hex => {
+  const [r, g, b] = hexRgb(hex).map(v => {
+    const s = v / 255
+    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4
+  })
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+function skinRuleNodes(nodes) {
+  const out = []
+  for (const node of nodes) {
+    if (node.kind === 'rule') out.push(node)
+    else if (node.kind === 'group') out.push(...skinRuleNodes(node.rules))
+  }
+  return out
+}
+
+/** Static status-bar background declarations in custom skin CSS that override user background choices. */
+export function skinBgConflicts(css) {
+  if (!css || typeof css !== 'string') return []
+  const out = []
+  for (const node of skinRuleNodes(skinTree(css))) {
+    const targets = node.selectors.filter(sel => !SKIP_BG_SELECTOR.test(sel))
+    if (!targets.length) continue
+    for (const [property, value] of node.declarations) {
+      if (property !== 'background' && property !== 'background-color' && property !== 'background-image') continue
+      if (/^(?:none|transparent|inherit|initial|unset|var\([^)]+\))$/i.test(value)) continue
+      if (!LITERAL_BG.test(value) || LOOK_BACKGROUND.test(value)) continue
+      for (const selector of targets) out.push({ selector, property, value })
+    }
+  }
+  return out
+}
+
+/** Scope class for a skin's per-card background override (isolated from `.cover` & other cards sharing the skin CSS). */
+export const skinBgClass = (scope, bg) => (scope && HEX_COLOR.test(String(bg ?? '').trim()) ? `${scope}-bg-${bg.trim().slice(1).toLowerCase()}` : '')
+
+/** Background-only CSS override for a skinned `.status-bar`, preserving layout, borders, ornaments, fonts, ink and accent. */
+export function skinBgCss(bg, bgScope, skinCss = '') {
+  const cleanBg = typeof bg === 'string' && HEX_COLOR.test(bg.trim()) ? bg.trim().toLowerCase() : ''
+  if (!cleanBg || !bgScope) return ''
+  const lum = hexLuminance(cleanBg)
+  const cardBg = lum < 0.35
+    ? mixHex(cleanBg, '#ffffff', 0.05)
+    : mixHex(cleanBg, lum > 0.85 ? '#000000' : '#ffffff', lum > 0.85 ? 0.035 : 0.35)
+  const chipBg = lum < 0.35 ? mixHex(cleanBg, '#ffffff', 0.09) : mixHex(cleanBg, '#000000', 0.05)
+  const imageTarget = selector => selector.replace(/^\.status-bar\s+/, '')
+  const pictureTargets = new Set(skinRuleNodes(skinTree(skinCss))
+    .filter(node => node.declarations.some(([property, value]) => /^background(?:-image)?$/.test(property) && LOOK_BACKGROUND.test(value)))
+    .flatMap(node => node.selectors.map(imageTarget)))
+  const background = (selector, color, value = color) => pictureTargets.has(imageTarget(selector))
+    ? `background-color: ${color};`
+    : `background: ${value};`
+  const r = `.${bgScope}.${bgScope}`
+  const extra = []
+  const seenExtra = new Set()
+  for (const { selector } of skinBgConflicts(skinCss)) {
+    const whole = WHOLE_BAR.test(selector)
+    const tail = whole ? selector.slice('.status-bar'.length) : selector
+    const desc = whole && /^\s/.test(tail) ? tail.trim() : (!whole ? selector : '')
+    const subKey = whole ? tail.trim() : selector
+    if (!subKey || BASE_BG_HANDLED.test(subKey) || seenExtra.has(subKey)) continue
+    seenExtra.add(subKey)
+    const scopedSel = whole ? (desc ? `${r} ${desc}` : `${r}.status-bar${tail}`) : `${r} ${selector}`
+    extra.push(`${scopedSel} { ${background(selector, cardBg)} }`)
+  }
+  return [
+    `${r}.status-bar { --surface: ${cleanBg}; --sheet: ${cardBg}; ${background('.status-bar', cleanBg)} }`,
+    `${r} .status-group { ${background('.status-group', cardBg)} }`,
+    `${r} .status-panel { ${background('.status-panel', cardBg)} }`,
+    `${r} .status-card { ${background('.status-card', cardBg)} }`,
+    `${r} .status-phone-screen .status-group { background: transparent; }`,
+    `${r} .status-toggle:not(:hover) { ${background('.status-toggle', cardBg)} }`,
+    `${r} .status-page:not([aria-selected="true"]):not(:hover) { ${background('.status-page', cleanBg)} }`,
+    `${r} .status-tab:not([aria-pressed="true"]):not(:hover) { ${background('.status-tab', cardBg)} }`,
+    `${r} .status-tag:not(.new) { ${background('.status-tag', chipBg)} }`,
+    `${r} .status-long { ${background('.status-long', cardBg)} }`,
+    `${r} .status-art { ${background('.status-art', cardBg, `linear-gradient(120deg, var(--accent-soft), transparent 70%), ${cardBg}`)} }`,
+    `${r} .status-app:not(:hover):not([aria-expanded="true"]) { ${background('.status-app', cardBg)} }`,
+    `${r} .status-app:not(:hover):not([aria-expanded="true"]) .status-app-icon { ${background('.status-app-icon', cardBg, `linear-gradient(135deg, ${cardBg}, var(--accent-soft))`)} }`,
+    `${r} .status-phone-frame { ${background('.status-phone-frame', cardBg)} box-shadow: 0 12px 28px -20px rgba(0, 0, 0, .5), inset 0 0 0 6px ${cleanBg}; }`,
+    `${r} .status-phone-screen { ${background('.status-phone-screen', cleanBg)} }`,
+    ...extra,
+  ].join('\n')
+}
+
+/** Remove hardcoded background declarations from status-bar skin containers while keeping `.cover`, borders & ornaments. */
+export function stripSkinBg(css) {
+  if (!css || typeof css !== 'string') return ''
+  const stripNodes = nodes => nodes.flatMap(node => {
+    if (node.kind === 'rule') {
+      const keepAll = node.selectors.every(sel => SKIP_BG_SELECTOR.test(sel))
+      const declarations = keepAll
+        ? node.declarations
+        : node.declarations.filter(([prop, val]) => !((prop === 'background' || prop === 'background-color' || prop === 'background-image') && LITERAL_BG.test(val) && !LOOK_BACKGROUND.test(val) && !/^(?:none|transparent|inherit|initial|unset|var\([^)]+\))$/i.test(val)))
+      return declarations.length ? [{ ...node, declarations }] : []
+    }
+    if (node.kind === 'group') {
+      const rules = stripNodes(node.rules)
+      return rules.length ? [{ ...node, rules }] : []
+    }
+    return [node]
+  })
+  return printSkin(stripNodes(skinTree(css))).join('\n')
+}
+
 // ─── 外观的图 ──────────────────────────────────────────────────────────────
 // A look never names an address (url() is cut, above). It names a picture of the card's own by a variable the app
 // fills in on whatever wears the look: `background-image: var(--pic-scene-15d494, none)`. The app sets only the ones
@@ -1282,13 +1410,14 @@ export function cleanDecor(raw) {
   return Object.keys(kept).length ? kept : null
 }
 
-/** A look as a card keeps it ({ name?, css, decor?, base? }), or null. base: the theme it is worn over (none = from nothing). */
+/** A look as a card keeps it ({ name?, css, bg?, decor?, base? }), or null. base: the theme it is worn over (none = from nothing). */
 export function cleanSkin(raw) {
   if (!raw || typeof raw !== 'object' || typeof raw.css !== 'string') return null
   const css = cleanSkinCss(raw.css)
+  const bg = typeof raw.bg === 'string' && HEX_COLOR.test(raw.bg.trim()) ? raw.bg.trim().toLowerCase() : ''
   const decor = cleanDecor(raw.decor)
   const base = STATUS_THEMES.includes(raw.base) && raw.base !== 'plain' ? raw.base : ''
-  return css ? { ...(str(raw.name, 24) ? { name: str(raw.name, 24) } : {}), css, ...(decor ? { decor } : {}), ...(base ? { base } : {}) } : null
+  return css ? { ...(str(raw.name, 24) ? { name: str(raw.name, 24) } : {}), css, ...(bg ? { bg } : {}), ...(decor ? { decor } : {}), ...(base ? { base } : {}) } : null
 }
 
 // ─── 变量模板 and 只读变量 ────────────────────────────────────────────────

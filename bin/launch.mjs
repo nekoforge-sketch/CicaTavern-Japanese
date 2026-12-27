@@ -14,8 +14,12 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { openAppWindow } from '../server/app-window.mjs'
 import { editionName, featuresOf, packagedEdition } from '../server/edition.mjs'
-import { defaultDataRoot } from '../server/store.mjs'
 import { supersededBy } from '../server/update/install.mjs'
+
+if (existsSync(new URL('./f1-preview.mjs', import.meta.url))) {
+  console.error('F1 已停用原版启动入口。请使用 npm start 或 node bin/f1-preview.mjs。')
+  process.exit(2)
+}
 
 const args = process.argv.slice(2)
 const option = name => {
@@ -47,7 +51,8 @@ if (newer) {
 
 const edition = featuresOf(option('edition') ?? packagedEdition())
 const port = Number(option('port') ?? process.env.AGENT_TAVERN_PORT ?? edition.port)
-const dataRoot = option('data') ?? defaultDataRoot(edition.dataDir)
+// Forwarded installations may no longer have a usable copy of the older store.
+const dataRoot = option('data') ?? (await import('../server/store.mjs')).defaultDataRoot(edition.dataDir)
 const url = `http://127.0.0.1:${port}/`
 const logFile = path.join(dataRoot, 'logs', 'server.log')
 

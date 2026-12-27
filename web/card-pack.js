@@ -32,7 +32,7 @@ let dialog = null
  * @param card - { id, name }
  */
 export async function openCardPack({ api, el, toast, guard, download }, card) {
-  dialog = dialog ?? document.body.appendChild(el('dialog', { class: 'dialog card-pack', 'aria-label': t`导出角色卡` }))
+  dialog = dialog ?? document.body.appendChild(el('dialog', { class: 'dialog card-pack', 'aria-label': t`导出故事包` }))
   const { parts, max } = await api(`/api/cards/${card.id}/pack`)
   const names = PART_TEXT()
   const picked = new Set(parts.map(part => part.key))
@@ -76,7 +76,7 @@ export async function openCardPack({ api, el, toast, guard, download }, card) {
     try {
       const made = await api(`/api/cards/${card.id}/pack`, { method: 'POST', body: { include: [...picked] } })
       download(made.path, made.name, 'application/zip')
-      toast(t`已导出「${card.name}」：${sizeText(made.size)} 的压缩包。在 CicaTavern 里用「导入角色卡」选它，图片和设置会一起装回去。`, 7000)
+      toast(t`已导出「${card.name}」故事包（${sizeText(made.size)}）。`, 7000)
       dialog.close()
     } finally {
       settle()
@@ -85,7 +85,7 @@ export async function openCardPack({ api, el, toast, guard, download }, card) {
 
   dialog.replaceChildren(el('form', { method: 'dialog' }, [
     el('h2', { text: t`导出「${card.name}」` }),
-    el('p', { class: 'muted small', text: t`导出成一个压缩包（zip）：里面是这张卡，加上下面勾选的内容。发给别人或换设备时，在 CicaTavern 里用「导入角色卡」选这个压缩包，就都装回卡上。给 SillyTavern 用：解压后导入里面的 card.png（没有头像的卡是 card.json），和平常导出的一样。` }),
+    el('p', { class: 'muted small', text: t`在 CicaTavern 的「导入」中选择 ZIP，即可恢复故事和勾选的素材。给 SillyTavern 用时，解压后导入里面的 card.png 或 card.json。` }),
     rows.length
       ? el('div', { class: 'card-pack-rows' }, rows)
       : el('p', { class: 'hint', text: t`这张卡还没有图片、正则集和配图设置可带：导出的压缩包里只有卡本身。` }),

@@ -51,7 +51,7 @@ function recognitionTrouble(code) {
 }
 
 /** The microphone, or an Error that says what to do. */
-async function openMicrophone() {
+export async function openMicrophone() {
   try {
     return await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 } })
   } catch (error) {
@@ -269,6 +269,7 @@ export function insertAtCursor(input, text) {
   const trail = /[A-Za-z0-9.,!?]$/.test(text) && /^[A-Za-z0-9]/.test(after) ? ' ' : ''
   input.setRangeText(`${lead}${text}${trail}`, start, end, 'end')
   input.dispatchEvent(new Event('input', { bubbles: true }))
+  return { value: input.value, start: start + lead.length, text }
 }
 
 /**
@@ -278,7 +279,7 @@ export function insertAtCursor(input, text) {
  *   above the box), settings() → the media settings, names() → the chat's names,
  *   openSettings(section) }
  */
-export function createDictation({ el, toast, input, button, composer, settings, names, openSettings }) {
+export function createDictation({ el, toast, input, button, composer, settings, language, names, openSettings, onInsert }) {
   const dot = el('span', { class: 'dictation-dot', 'aria-hidden': 'true' })
   const time = el('span', { class: 'dictation-time' })
   const said = el('span', { class: 'dictation-text' })
@@ -345,7 +346,9 @@ export function createDictation({ el, toast, input, button, composer, settings, 
 
   function put(text) {
     if (!text) return toast(t`没听清，再说一次`)
-    insertAtCursor(input, text)
+    if (input.disabled) return
+    const inserted = insertAtCursor(input, text)
+    onInsert?.(inserted)
     // A phone's keyboard would cover the story: the text is there to read first.
     if (!touch.matches) input.focus()
   }
@@ -382,6 +385,7 @@ export function createDictation({ el, toast, input, button, composer, settings, 
       if (stopping) return
       stopping = true
       const blob = await mic.stop()
+      if (take?.stop !== stop) return
       end()
       if (blob) writeOut(blob, media)
     }
@@ -389,11 +393,12 @@ export function createDictation({ el, toast, input, button, composer, settings, 
     try {
       await mic.start()
     } catch (error) {
+      if (take?.stop !== stop) return
       end()
       return toast(error.message, 8000)
     }
     if (take?.stop !== stop) return
-    show('listening', media ? t`在听…（这里没有浏览器识别，改用供应商转写）` : t`在听…说完点「完成」或再点一下麦克风`)
+    show('listening', media?.sttSource === 'provider' ? t`在听…（这里没有浏览器识别，改用供应商转写）` : t`在听…说完点「完成」或再点一下麦克风`)
   }
 
   function listenInBrowser(language) {
@@ -440,14 +445,15 @@ export function createDictation({ el, toast, input, button, composer, settings, 
       return openSettings('stt')
     }
     // Where the browser has no recognition (the phone app, a phone on plain http), the provider picked beside it writes it out.
-    let instead = null
+    const preferred = language?.()
+    let instead = preferred === undefined ? null : { sttLanguage: preferred }
     if (source === 'browser') {
-      if (browserRecognition()) return listenInBrowser(media.sttLanguage)
+      if (browserRecognition()) return listenInBrowser(preferred ?? media.sttLanguage)
       if (!media.sttProvider) {
         toast(inApp() ? t`手机应用里没有浏览器识别：在「语音输入」里选一个供应商，这里就改用它转写` : t`这里用不了浏览器识别（要 Edge、Chrome 或 Safari，用 https 或本机地址打开）：在「语音输入」里选一个供应商，这里就改用它转写`, 8000)
         return openSettings('stt')
       }
-      instead = { sttSource: 'provider' }
+      instead = { ...instead, sttSource: 'provider' }
     }
     if (canRecord()) return listen(instead)
     // Plain http on another device: the page may not open the microphone, a recorder app may.

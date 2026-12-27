@@ -61,6 +61,7 @@ function recursionOf(raw, position) {
   // 紧挨着回复, the 发送位置 this app had before @深度 (as @深度 0 now): in a world file as cicaSend, in a card's
   // extensions as cica_send.
   if ((raw.cicaSend ?? ext.cica_send) === 'near') out.cicaSend = 'near'
+  if ((raw.cicaCarriedSource ?? ext.cica_carried_source) === true) out.cicaCarriedSource = true
   return out
 }
 

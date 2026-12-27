@@ -163,7 +163,12 @@ test('a look is told from another in the lines, goes into SillyTavern\'s copy an
   const card = Object.assign(cardWith(), { statusBar: skinned })
   const content = editRequest(card, { text: '体力也显示出来', state: {} }).request.messages[0].content
   assert.doesNotMatch(content, /breathe/)
-  assert.match(content, /（这张卡的状态栏有一套定制外观「雨夜橱窗」，改布局时程序会原样留着，不用写；写了 theme 就会换掉它。）/)
+  assert.match(content, /这张卡的状态栏有一套定制外观「雨夜橱窗」/)
+  assert.match(content, /改布局时原样保留外观/)
+  assert.match(content, /仅改底色时用 background/)
+  assert.match(content, /写 theme 会换掉外观/)
+  const changed = readEdit('<status_bar>{"background":"#102030"}</status_bar>', card).changes[0].spec
+  assert.deepEqual(changed, { ...skinned, skin: { ...skinned.skin, bg: '#102030' } })
   // A layout written again keeps the look; a theme written takes its place.
   const kept = readEdit('<status_bar>{"fields": [{"path": "体力", "label": "体力", "show": "number"}]}</status_bar>', card).changes[0].spec
   assert.deepEqual(kept.skin, skinned.skin)

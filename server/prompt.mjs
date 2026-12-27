@@ -17,6 +17,9 @@ import { constantEntries, deepConstantEntries, entryText, entryTitle, inPrefix, 
 import { renderTemplate, stripTemplates, templateSession } from './template.mjs'
 import { renderPresetPrefix } from './presets.mjs'
 import { basicRules, narratorText } from './basic.mjs'
+import { currentStoryBricks, hasSceneChoices, oldChoiceReminder, sceneChoiceReminder } from './scene-response.mjs'
+import { actorPromptBlock } from './actors.mjs'
+import { rulebookOf } from './cards.mjs'
 import { hasVariableMacros, objectVariables, replaceVariableMacros, writeVariableMacros } from '../web/shared/vars.js'
 import { PLACEMENT, worldScripts } from '../web/shared/regex.js'
 import { applyScripts } from './regex-guard.mjs'
@@ -72,7 +75,7 @@ export function renderEntry(entry, { state, names, session = null, world = '', s
   const used = session && hasVariableMacros(text)
   const vars = used ? session.currentState() : state
   const filled = replaceMacros(replaceVariableMacros(text, vars, used ? session.currentVariables() : {}), names)
-  return { text: worldRegex(filled, entry, scripts, names).trim(), error: rendered.error }
+  return { text: currentStoryBricks(worldRegex(filled, entry, scripts, names)).trim(), error: rendered.error }
 }
 
 const AT_DEPTH = 4
@@ -196,11 +199,24 @@ export function replyBlocks(entries, scripts) {
 }
 
 /**
+ * Format in-scene standalone actors so NPC-to-player and NPC-to-NPC impressions
+ * share one consistent builder across built-in and custom presets.
+ */
+function actorsSection(actors, { persona, names, card }) {
+  if (!actors?.length) return ''
+  const ruleSystem = rulebookOf(card)?.system || 'none'
+  const blocks = actors
+    .map(a => actorPromptBlock(a, { roleLabel: '参演人物', playerKey: persona?.id || 'player', playerName: names.user, ruleSystem, castActors: actors }))
+    .filter(Boolean)
+  return blocks.length ? section('参演人物', blocks.join('\n\n')) : ''
+}
+
+/**
  * The built-in narrator rules. `options`: the built-in preset's (basic.mjs),
  * whose paragraphs open the every-turn section; without them the rules read as
  * they did before that preset existed. `style`: the chat's 文风 (its text).
  */
-export function buildSystemPrompt({ card, persona, style = '', settings, books, hasState, mvu = false, options = null, edits = null, render = text => text, fill = text => text }) {
+export function buildSystemPrompt({ card, persona, style = '', settings, books, actors = [], hasState, mvu = false, options = null, edits = null, render = text => text, fill = text => text }) {
   const names = { char: card.name, user: persona.name || '你' }
   const m = text => replaceMacros(text, names)
   // The card's and the player's own text may hold templates (rendered once, see buildChatPrompt), then variable macros
@@ -242,6 +258,7 @@ export function buildSystemPrompt({ card, persona, style = '', settings, books, 
       section('对话示例', f(card.mesExample.replace(/<START>/gi, '---'))).replace(/^## /, '### '),
     ].filter(Boolean).join('\n\n'),
     section('角色卡作者的指示', authorSystem),
+    actorsSection(actors, { persona, names, card }),
     section('常驻设定', constants),
     section(EVERY_TURN, [options ? m(basicRules(options, edits)) : '', f(card.postHistoryInstructions), lateText(books, m)].filter(t => t.trim()).join('\n\n')),
   ].filter(Boolean).join('\n\n')
@@ -287,7 +304,7 @@ function rulesReminder(systemPrompt, books, { presetRules = false, mvu = false, 
   // An MVU card's update block is what a long chat drops first: named outright.
   const update = mvu ? `结尾完整闭合的 <UpdateVariable> 变量更新块（照卡里的变量规则写，不能省${choices ? '，写完选项也要接着写' : ''}）` : ''
   // The built-in presets' choices: older replies in the history went without them (basic.mjs), and the model followed those.
-  const options = choices && hasSection ? '结尾 <choices>…</choices> 里的四个行动选项（之前的回复里没有也照写）' : ''
+  const options = choices && hasSection ? (hasSceneChoices(systemPrompt) ? sceneChoiceReminder : oldChoiceReminder) : ''
   // The blocks the rules ask for in the reply, from the @深度 entries sent each turn too (deepConstantEntries).
   const tags = replyBlocks([...constantEntries(books), ...late, ...(atDepth ? deepConstantEntries(books) : [])], scripts)
   // 写前自查 comes first in the reply and has no condition, from a card or the built-in preset: real models took it as
@@ -335,11 +352,11 @@ function asksForOutput(entry) {
  * @param globals - the app's variables, for the preset's {{getglobalvar}} and the like; changed in place by its
  *   {{setglobalvar}} and the like (the caller saves what it keeps).
  */
-export function buildChatPrompt({ card, persona, style = '', settings, books, hasState, preset = null, render = text => text, fill = text => text, globals = {} }) {
-  if (card.direct) return { systemPrompt: DIRECT_SYSTEM, presetVars: {} }
+export function buildChatPrompt({ card, persona, style = '', settings, books, actors = [], hasState, preset = null, render = text => text, fill = text => text, globals = {} }) {
+  if (card.direct && !actors.length) return { systemPrompt: DIRECT_SYSTEM, presetVars: {} }
   // MVU rules may sit in the card, a book attached beside it or the preset: any of them means no <state> protocol too.
   const mvu = usesMvu(card, [card.book, ...(books ?? [])].filter(Boolean), preset)
-  if (!preset || preset.builtin) return { systemPrompt: buildSystemPrompt({ card, persona, style, settings, books, hasState, mvu, options: preset?.options ?? null, edits: preset?.edits ?? null, render, fill }), presetVars: {} }
+  if (!preset || preset.builtin) return { systemPrompt: buildSystemPrompt({ card, persona, style, settings, books, actors, hasState, mvu, options: preset?.options ?? null, edits: preset?.edits ?? null, render, fill }), presetVars: {} }
   const names = { char: card.name, user: persona.name || '你' }
   const m = text => replaceMacros(text, names)
   const world = after =>
@@ -360,6 +377,7 @@ export function buildChatPrompt({ card, persona, style = '', settings, books, ha
   const systemPrompt = [
     prefix.text,
     notes,
+    actorsSection(actors, { persona, names, card }),
     stateProtocol(mvu, hasState),
     section('文风与写作要求', m(style)),
     section(EVERY_TURN, [prefix.rules, lateText(books, m)].filter(t => t.trim()).join('\n\n')),
@@ -439,6 +457,8 @@ export function webSearchNote() {
  * @param replyTokens - the preset's max response length in tokens, 0 for none: said, never enforced (engine.mjs replyCap).
  * @param presetText - the preset's per-turn paragraphs, rendered for this turn.
  * @param reminder - one line pointing at the prefix's every-turn rules.
+ * @param marks - ask for the 视觉小说格式 (dialogueFormat).
+ * @param outfits - mark completed costume changes for the VN stage.
  * @param marks - ask for the 视觉小说格式 (dialogueFormat): true; 'cg', only the card's CG (cgFormat).
  * @param cgs - with marks: the card's CG groups to offer (card-cgs.mjs cgList).
  * @param group - 群聊显示: { names } for groupFormat, or null (off).
@@ -449,7 +469,102 @@ export function openingBlock(opening, names) {
   return `<开场>\n以下是故事的开场，已作为第一段正文展示给玩家：\n${replaceMacros(opening, names)}\n</开场>`
 }
 
-// The block of lore at @深度 0 (紧挨着回复), by its tag (engine.mjs takes it out of every user message but the newest).
+/** Build the per-turn scene-departure and mid-chat cast-transition blocks. */
+export function castTransitionBlocks({ pending = [], departed = [], inactive = [] } = {}) {
+  let departedBlock = ''
+  if (departed.length) {
+    const lines = departed.map(d => `- ${d.name}${d.reason ? `（离场原因：${d.reason}）` : ''}`)
+    departedBlock = [
+      '<已退场人物>',
+      '以下人物已在当前分支剧情中退场（保留其档案与世界书设定，回忆或提及仍有效，但除非玩家重新安排入场或剧情明确重逢，否则请勿写成当前现场默认说话或互动的人）：',
+      ...lines,
+      '</已退场人物>',
+    ].join('\n')
+  }
+  if (inactive.length) {
+    departedBlock = [departedBlock, [
+      '<本局已移出NPC>',
+      '这些人物已由玩家移出本局。可保留前情、回忆和提及，不再安排为当前剧情的行动或对话角色。刚移出时可用一句自然收尾交接，只有玩家重新加入后才能恢复参演。',
+      ...inactive.map(npc => `- ${npc.name}`),
+      '</本局已移出NPC>',
+    ].join('\n')].filter(Boolean).join('\n\n')
+  }
+  let transitionBlock = ''
+  if (pending.length) {
+    const items = pending.map(tr => {
+      const reasonText = tr.reason ? `玩家填写理由：${tr.reason}。` : ''
+      if (tr.kind === 'npc_remove') {
+        return `【移出本局 NPC】「${tr.name}」已由玩家移出本局。${reasonText || '如需交代去向，请结合前文自然收尾。'}保留该人物此前的故事记录。`
+      }
+      if (tr.kind === 'npc_rejoin') {
+        return `【重新加入本局 NPC】玩家已让「${tr.name}」恢复参演。${reasonText || '请结合前文，在合适的场景自然交代回归。'}沿用同一个人物及其已有经历和关系。`
+      }
+      if (tr.kind === 'npc_join') {
+        return [
+          `【加入本局人物】${tr.name}${tr.summary ? `（${tr.summary}）` : ''}。${reasonText || '未指定入场理由，请结合当前地点与氛围自然安排其切入。'}`,
+          `要求：1) 若上一轮人物话未说完或动作正在进行，必须先自然接住眼下这句或这件事，不要硬打断；2) 若当前情景完全不适合立即推门/现身（例如私密独处或紧要对峙中），可先暂缓出场，并在回复末尾附加 <cast_defer name="${tr.name}"/> 留到下一轮更合适时再衔接入场。`,
+        ].join('\n')
+      }
+      if (tr.kind === 'npc_leave') {
+        if (!tr.inSceneAtChange && !tr.reason) {
+          return `【静默移出配置人物】「${tr.name}」此前尚未在当前场景实际出场，现已从阵容移出，直接静默略过即可，不要硬写告别或补一段退场戏。`
+        }
+        return [
+          `【移出本局人物】「${tr.name}」将离开本局当前阵容。${reasonText || '未指定离场理由，请按当下情境合理告别、被他事支开或顺势转入幕后。'}`,
+          `要求：如果「${tr.name}」此时正话说到一半、刚抛完问题或正在递东西/交接动作，务必先让TA把这句话或这件事自然收住，再安排退场，避免突然「人间蒸发」；若当下情节尚未到离场时机，可在回复末尾附加 <cast_defer name="${tr.name}"/> 留待下一轮收束退场。`,
+        ].join('\n')
+      }
+      if (tr.kind === 'scene_depart') {
+        return [
+          `【安排剧中人物退场】「${tr.name}」将退出当前场景（保留其既有背景档案与世界书设定，仅退出当下现场）。${reasonText || '未指定退场理由，请由当前剧情自然推动其告别、离开或退居幕后。'}`,
+          `要求：如果「${tr.name}」此时话没说完或正有手头动作（递物/交接），先自然收住当下这句或这件事再接退场；若当下尚不宜离场，可在回复末尾附加 <cast_defer name="${tr.name}"/> 留待下一轮退场；退场完成后的后续轮次不再将其当作当前现场默认在场说话人，直至玩家重新安排其入场。`,
+        ].join('\n')
+      }
+      if (tr.kind === 'pc_bind') {
+        return `【绑定主角人物卡】玩家为当前正在扮演的主角「${tr.previousName || tr.name}」绑定了人物卡「${tr.name}」${tr.summary ? `（${tr.summary}）` : ''}。保持同一位主人公身份、前文人际关系与当前场景连续性，不要当作换人或重启故事。`
+      }
+      if (tr.kind === 'pc_unbind') {
+        return `【解绑主角人物卡】玩家解除了主角「${tr.previousName || tr.name}」的人物卡绑定。保持当前正在扮演的主角身份、既有关系与进行中的场景不变，顺滑继续。`
+      }
+      if (tr.kind === 'pc_switch') {
+        return `【切换玩家主角视角】玩家视角由「${tr.previousName || '原主角'}」切换为「${tr.name}」${tr.summary ? `（${tr.summary}）` : ''}。${reasonText || '请自然交代原主角的去向或视角交接。'}完整承接先前剧情与在场人物关系，不抹消前情。`
+      }
+      return ''
+    }).filter(Boolean)
+    if (items.length) {
+      transitionBlock = [
+        '<人物变动衔接>',
+        '本轮发送前，玩家对本局人物阵容做了如下调整，请结合上文情境自然写进本轮叙述的衔接中：',
+        ...items,
+        '</人物变动衔接>',
+      ].join('\n\n')
+    }
+  }
+  return { departedBlock, transitionBlock }
+}
+
+/** Replace/inject active `<已退场人物>` and `<人物变动衔接>` blocks inside an existing turn prompt (regenerate / continue). */
+export function withCastTransitionPrompt(prompt, { pending = [], departed = [], inactive = [] } = {}) {
+  const cleaned = String(prompt ?? '')
+    .replace(/\n{0,2}<已退场人物>[\s\S]*?<\/已退场人物>\n{0,2}/g, '\n\n')
+    .replace(/\n{0,2}<人物变动衔接>[\s\S]*?<\/人物变动衔接>\n{0,2}/g, '\n\n')
+    .replace(/\n{0,2}<本局已移出NPC>[\s\S]*?<\/本局已移出NPC>\n{0,2}/g, '\n\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+  const { departedBlock, transitionBlock } = castTransitionBlocks({ pending, departed, inactive })
+  const blocks = [departedBlock, transitionBlock].filter(Boolean).join('\n\n')
+  if (!blocks) return cleaned
+  const marker = '<玩家输入>'
+  const idx = cleaned.indexOf(marker)
+  if (idx >= 0) {
+    const before = cleaned.slice(0, idx).trimEnd()
+    const after = cleaned.slice(idx)
+    return [before, blocks, after].filter(Boolean).join('\n\n')
+  }
+  return [cleaned, blocks].filter(Boolean).join('\n\n')
+}
+
+// The block of lore sent 紧挨着回复, by its tag (engine.mjs takes it out of every user message but the newest).
 export const NEAR_TAG = '世界书·紧挨回复'
 
 // 聊天中 @深度 1 and more (worldbook.mjs depthOf; a preset's @深度 entries under 同酒馆): one block for each depth and
@@ -516,7 +631,7 @@ export function placeDeep(messages, deep) {
   return { messages: out, moved }
 }
 
-export function buildTurnPrompt({ names, opening, recap = '', entries = [], nearEntries = [], deep = [], memory = '', dynamic = [], characterNote = '', stateText, input, replyLength = 0, replyRange = '', replyTokens = 0, presetText = '', plot = '', guide = '', wear = '', reminder = '', marks = false, group = null, cgs = [], game = '', injected = { before: [], after: [] } }) {
+export function buildTurnPrompt({ names, opening, recap = '', entries = [], nearEntries = [], deep = [], memory = '', actorMemory = '', dynamic = [], characterNote = '', castDeparted = '', castTransition = '', stateText, input, replyLength = 0, replyRange = '', replyTokens = 0, presetText = '', plot = '', guide = '', wear = '', reminder = '', marks = false, outfits = false, group = null, cgs = [], game = '', injected = { before: [], after: [] } }) {
   const parts = [...deepBlocks(deep)]
   const block = (tag, items) => {
     const body = items.filter(item => item.text).map(item => titled(item.title, item.text)).join('\n\n')
@@ -529,9 +644,12 @@ export function buildTurnPrompt({ names, opening, recap = '', entries = [], near
   // 长期记忆（Beta）: what the compaction folded away, recalled for this turn (memory.mjs).
   // Entries keep {{user}} / {{char}} as the model wrote them: the names go in here, as for the lore.
   if (memory) parts.push(`<往事>\n${replaceMacros(memory, names)}\n</往事>`)
+  if (actorMemory) parts.push(`<人物往事>\n${actorMemory}\n</人物往事>`)
   block('动态设定', dynamic)
   if (stateText) parts.push(`<当前状态>\n${stateText}\n</当前状态>`)
   if (characterNote) parts.push(`<角色备注>\n${characterNote}\n</角色备注>`)
+  if (castDeparted) parts.push(castDeparted)
+  if (castTransition) parts.push(castTransition)
   const asked = [
     replyRange || (replyLength > 0 ? `本轮正文约 ${replyLength} 字（上下浮动两成以内），只计叙事正文，不含状态栏、变量更新等标签块。` : ''),
     replyTokens > 0 ? `整条回复（连同标签块）最好不超过 ${replyTokens} token，不必写满。快到了就把正文收住，但一定写完整：不要停在半句，最后该有的块照常写完，多一点没关系。` : '',
@@ -553,6 +671,12 @@ export function buildTurnPrompt({ names, opening, recap = '', entries = [], near
   if (group) parts.push(groupFormat({ names: group.names, stickers: group.stickers, effects: marks === true }))
   else if (marks === true) parts.push(dialogueFormat())
   if (marks && cgs.length) parts.push(cgFormat(cgs))
+  if (outfits) parts.push([
+    '<立绘换装>',
+    '当正文明确写出某位已命名角色在当前剧情的穿着发生变化时，紧接在对应叙述前单独一行写【换装|角色全名|服装短名】。直接写换衣和通过新一幕的穿着明确交代已换衣都要标，例如正文写她已不穿白大褂、只穿深灰针织衫和工装裤，就标【换装|沈岚|深灰针织衫和工装裤】。正文照常写。换回同一套时复用先前的服装短名，换回角色的原本穿着时写【换装|角色全名|默认】。',
+    '仅提到衣服、计划换衣、假设、回忆或梦境时不要加标记。每次实际换装只标一次。其余输出格式不变。',
+    '</立绘换装>',
+  ].join('\n'))
   if (game) parts.push(game)
   if (reminder) parts.push(`<本轮提醒>${reminder}</本轮提醒>`)
   return parts.join('\n\n')

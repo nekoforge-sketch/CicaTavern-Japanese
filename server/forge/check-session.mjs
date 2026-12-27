@@ -10,7 +10,7 @@ import { latestState } from '../chats.mjs'
 import { estimateTokens } from '../context.mjs'
 import { msg } from '../i18n.mjs'
 import { estimateCost } from '../models.mjs'
-import { isProviderRef, refLabel } from '../providers.mjs'
+import { isProviderRef, refLabel, textProviders } from '../providers.mjs'
 import { helperScriptsOf } from '../schema.mjs'
 import { httpError, newId } from '../store.mjs'
 import { initialState } from '../worldbook.mjs'
@@ -84,7 +84,7 @@ export function createCheck({ store, load, save, serial, run, jobs, removeFile, 
     const restInput = rest?.parts.reduce((n, part) => n + tokensOf(part.request), 0) ?? 0
     return {
       ready,
-      model: ready ? (refLabel(ref, await store.getProviders()) ?? ref) : '',
+      model: ready ? (refLabel(ref, await textProviders(store)) ?? ref) : '',
       chars: request.messages[0].content.length,
       input,
       output: OUTPUT_TOKENS,
@@ -106,7 +106,7 @@ export function createCheck({ store, load, save, serial, run, jobs, removeFile, 
     const input = estimateTokens(`${request.system}${request.messages[0].content}`)
     const ref = session.model || (await store.getSettings()).model || ''
     const ready = isProviderRef(ref)
-    return { open, estimate: { ready, model: ready ? (refLabel(ref, await store.getProviders()) ?? ref) : '', input, output: BRICK_OUTPUT, cost: ready ? estimateCost(ref.slice(ref.indexOf('/') + 1), { input, output: BRICK_OUTPUT }) : null } }
+    return { open, estimate: { ready, model: ready ? (refLabel(ref, await textProviders(store)) ?? ref) : '', input, output: BRICK_OUTPUT, cost: ready ? estimateCost(ref.slice(ref.indexOf('/') + 1), { input, output: BRICK_OUTPUT }) : null } }
   }
 
   /** 角色采访 for the page: what asking a model for a few example exchanges comes to, and whether the card has examples yet. */
@@ -115,7 +115,7 @@ export function createCheck({ store, load, save, serial, run, jobs, removeFile, 
     const input = estimateTokens(`${request.system}${request.messages[0].content}`)
     const ref = session.model || (await store.getSettings()).model || ''
     const ready = isProviderRef(ref)
-    return { has: Boolean(String(card.mesExample ?? '').trim()), estimate: { ready, model: ready ? (refLabel(ref, await store.getProviders()) ?? ref) : '', input, output: INTERVIEW_OUTPUT, cost: ready ? estimateCost(ref.slice(ref.indexOf('/') + 1), { input, output: INTERVIEW_OUTPUT }) : null } }
+    return { has: Boolean(String(card.mesExample ?? '').trim()), estimate: { ready, model: ready ? (refLabel(ref, await textProviders(store)) ?? ref) : '', input, output: INTERVIEW_OUTPUT, cost: ready ? estimateCost(ref.slice(ref.indexOf('/') + 1), { input, output: INTERVIEW_OUTPUT }) : null } }
   }
 
   /** A model writes the card's character into a few moments; the examples come as one suggestion, in place of an earlier one not taken in. */
@@ -335,7 +335,7 @@ export function createCheck({ store, load, save, serial, run, jobs, removeFile, 
       // The model is reading the card for 检查这张卡: one thing at a time.
       busy: Boolean(job) && job.kind !== 'check-skin',
       error: session.error?.kind === 'check-skin' ? session.error.message : '',
-      estimate: { ready, model: ready ? (refLabel(ref, await store.getProviders()) ?? ref) : '', input, output: SKIN_OUTPUT, cost: ready ? estimateCost(ref.slice(ref.indexOf('/') + 1), { input, output: SKIN_OUTPUT }) : null },
+      estimate: { ready, model: ready ? (refLabel(ref, await textProviders(store)) ?? ref) : '', input, output: SKIN_OUTPUT, cost: ready ? estimateCost(ref.slice(ref.indexOf('/') + 1), { input, output: SKIN_OUTPUT }) : null },
     }
   }
 

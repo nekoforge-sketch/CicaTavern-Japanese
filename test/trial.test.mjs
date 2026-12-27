@@ -251,7 +251,7 @@ test('with the rules on, the report says how many stops were settled, and that t
  * A trial on the real app, the replies from `story` in order. `during(call, cardId)` runs while the first reply is being
  * written, as a player changing the rules then would.
  */
-async function gameRun(t, story, { during = null, settings = {} } = {}) {
+async function gameRun(t, story, { during = null, settings = {}, requireChoices = false } = {}) {
   const told = []
   let cardId
   let call
@@ -291,6 +291,10 @@ async function gameRun(t, story, { during = null, settings = {} } = {}) {
   }
   const provider = (await call('/api/providers', { name: '本机', api: 'openai-completions', baseURL: `http://127.0.0.1:${model.address().port}/v1`, apiKey: 'x', models: ['writer'] })).body
   await call('/api/settings', { model: `${provider.id}/writer`, ...settings }, 'PUT')
+  if (requireChoices) {
+    const edited = await call('/api/presets/basic', { prompts: [{ id: 'format:off-on-four', content: '每轮都在正文末尾写 <choices> 行动选项。</choices>' }] }, 'PUT')
+    assert.equal(edited.status, 200)
+  }
   const file = Buffer.from(JSON.stringify({ spec: 'chara_card_v2', data: { name: '林青禾', description: '茶馆掌柜', first_mes: '欢迎光临。' } })).toString('base64')
   const card = (await call('/api/cards/import', { filename: 'c.json', data: file })).body
   cardId = card.id
@@ -318,7 +322,12 @@ test('a card with the rules on: a stop is rolled or fought through as the player
     '你收起刀。\n<choices>\nA. 继续\n</choices>',
     '路边有间茶馆。\n<choices>\nA. 进去\n</choices>',
   ]
-  const { view, told, root, cardId } = await gameRun(t, story)
+  const conditional = await gameRun(t, story.slice())
+  assert.equal(conditional.view.error, null)
+  assert.doesNotMatch(conditional.view.report.lines.map(line => line.text).join('\n'), /行动选项：/)
+  assert.equal(conditional.told.length, 6)
+  assert.deepEqual(await createStore(conditional.root).listChats(conditional.cardId), [])
+  const { view, told, root, cardId } = await gameRun(t, story, { requireChoices: true })
   assert.equal(view.error, null)
   const { rounds, lines } = view.report
   assert.equal(rounds.length, 3)

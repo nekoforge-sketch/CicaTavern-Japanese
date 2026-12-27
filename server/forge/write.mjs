@@ -7,17 +7,18 @@ import { toBookEntry } from './configure.mjs'
 import { BOOK_RULES, carriedEntries, sourceBlock } from './source.mjs'
 import { crossbookEntries, openingBook } from './crossbook.mjs'
 import { bookWorldPath } from '../../web/shared/crossbook.js'
-import { DEFAULT_LANGUAGE, LONG_TOKENS, TALK_TOKENS, conditionValue, englishCard, eventConditions, looseJson, ownWords, plainWriting, planLanguage, playerRoot, section, stagesOf, typedValue, withBookWorld } from './prompts.mjs'
+import { DEFAULT_LANGUAGE, LONG_TOKENS, TALK_TOKENS, conditionValue, englishCard, eventConditions, investigatorPremise, looseJson, ownWords, plainWriting, planLanguage, playerRoot, section, stagesOf, typedValue, withBookWorld } from './prompts.mjs'
 import { msg } from '../i18n.mjs'
 import { WRITE_REFERENCE_RULES, referenceBlock, userMessage, writingMaterial } from './references.mjs'
 import { creditText } from './structure.mjs'
-import { creationOpening, creationReady } from './creation.mjs'
+import { creationOpening, creationReady, nativeCreationFromPlan } from './creation.mjs'
 import { mvuHelper, statusScripts, statusSpecOf } from './status.mjs'
 import { EVENTS_DONE, LIST_GROWS } from '../../web/shared/status.js'
 import { cleanCover } from '../../web/shared/cover.js'
 import { brickContent, brickScripts } from './bricks.mjs'
 import { writablePath } from '../../web/shared/vars.js'
 import { cleanRulebook, kitBook, kitWorld } from '../../web/shared/game/sheet.js'
+import { COC7 } from '../../web/shared/game/coc7.js'
 
 const clip = (value, max) => (typeof value === 'string' ? value.trim().slice(0, max) : '')
 
@@ -74,6 +75,9 @@ const genderRule = plan => {
   const said = PLAYER_GENDER[plan.user_role?.gender]
   return said ? `\n- 方案里 <user> 是${said[0]}：指代 <user> 用「${said[1]}」（别的语言用对应的代词），称呼和关系的叫法也按${said[0]}来。` : ''
 }
+const coc7Rule = (plan, investigator) => plan.ruleSystem === COC7
+  ? '\n- 按 CoC7 调查写作。<user> 是玩家调查员。给出可调查的线索，留出玩家行动的空间。检定和理智由程序结算，故事正文里不代掷或提前写结果。' + investigatorPremise(investigator)
+  : ''
 
 // Without the player's name: the card says <user>, whatever the player is called.
 const SAMPLE_PLAN = plan => {
@@ -173,7 +177,7 @@ function batchPlan(plan, targets) {
 }
 
 /** @param source - 从小说开始: the book the card is made from; what it has on these entries goes with this request. */
-export function entriesRequest(plan, targets, written, references = [], source = null) {
+export function entriesRequest(plan, targets, written, references = [], source = null, investigator = null) {
   const material = referenceBlock(writingMaterial(references))
   const book = sourceBlock(source, targets)
   const asked = targets.map(e => `- ${e.name}：${e.purpose}\n  写法：${formatOf(e)}${e.staged ? stagedNote(plan, e) : ''}${e.type === '事件' ? eventNote(plan, e) : ''}`).join('\n')
@@ -184,7 +188,7 @@ export function entriesRequest(plan, targets, written, references = [], source =
     `这次要写下面这些条目：\n${asked}`,
     '每个条目的正文放在 <entry name="条目名"> 和 </entry> 之间，名字和上面一字不差；只写正文，标签外不写别的。',
   ].filter(Boolean).join('\n\n')
-  return { system: writeSystem(planLanguage(plan)) + genderRule(plan) + (material ? WRITE_REFERENCE_RULES : '') + (book ? BOOK_RULES : ''), messages: [userMessage(material, content)], maxTokens: LONG_TOKENS, softCap: true }
+  return { system: writeSystem(planLanguage(plan)) + genderRule(plan) + coc7Rule(plan, investigator) + (material ? WRITE_REFERENCE_RULES : '') + (book ? BOOK_RULES : ''), messages: [userMessage(material, content)], maxTokens: LONG_TOKENS, softCap: true }
 }
 
 const greetingSystem = language => `你是角色卡的开场白作者。开场白是玩家进入故事读到的第一段正文，它决定玩家想不想开口。
@@ -207,7 +211,7 @@ function stateLine(plan, greeting) {
   return `\n  这个开场的开局数值和默认不同：${own.map(([path, value]) => `${label(path)}（${path}）= ${value}`).join('；')}。叙述要和它们一致。`
 }
 
-export function greetingsRequest(plan, targets, written, initial, references = [], source = null) {
+export function greetingsRequest(plan, targets, written, initial, references = [], source = null, investigator = null) {
   const material = referenceBlock(writingMaterial(references))
   // An opening is about the people it has on stage: the card's core characters, as the book has them.
   const book = sourceBlock(source, plan.characters.filter(c => c.kind === 'core').map(c => ({ name: c.name, type: '角色' })))
@@ -220,7 +224,7 @@ export function greetingsRequest(plan, targets, written, initial, references = [
     `这次要写下面这些开场白：\n${asked}`,
     '每段开场白放在 <greeting index="序号"> 和 </greeting> 之间，序号和上面一致；只写正文，标签外不写别的。',
   ].filter(Boolean).join('\n\n')
-  return { system: greetingSystem(planLanguage(plan)) + genderRule(plan) + (material ? WRITE_REFERENCE_RULES : '') + (book ? BOOK_RULES : ''), messages: [userMessage(material, content)], maxTokens: LONG_TOKENS, softCap: true }
+  return { system: greetingSystem(planLanguage(plan)) + genderRule(plan) + coc7Rule(plan, investigator) + (material ? WRITE_REFERENCE_RULES : '') + (book ? BOOK_RULES : ''), messages: [userMessage(material, content)], maxTokens: LONG_TOKENS, softCap: true }
 }
 
 // ─── Reading written text back ────────────────────────────────────────────
@@ -448,7 +452,7 @@ export function applyIssues(card, issues, language = DEFAULT_LANGUAGE) {
 export const withoutEcho = text => text.replace(/([^。！？!?\n]{3,}?)[，,]\1(?=[，,。！？!?\n]|$)/g, '$1')
 
 /** Rewrite whole pieces: by review issues, or by the user's note on one piece. */
-export function rewriteRequest(plan, card, pieces, references = [], source = null) {
+export function rewriteRequest(plan, card, pieces, references = [], source = null, investigator = null) {
   const material = referenceBlock(writingMaterial(references))
   // 从小说开始: what the book has on the pieces being rewritten, as when they were first written.
   const about = [...pieces.filter(p => !p.greeting).map(p => card.entries.find(e => e.name === p.name) ?? { name: p.name }), ...(pieces.some(p => p.greeting) ? plan.characters.filter(c => c.kind === 'core').map(c => ({ name: c.name, type: '角色' })) : [])]
@@ -471,7 +475,7 @@ export function rewriteRequest(plan, card, pieces, references = [], source = nul
   const greetingsOnly = pieces.every(p => p.greeting)
   const language = planLanguage(plan)
   const system = greetingsOnly ? greetingSystem(language) : `${writeSystem(language)}\n开场白另按开场白的写法：头三行抓人，结尾给 <user> 话头，不替 <user> 说话做决定。`
-  return { system: system + genderRule(plan) + (material ? WRITE_REFERENCE_RULES : '') + (book ? BOOK_RULES : ''), messages: [userMessage(material, content)], maxTokens: LONG_TOKENS, softCap: true }
+  return { system: system + genderRule(plan) + coc7Rule(plan, investigator) + (material ? WRITE_REFERENCE_RULES : '') + (book ? BOOK_RULES : ''), messages: [userMessage(material, content)], maxTokens: LONG_TOKENS, softCap: true }
 }
 
 // ─── State tracking, built in code ────────────────────────────────────────
@@ -580,7 +584,7 @@ const STATE_WORDS = {
     mvuInfo: 'MVU 变量框架：在 SillyTavern 里按回复末尾的变量更新改变量、显示状态栏（需要酒馆助手）。CicaTavern 不运行它，自带同样的功能。',
     with: '与<user>：', colon: '：', separator: '；',
     gender: { female: '女性', male: '男性' },
-    creator: '由 CicaTavern「创作角色卡」生成。',
+    creator: '由 CicaTavern「创建故事」生成。',
     playerName: name => `主角名：${name}。在 CicaTavern 里用这张卡开的对话会自动用这个名字；在 SillyTavern 里，把用户名（Persona）设成「${name}」。`,
     ejsInfo: '这张卡用了 EJS（随数值分阶段的性格、到了某个程度才触发或只发生一次的事件）：在 SillyTavern 里需要装「提示词模板」扩展（ST-Prompt-Template），否则这几条会原样发出去。CicaTavern 自带，不用装。',
   },
@@ -599,7 +603,7 @@ const STATE_WORDS = {
     mvuInfo: 'MVU variable framework: in SillyTavern it applies the variable updates at the end of each reply and shows the status bar (needs Tavern Helper). CicaTavern does not run it; it has the same built in.',
     with: 'with <user>: ', colon: ': ', separator: '; ',
     gender: { female: 'female', male: 'male' },
-    creator: "Made with CicaTavern's card creator.",
+    creator: "Made with CicaTavern's story creator.",
     playerName: name => `The player's name: ${name}. Chats on this card in CicaTavern use it; in SillyTavern, set your persona's name to "${name}".`,
     ejsInfo: 'This card uses EJS (a personality in stages by a tracked value, events that wait for a value or happen once): SillyTavern needs the ST-Prompt-Template extension for them, or those entries go out as written. CicaTavern runs them itself.',
   },
@@ -926,6 +930,16 @@ const planRulebook = game => cleanRulebook({ level: 'full', ...kitBook(game), ..
  * @param options.credits - cards whose content this one uses, [{ title, author }]: the player answers for it, so the
  *   card is theirs alone, and its notes end by saying where it came from.
  */
+const LEGACY_SYSTEM_CREATORS = ['由 CicaTavern「创作角色卡」生成。', "Made with CicaTavern's card creator."]
+
+function stripSystemCreator(notes, currentCreator) {
+  let out = String(notes ?? '')
+  for (const text of [currentCreator, ...LEGACY_SYSTEM_CREATORS]) {
+    if (text) out = out.replace(text, '')
+  }
+  return out.trim()
+}
+
 /** 穿书: the variable that says which book the player is in, as the plan has it ({ path, initial }); null without one. */
 function bookWorldOf(plan, books) {
   const path = bookWorldPath(playerRoot(planLanguage(plan)), englishCard(planLanguage(plan)))
@@ -956,12 +970,16 @@ export function withOpeningWorlds(plan, card, books) {
  * @param source - 从小说开始: the book the card is made from; its entries the card did not write go in as they are.
  *   穿书: the books (`books`, each with its detail), put in by crossbookEntries.
  */
-export function cardJson(given, card, { author = '', credits = [], source = null } = {}) {
+export function cardJson(given, card, { author = '', credits = [], source = null, investigator = null } = {}) {
   // 穿书: the variable that says which book is there, starting at one of them, whatever the plan was edited to.
   const plan = source?.books ? withBookWorld(given, source.books.map(book => book.name), planLanguage(given)) : given
   const made = [...card.entries].sort((a, b) => a.order - b.order).map((entry, i) => toBookEntry({ ...entry, content: wrapped(withListedEvents(entry, plan), plan) }, i))
   const carried = source?.books ? crossbookEntries(source, card.entries, { world: bookWorldOf(plan, source.books), english: englishCard(planLanguage(plan)) }) : carriedEntries(source, card.entries)
-  const entries = [...made, ...carried.map((entry, i) => toBookEntry(entry, made.length + i))]
+  const entries = [...made, ...carried.map((entry, i) => {
+    const row = toBookEntry(entry, made.length + i)
+    row.extensions.cica_carried_source = true
+    return row
+  })]
   const opened = source?.books ? withOpeningWorlds(plan, card, source.books) : plan
   const greetings = card.greetings.map((_, i) => greetingText(opened, card, i)).filter(Boolean)
   const words = stateWords(plan)
@@ -971,7 +989,11 @@ export function cardJson(given, card, { author = '', credits = [], source = null
   const readOnly = plan.tracking.enabled ? plan.tracking.variables.filter(v => v.locked).map(v => v.path) : []
   // 开场页 (方案页 → 门面): drawn by the app above the opening; another app does not show it.
   const cover = cleanCover(plan.cover)
-  const own = { ...(status ? { status_bar: status } : {}), ...(cover ? { cover } : {}), ...(userName ? { user_name: userName } : {}), ...(readOnly.length ? { read_only: readOnly } : {}), ...(plan.game ? { game: planRulebook(plan.game) } : {}) }
+  const game = plan.ruleSystem === COC7
+    ? { system: COC7, ...(investigator ? { coc7Start: investigator } : {}), ...(plan.coc7Combat ? { coc7Combat: plan.coc7Combat } : {}) }
+    : plan.game ? planRulebook(plan.game) : null
+  const creation = nativeCreationFromPlan(plan, playerRoot(plan))
+  const own = { ...(status ? { status_bar: status } : {}), ...(cover ? { cover } : {}), ...(userName ? { user_name: userName } : {}), ...(readOnly.length ? { read_only: readOnly } : {}), ...(game ? { game } : {}), ...(creation ? { creation } : {}) }
   const scripts = plan.tracking.enabled ? [regexScript(words.hideFromModel, { promptOnly: true }), regexScript(words.hideFromPlayer, { markdownOnly: true })] : []
   scripts.push(...brickScripts(plan, englishCard(planLanguage(plan))))
   if (status) scripts.push(...statusScripts(status, words))
@@ -984,7 +1006,7 @@ export function cardJson(given, card, { author = '', credits = [], source = null
     scenario: '',
     first_mes: form ?? greetings[0] ?? '',
     mes_example: '',
-    creator_notes: [credits.length ? card.creatorNotes.replace(words.creator, '').trim() : card.creatorNotes, userName && words.playerName(userName), (usesEjs(plan, card) || carried.some(entry => /^@@if /m.test(entry.content))) && words.ejsInfo, credits.length && creditText(credits, englishCard(planLanguage(plan)))].filter(Boolean).join('\n\n'),
+    creator_notes: [credits.length ? stripSystemCreator(card.creatorNotes, words.creator) : card.creatorNotes, userName && words.playerName(userName), (usesEjs(plan, card) || carried.some(entry => /^@@if /m.test(entry.content))) && words.ejsInfo, credits.length && creditText(credits, englishCard(planLanguage(plan)))].filter(Boolean).join('\n\n'),
     system_prompt: '',
     post_history_instructions: '',
     alternate_greetings: form ? greetings : greetings.slice(1),

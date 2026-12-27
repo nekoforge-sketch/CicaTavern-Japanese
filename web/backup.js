@@ -68,6 +68,7 @@ function home(deps) {
   } })
   dialog.replaceChildren(el('form', { method: 'dialog' }, [
     el('h2', { text: t`备份与换设备` }),
+    el('p', { class: 'hint warn', text: t`仅包含勾选的通用数据。独立人物库、原作工程和学习记录不会打包。完整迁移请另外保留整个数据目录。` }),
     el('p', { class: 'muted small', text: t`把角色卡、对话、配图、世界书、预设和设置打包成一个压缩包（zip），在另一台设备的 CicaTavern 里从这里导入。电脑、Mac、安卓之间都行。可以只勾一部分。` }),
     el('div', { class: 'backup-actions' }, [
       el('button', { type: 'button', class: 'btn primary', text: t`导出备份…`, onclick: deps.guard(async event => {
@@ -157,6 +158,7 @@ async function exportView(deps) {
 
   dialog.replaceChildren(el('form', { method: 'dialog' }, [
     el('h2', { text: t`导出备份` }),
+    el('p', { class: 'hint warn', text: t`仅包含勾选的通用数据。独立人物库、原作工程和学习记录不会打包。完整迁移请另外保留整个数据目录。` }),
     el('p', { class: 'muted small', text: t`勾上要带的。边打包边下载，不用等，也不会占这台设备的空间。` }),
     el('div', { class: 'card-pack-rows' }, rows),
     warning,
@@ -278,6 +280,7 @@ function importView(deps, found) {
   const spaced = /[A-Za-z0-9]$/.test(where) ? `${where} ` : where
   dialog.replaceChildren(el('form', { method: 'dialog' }, [
     el('h2', { text: t`压缩包里有这些` }),
+    el('p', { class: 'hint warn', text: t`仅包含勾选的通用数据。独立人物库、原作工程和学习记录不会打包。完整迁移请另外保留整个数据目录。` }),
     el('p', { class: 'muted small', text: t`${spaced}上的 CicaTavern ${from.app} 导出，${when}。勾上要导入的。` }),
     el('div', { class: 'card-pack-rows' }, rows),
     warning,

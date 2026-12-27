@@ -25,19 +25,24 @@ import { createHash, randomBytes } from 'node:crypto'
 import { mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import YAML from 'yaml'
-import { cardSummary, keptScriptSwitch, normalizeCard, pictureMark, rulebookOf, writeCardPng } from '../cards.mjs'
+import { cardSummary, cleanDefaultCast, keptScriptSwitch, normalizeCard, pictureMark, rulebookOf, writeCardPng } from '../cards.mjs'
+import { emptyBook, normalizeBook } from '../worldbook.mjs'
+import { investigatorSetup } from '../coc7.mjs'
+import { cleanCombat, MAX_COMBATANTS } from '../coc7-combat.mjs'
+import { activePath } from '../chats.mjs'
+import { forgedOriginalState, originalForgeActor, originalForgeMaterial, originalPublicBooks } from '../original-forge.mjs'
 import { cleanPlots } from '../../web/shared/plot.js'
 import { madeAt } from '../draw-history.mjs'
 import { helperSummary } from '../helper-scripts.mjs'
 import { cleanCardMedia, drawChoiceOf } from '../media.mjs'
-import { complete, isProviderRef, lastingError, providerError, refLabel, resolveRef } from '../providers.mjs'
+import { complete, isProviderRef, lastingError, providerError, refLabel, resolveRef, textProviders } from '../providers.mjs'
 import { completeWhole } from '../whole.mjs'
 import { estimateTokens, toolNote, withToolNote } from '../context.mjs'
 import { estimateCost } from '../models.mjs'
 import { httpError, newId } from '../store.mjs'
 import { renderTemplate } from '../template.mjs'
-import { chosenUserGender, chosenUserName, cleanCardOptions, cleanGreetingCount, discussRequest, editBrief, editPlanList, editTracking, editUserGender, editUserName, emptyBrief, englishCard, forgeLanguages, ideaSeeds, ideasRequest, outlineRequest, partialReply, planLanguage, planRequest, readDiscussion, readIdeas, readOutlines, readPlan, reviseRequest, withCardOptions } from './prompts.mjs'
-import { brickCost } from './bricks.mjs'
+import { chosenUserGender, chosenUserName, cleanCardOptions, cleanGreetingCount, discussRequest, editBrief, editPlanCreation, editPlanList, editPlanRandomEvents, editTracking, editUserGender, editUserName, emptyBrief, englishCard, ensureBrickFallbacks, fillBricksRequest, forgeLanguages, ideaSeeds, ideasRequest, mergeBricksFill, outlineRequest, partialReply, planLanguage, planRequest, readDiscussion, readIdeas, readOutlines, readPlan, reviseRequest, withCardOptions, withoutPlanBricks } from './prompts.mjs'
+import { brickCost, brickTitle, planBrickMissing } from './bricks.mjs'
 import { alignCard, applyIssues, cardJson, entriesRequest, greetingsRequest, initialState, lintCard, matchWritten, newCard, previewDynamics, readIssues, readTagged, redescribe, retrack, reviewRequest, rewriteRequest, stepDone, userTagged, writeSteps } from './write.mjs'
 import { STATUS_TARGET, applyChanges, editRequest, ensureBook, readEdit } from './edit.mjs'
 import { cleanAccess } from '../../web/shared/card-edit.js'
@@ -50,11 +55,12 @@ import { createCheck, helpersOf } from './check-session.mjs'
 import { keepOptionPictures } from './creation.mjs'
 import { SKIN_OUTPUT, cleanBase, cleanProblems, cleanStyle, cleanWish, readSkin, skinRequest } from './skin.mjs'
 import { statusSpecOf, withStatusCopy } from './status.mjs'
-import { cleanEffect, cleanLayout, cleanPalette, cleanSkin, cleanSkinCss, cleanStatusSpec, layoutFor, skinClass } from '../../web/shared/status.js'
+import { cleanEffect, cleanLayout, cleanPalette, cleanSkin, cleanSkinCss, cleanStatusSpec, BRICKS, layoutFor, skinClass } from '../../web/shared/status.js'
 import { cleanCover, coverWords } from '../../web/shared/cover.js'
+import { COC7, normalizeCocInput } from '../../web/shared/game/coc7.js'
 import { FACE_WORDS } from '../../web/shared/stage.js'
 import { applyStatusChange } from './check-apply.mjs'
-import { drawsOwnBar, startingState } from './check.mjs'
+import { compiledMissingBricks, drawsOwnBar, startingState } from './check.mjs'
 import { createTrial, trialSessionId } from './trial.mjs'
 import { bookSource, createNovel, novelMaterial } from './novel.mjs'
 import { cutSource } from './source.mjs'
@@ -62,8 +68,10 @@ import { TIERS, TIER_RULES, cleanTier, crossbookMaterial, loadBooks, mergedSourc
 import { cleanScripts } from '../regex.mjs'
 import { VN_ID, editsKey, isBuiltinPreset } from '../../web/shared/basic.js'
 import { currentLanguage, msg } from '../i18n.mjs'
-import { MAX_REFERENCES, TOTAL_REFERENCE_CHARS, chatReference, creditsOf, keptMaterial, novelReference, readMaterial, readReference, referenceView, studying, withMode, withReference } from './references.mjs'
+import { MAX_REFERENCES, TOTAL_REFERENCE_CHARS, chatReference, creditsOf, keptMaterial, novelReference, readMaterial, readReference, referenceView, studying, withMode, withReference, worldbookReference } from './references.mjs'
 import { structureText } from './structure.mjs'
+import { combatRequest, readCombat } from './prompts.mjs'
+import { withScenarioCombat } from './coc7-reference.mjs'
 
 const ID = /^[a-zA-Z0-9_-]{1,64}$/
 const EDIT = 'edit-'
@@ -84,11 +92,134 @@ const sum = (list, key) => list.reduce((total, item) => total + (item[key] ?? 0)
 /** A draft's picks about the card (a draft from before them: its card type, mapped). */
 // 穿书: the books' names go along, for the guide's rules and the variable that says which book the player is in.
 const optionsOf = draft => {
-  const options = cleanCardOptions(draft.options, draft.cardType)
-  return draft.source?.from === 'crossbook' ? cleanCardOptions({ ...options, crossbook: draft.source.books.map(book => book.name) }) : options
+  const context = { hasPlayerActor: Boolean(clip(draft?.playerActorId, 64)) }
+  const options = cleanCardOptions(draft.options, draft.cardType, context)
+  return draft.source?.from === 'crossbook' ? cleanCardOptions({ ...options, crossbook: draft.source.books.map(book => book.name) }, draft.cardType, context) : options
+}
+const preparedInvestigator = draft => optionsOf(draft).ruleSystem === COC7 ? draft.coc7Start : null
+
+const CAST_BINDING_MODES = new Set(['create', 'link', 'local'])
+function cleanCastBindings(bindings) {
+  if (!Array.isArray(bindings)) return []
+  const byKey = new Map()
+  for (const raw of bindings) {
+    if (!raw || typeof raw !== 'object') continue
+    const key = clip(raw.key, 64)
+    if (!key) continue
+    const mode = CAST_BINDING_MODES.has(raw.mode) ? raw.mode : 'local'
+    const actorId = mode === 'local' ? '' : clip(raw.actorId, 64)
+    if ((mode === 'create' || mode === 'link') && !actorId && !raw.name) continue
+    byKey.set(key, {
+      key,
+      mode,
+      actorId,
+      kind: raw.kind === 'pc' ? 'pc' : 'npc',
+      name: clip(raw.name, 40),
+      confirmed: raw.confirmed === true,
+    })
+  }
+  return [...byKey.values()].slice(0, 32)
+}
+
+function cleanPendingActorIds(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const out = {}
+  for (const [k, v] of Object.entries(raw)) {
+    const key = clip(k, 64)
+    const id = clip(v, 64)
+    if (key && id && ID.test(id)) out[key] = id
+  }
+  return out
+}
+
+function stampPlanCharacterIds(plan, prevCharacters = [], { deterministic = false } = {}) {
+  if (!plan || !Array.isArray(plan.characters)) return plan
+  const used = new Set()
+  for (const c of plan.characters) {
+    const id = clip(c?.id, 40)
+    if (id && /^[\w-]{1,40}$/.test(id)) used.add(id)
+  }
+  const prev = Array.isArray(prevCharacters) ? prevCharacters : []
+  const takePrevId = (name, idx) => {
+    const hit = prev.find(p => clip(p?.id, 40) && !used.has(clip(p.id, 40)) && (p.name?.trim() === name || (p.aliases ?? []).some(a => String(a ?? '').trim() === name)))
+    if (hit) return clip(hit.id, 40)
+    if (deterministic) {
+      let n = 0
+      while (true) {
+        const candidate = `char_${createHash('sha1').update(`${name || idx}:${n}`).digest('hex').slice(0, 8)}`
+        if (!used.has(candidate)) return candidate
+        n += 1
+      }
+    }
+    let candidate = `char_${randomBytes(4).toString('hex')}`
+    while (used.has(candidate)) candidate = `char_${randomBytes(4).toString('hex')}`
+    return candidate
+  }
+  plan.characters = plan.characters.map((c, idx) => {
+    if (!c || typeof c !== 'object') return c
+    const existing = clip(c.id, 40)
+    if (existing && /^[\w-]{1,40}$/.test(existing)) return existing === c.id ? c : { ...c, id: existing }
+    const id = takePrevId(clip(c.name, 24), idx)
+    used.add(id)
+    return { ...c, id }
+  })
+  return plan
+}
+
+const BRICK_PLAN_FIELD = {
+  selfcheck: 'selfcheck',
+  events: 'random_events',
+  judge: 'judge',
+  world: 'world_moves',
+  schedule: 'schedule',
+  relations: 'relations',
+  routes: 'routes',
+  creation: 'creation',
+}
+
+const bumpPlanVersion = draft => {
+  draft.planVersion = (Number(draft.planVersion) || 0) + 1
+  return draft.planVersion
+}
+
+/**
+ * Effective bricks for `draft`: drafts with an `options` object follow cleaned `optionsOf(draft)`;
+ * legacy drafts without `options` fall back to explicit `plan.bricks` filtered by current compatibility.
+ */
+function effectiveBricksOf(draft) {
+  const hasPlayerActor = Boolean(clip(draft?.playerActorId, 64))
+  if (draft?.options && typeof draft.options === 'object') return optionsOf(draft).bricks ?? []
+  if (Array.isArray(draft?.plan?.bricks)) {
+    const legacyBase = cleanCardOptions(null, draft.cardType, { hasPlayerActor })
+    const coc7 = draft.plan?.ruleSystem === COC7
+    return cleanCardOptions({ ...legacyBase, ...(coc7 ? { ruleSystem: COC7 } : {}), bricks: draft.plan.bricks }, '', { hasPlayerActor }).bricks ?? []
+  }
+  return []
+}
+
+/** Prune any deselected/incompatible bricks before compiling a card. */
+function compilePlanFor(draft, plan = draft.plan) {
+  if (!plan) return plan
+  const allowed = new Set(effectiveBricksOf(draft))
+  const deselected = BRICKS.filter(brick => !allowed.has(brick) && (plan.bricks?.includes(brick) || (brick !== 'books' && plan[BRICK_PLAN_FIELD[brick]])))
+  return deselected.length ? withoutPlanBricks(plan, deselected) : plan
+}
+const combatOf = draft => draft.plan?.ruleSystem === COC7 ? draft.plan.coc7Combat : undefined
+const combatStamp = combat => combat && createHash('sha256').update(JSON.stringify(combat)).digest('hex')
+const stagedCombat = draft => {
+  const combat = combatOf(draft)
+  return combat && combatStamp(combat) !== draft.card?.savedCombat ? combat : null
 }
 /** What a save writes from a draft, to tell the page the draft changed after it (试玩体检 plays the saved card). */
-const savedStamp = draft => createHash('sha1').update(JSON.stringify([draft.plan, draft.card.entries, draft.card.greetings, draft.card.description, draft.card.creatorNotes, draft.card.avatar?.at ?? null])).digest('hex').slice(0, 16)
+const savedStamp = draft => {
+  const parts = [draft.plan, draft.card.entries, draft.card.greetings, draft.card.description, draft.card.creatorNotes, draft.card.avatar?.at ?? null]
+  const investigator = preparedInvestigator(draft)
+  if (investigator) parts.push(investigator)
+  if (draft.source?.until) parts.push(draft.source.until)
+  if (Object.keys(draft.rosterVoices ?? {}).length) parts.push(draft.rosterVoices)
+  if (Object.keys(draft.suggestedRosterVoices ?? {}).length) parts.push(draft.suggestedRosterVoices)
+  return createHash('sha1').update(JSON.stringify(parts)).digest('hex').slice(0, 16)
+}
 // What of the saved card a save writes over from the draft (配图, worldbooks, group stay): changed here since the
 // last save means it was edited elsewhere (修改角色卡, 检查这张卡), and saving again would undo that. The picture
 // is too, and is marked apart (savedPicture, pictureMark).
@@ -112,9 +243,13 @@ export function rosterOf(plan) {
   const people = plan.characters
     .filter(c => c.looks_tags)
     .map(c => ({ name: c.name, aliases: c.aliases.join('，'), kind: /女|female|woman|girl/i.test(c.gender) ? 'girl' : /男|male|man|boy/i.test(c.gender) ? 'boy' : 'other', looks: c.looks_tags, outfit: c.outfit_tags, ...(c.wardrobe?.length ? { wardrobe: c.wardrobe } : {}) }))
+  return [...people, ...formRoster(plan, people)]
+}
+
+function formRoster(plan, people) {
   const named = new Set(people.flatMap(entry => [entry.name, ...entry.aliases.split('，')]).filter(Boolean))
   const forms = Object.values(plan.game?.forms ?? {}).flat().filter(form => form.looks && !named.has(form.name) && named.add(form.name))
-  return [...people, ...forms.map(form => ({ name: form.name, aliases: '', kind: 'other', looks: form.looks, outfit: '', whole: true }))]
+  return forms.map(form => ({ name: form.name, aliases: '', kind: 'other', looks: form.looks, outfit: '', whole: true }))
 }
 
 /**
@@ -130,7 +265,7 @@ export function rosterOf(plan) {
  * @param history - createDrawHistory() (抽图历史): where a saved card's picture goes when 更新这张卡 replaces one set elsewhere;
  *   its keep() is also how many old avatars a draft keeps.
  */
-export function createForge(store, { proxyNow = () => null, ledger = null, engine = null, draw = null, drawBackdrop = null, storeBackdrop = null, rulebooks = null, writeChatState = null, history = null, lookPictures = null } = {}) {
+export function createForge(store, { proxyNow = () => null, ledger = null, engine = null, draw = null, drawBackdrop = null, storeBackdrop = null, rulebooks = null, writeChatState = null, history = null, lookPictures = null, loadOriginalStart = null } = {}) {
   // 定制外观的图: what a look may name on a saved card (look-pictures.mjs).
   const lookPrompt = async cardId => (lookPictures ? lookPictures.forPrompt(cardId) : { pictures: [], drawn: [] })
   const dir = path.join(store.dirs.root, 'forge')
@@ -179,8 +314,20 @@ export function createForge(store, { proxyNow = () => null, ledger = null, engin
     }
     // A job recorded on disk but not running here: the server stopped in the middle of it.
     if (draft.job && !runningBefore && !jobs.has(id)) {
-      draft.error = { kind: draft.job.kind, message: msg`上次还没写完服务就停了，再试一次。` }
+      const crashed = draft.job
+      const usedModel = clip(crashed.other || crashed.model || draft.model, 200)
+      draft.error = {
+        kind: crashed.kind,
+        ...(crashed.step ? { step: crashed.step } : {}),
+        message: msg`上次还没写完服务就停了，再试一次。`,
+        ...(usedModel ? { model: usedModel } : {}),
+        ...(crashed.other ? { other: crashed.other } : {}),
+        ...(crashed.fill ? { fill: crashed.fill } : {}),
+      }
       draft.job = null
+    }
+    if (!String(draft.id ?? id).startsWith(EDIT) && draft.plan) {
+      stampPlanCharacterIds(draft.plan, [], { deterministic: true })
     }
     return draft
   }
@@ -262,6 +409,7 @@ export function createForge(store, { proxyNow = () => null, ledger = null, engin
   async function save(draft) {
     draft.updatedAt = new Date().toISOString()
     if (!String(draft.id).startsWith(EDIT)) {
+      if (draft.plan) stampPlanCharacterIds(draft.plan)
       wearLook(draft)
       wearFront(draft)
     }
@@ -318,6 +466,86 @@ export function createForge(store, { proxyNow = () => null, ledger = null, engin
   }
 
   /** The draft as the page sees it: the running job's progress included, raw answers left out. */
+  const cleanCastIds = ids => (Array.isArray(ids) ? [...new Set(ids.map(id => clip(id, 64)).filter(Boolean))].slice(0, 8) : [])
+  const cleanBookIds = ids => (Array.isArray(ids) ? [...new Set(ids.map(id => clip(id, 64)).filter(Boolean))].slice(0, 12) : [])
+  function draftBookSelection({ worldbookIds, referenceBookIds }) {
+    const mounted = cleanBookIds(worldbookIds)
+    const reference = cleanBookIds(referenceBookIds).filter(id => !mounted.includes(id)).slice(0, 12 - mounted.length)
+    return { worldbookIds: mounted, referenceBookIds: reference }
+  }
+  async function resolveDraftReferences(draft) {
+    let base = Array.isArray(draft?.references) ? draft.references : []
+    const original = draft.originalOpening ? await loadOriginalStart(draft.originalOpening) : null
+    if (original) base = [novelReference(original.name, originalForgeMaterial(original)), ...base]
+    if (draft.source?.until) {
+      // The full-book digest and roster would bypass the cutoff applied to source entries.
+      const source = await sourceFor(draft)
+      const bounded = source ? novelReference(source.name, novelMaterial({ ...source, digest: '' })) : null
+      base = base.flatMap(ref => ref.kind !== 'novel' ? [ref] : bounded ? [{ ...bounded, id: ref.id, at: ref.at }] : [])
+    }
+    const { worldbookIds, referenceBookIds } = draftBookSelection(draft)
+    const bookIds = [...worldbookIds, ...referenceBookIds].filter(id => id !== draft.source?.bookId)
+    if (!bookIds.length || !store?.getBook) return base
+    const books = await Promise.all(bookIds.map(id => store.getBook(id).catch(() => null)))
+    const selected = original ? originalPublicBooks(books.filter(Boolean), forgedOriginalState(original)) : books
+    const bookRefs = selected.map(worldbookReference).filter(Boolean)
+    return [...bookRefs, ...base]
+  }
+  async function resolveDraftActors(draft) {
+    if (!store?.actors?.get) return null
+    const playerActorId = clip(draft?.playerActorId, 64)
+    const actorIds = cleanCastIds(draft?.actorIds)
+    if (!playerActorId && !actorIds.length) return null
+    const [playerActor, ...npcList] = await Promise.all([
+      playerActorId ? store.actors.get(playerActorId).catch(() => null) : null,
+      ...actorIds.map(id => store.actors.get(id).catch(() => null)),
+    ])
+    const npcActors = npcList.filter(Boolean)
+    if (draft.originalOpening) {
+      const start = await loadOriginalStart(draft.originalOpening)
+      const { initial, relationship } = forgedOriginalState({ ...start, character: '' })
+      return { playerActor: originalForgeActor(playerActor, initial, relationship), npcActors: npcActors.map(actor => originalForgeActor(actor, initial, relationship)) }
+    }
+    return playerActor || npcActors.length ? { playerActor, npcActors } : null
+  }
+
+  async function cocSetupFromActor(playerActorId) {
+    if (!playerActorId || !store?.actors?.get) return null
+    const pc = await store.actors.get(playerActorId).catch(() => null)
+    if (!pc?.sheets?.coc7) return null
+    try {
+      return investigatorSetup(normalizeCocInput({ ...pc.sheets.coc7, name: pc.name }))
+    } catch {
+      return null
+    }
+  }
+
+  function missingBricksOf(draft, { checkCompiled = false } = {}) {
+    if (!draft?.plan) return []
+    const picked = effectiveBricksOf(draft)
+    if (!picked.length) return []
+    const missing = new Set(planBrickMissing(draft.plan, picked))
+    if (checkCompiled && draft.card) {
+      const planForCompile = compilePlanFor(draft)
+      const raw = cardJson(planForCompile, draft.card, { investigator: preparedInvestigator(draft) })
+      const card = normalizeCard(raw)
+      for (const brick of compiledMissingBricks(raw, card, planForCompile, draft.card, picked)) missing.add(brick)
+    }
+    return BRICKS.filter(brick => missing.has(brick))
+  }
+
+  function assertPlanBricksReady(draft) {
+    const missingBricks = missingBricksOf(draft)
+    if (!missingBricks.length) return
+    throw httpError(409, msg`以下玩法积木还缺内容，请先完善或取消：${missingBricks.map(brickTitle).join(msg`、`)}`, { missingBricks })
+  }
+
+  function assertCompiledBricksReady(raw, normalizedCard, plan, card, pickedBricks) {
+    const missingBricks = compiledMissingBricks(raw, normalizedCard, plan, card, pickedBricks)
+    if (!missingBricks.length) return
+    throw httpError(409, msg`成品编译缺少以下玩法积木的必要内容，请回方案修正或取消：${missingBricks.map(brickTitle).join(msg`、`)}`, { missingBricks })
+  }
+
   function view(draft) {
     const job = jobs.get(draft.id)
     const card = draft.card
@@ -336,9 +564,17 @@ export function createForge(store, { proxyNow = () => null, ledger = null, engin
       references: (draft.references ?? []).map(referenceView),
       // 从小说开始: the book this card is made from ({ from, name, count }); null for a card that has none.
       source: draft.source ?? null,
+      originalOpening: draft.originalOpening ?? null,
       cardType: draft.cardType ?? '',
       // The picks made before talking (cast, world, gender, play, format, status bar look).
       options: optionsOf(draft),
+      actorIds: cleanCastIds(draft.actorIds),
+      playerActorId: clip(draft.playerActorId, 64),
+      castBindings: cleanCastBindings(draft.castBindings),
+      pendingActorIds: cleanPendingActorIds(draft.pendingActorIds),
+      ...draftBookSelection(draft),
+      extractedBookId: clip(draft.extractedBookId, 64),
+      coc7Start: preparedInvestigator(draft) ?? null,
       greetingCount: draft.greetingCount ?? 0,
       // 剧本 written for the card here (saved with it).
       plots: draft.plots ?? [],
@@ -346,6 +582,7 @@ export function createForge(store, { proxyNow = () => null, ledger = null, engin
       plan: draft.plan,
       // 玩法积木: what they add, for the plan page to say.
       brickCost: draft.plan?.bricks?.length ? brickCost(draft.plan, englishCard(planLanguage(draft.plan))) : null,
+      missingBricks: missingBricksOf(draft, { checkCompiled: draft.stage === 'polish' || Boolean(draft.card?.writtenAt) }),
       planModel: draft.planModel ?? null,
       // 出三版来挑: what tells the versions apart, for the page to pick one (draft.plan is the one picked). A version
       // is an outline till it is written as a plan; one from before outlines came first is a plan only.
@@ -377,9 +614,27 @@ export function createForge(store, { proxyNow = () => null, ledger = null, engin
           }
         : null,
       writing: stepsView(draft, job),
-      job: job ? { kind: job.kind, step: job.step, startedAt: job.startedAt, partial: job.kind === 'discuss' ? partialReply(job.partial) : '', chars: job.partial.length, ...(job.more ? { more: job.more } : {}) } : null,
+      job: job ? { kind: job.kind, step: job.step, startedAt: job.startedAt, retry: job.retry ?? null, partial: job.kind === 'discuss' ? partialReply(job.partial) : '', chars: job.partial.length, ...(job.more ? { more: job.more } : {}) } : null,
       error: draft.error ?? null,
     }
+  }
+
+  async function currentCombat(draft) {
+    const combat = combatOf(draft)
+    const id = draft.card?.savedCardId
+    if (draft.plan?.ruleSystem !== COC7 || !id || stagedCombat(draft)) return combat
+    const book = await rulebooks?.read(id).catch(error => {
+      if (error.status !== 404) throw error
+    })
+    return book?.coc7Combat ?? combat
+  }
+
+  async function draftView(draft) {
+    const shown = view(draft)
+    const combat = await currentCombat(draft)
+    if (combat && combat !== shown.plan.coc7Combat) shown.plan = { ...shown.plan, coc7Combat: combat }
+    if (draft.stage === 'polish') shown.npcVoiceRows = await npcVoiceRows(draft)
+    return shown
   }
 
   function summary(draft) {
@@ -399,15 +654,15 @@ export function createForge(store, { proxyNow = () => null, ledger = null, engin
       const running = shown.writing.find(step => step.state === 'running')
       return { done: done + (running ? 0.5 : 0), total: shown.writing.length, label: running?.label ?? '' }
     }
-    if (shown.job.kind === 'plan') return { done: Math.min(0.95, (shown.job.chars ?? 0) / 8000), total: 1, label: '' }
+    if (shown.job.kind === 'plan' || shown.job.kind === 'fill-bricks') return { done: Math.min(0.95, (shown.job.chars ?? 0) / 8000), total: 1, label: '' }
     return null
   }
 
-  /** The provider model the draft talks to: its own pick, else the default model; `other`, one picked for a retry instead. */
-  async function target(draft, other = '') {
-    const ref = other || draft.model || (await store.getSettings()).model
+  /** The provider model the draft talks to: `other` (user-picked for retry), else resumed failed step's model, else draft/default model. */
+  async function target(draft, other = '', resume = '') {
+    const ref = other || resume || draft.model || (await store.getSettings()).model
     if (!isProviderRef(ref)) throw httpError(400, msg`先选一个模型：在「模型供应商」里添加供应商，再在这里或设置里选一个模型`)
-    const providers = await store.getProviders()
+    const providers = await textProviders(store)
     return { ...resolveRef(ref, providers), ref, label: refLabel(ref, providers) ?? ref }
   }
 
@@ -427,25 +682,48 @@ export function createForge(store, { proxyNow = () => null, ledger = null, engin
    * `other`: a model picked for this retry only. It writes the step the job starts at; when the job moves on
    * to the next step the draft's own model takes over, so the retry costs what the page said it would.
    */
+  const isFillJob = job => Boolean(job && (job.kind === 'fill-bricks' || job.step === 'fill-bricks'))
+
+  function supersedeFillJob(id) {
+    const running = jobs.get(id)
+    if (!isFillJob(running)) return false
+    running.superseded = true
+    running.controller.abort()
+    jobs.delete(id)
+    return true
+  }
+
   /**
    * @param other - another model for this job only (换个模型重写): for its first step, or with `throughout` for all of
    *   it (a talk's answer is one piece of work, whatever steps it takes).
    */
-  async function run(draft, kind, work, { model = true, other = '', throughout = false } = {}) {
+  async function run(draft, kind, work, { model = true, other = '', throughout = false, resume = '', fill = null } = {}) {
     if (jobs.has(draft.id)) throw httpError(409, msg`上一步还在进行，等它写完或先停下`)
     const swapped = model && other ? await target(draft, other) : null
-    let chosen = model && !swapped ? await target(draft) : swapped
+    let chosen = model && !swapped ? await target(draft, '', resume) : swapped
     let first = null
     const settings = await store.getSettings()
     const languages = forgeLanguages(currentLanguage(), settings.language)
-    const job = { kind, step: null, controller: new AbortController(), partial: '', startedAt: new Date().toISOString(), sizes: [] }
-    jobs.set(draft.id, job)
-    draft.job = { kind, startedAt: job.startedAt }
-    draft.error = null
-    await serial(draft.id, () => save(draft))
+    const job = { kind, step: null, controller: new AbortController(), partial: '', startedAt: new Date().toISOString(), sizes: [], retry: null, superseded: false, ...(fill ? { fill } : {}) }
+    await serial(draft.id, async () => {
+      if (jobs.has(draft.id)) throw httpError(409, msg`上一步还在进行，等它写完或先停下`)
+      // The player can save the investigator while a job is starting.
+      if (draft.options?.ruleSystem === COC7) draft.coc7Start = (await load(draft.id)).coc7Start
+      draft.job = { kind, startedAt: job.startedAt, ...(chosen?.ref ? { model: chosen.ref } : {}), ...(swapped?.ref ? { other: swapped.ref } : {}), ...(job.fill ? { fill: job.fill } : {}) }
+      draft.error = null
+      jobs.set(draft.id, job)
+      try { await save(draft) } catch (error) {
+        if (jobs.get(draft.id) === job) jobs.delete(draft.id)
+        throw error
+      }
+    })
+    let lastError = null
     const ctx = {
       get label() {
         return chosen?.label ?? ''
+      },
+      get superseded() {
+        return job.superseded
       },
       languages,
       signal: job.controller.signal,
@@ -455,12 +733,21 @@ export function createForge(store, { proxyNow = () => null, ledger = null, engin
         else if (swapped && !throughout && id !== first && chosen === swapped) chosen = null
         if (id !== job.step && !same) job.sizes = []
         job.step = id
+        job.retry = null
       },
+      kind: nextKind => {
+        job.kind = nextKind
+      },
+      setFill: info => {
+        job.fill = info
+      },
+      modelRef: () => chosen?.ref ?? '',
       async call(asked, group = 'forge') {
         const request = withToolNote(asked, toolNote(settings, group))
-        chosen ??= await target(draft)
+        chosen ??= await target(draft, '', resume)
         const used = chosen
         job.partial = ''
+        job.retry = null
         job.more = 0
         // What this call comes to: the provider's count once it answers, the request and its output cap till then.
         const size = { input: requestTokens(request), output: request.maxTokens ?? 0, measured: false }
@@ -469,12 +756,13 @@ export function createForge(store, { proxyNow = () => null, ledger = null, engin
         try {
           // A soft cap gives way to a bigger one the player set. Cut off at the limit, the answer is asked on till it is whole.
           const room = request.softCap && used.provider.maxTokens > request.maxTokens ? { maxTokens: used.provider.maxTokens } : {}
-          result = await completeWhole(used.provider, used.modelId, { ...request, ...room, signal: job.controller.signal, onDelta: delta => (job.partial += delta), onRestart: () => (job.partial = '') }, { proxy: proxyNow() }, { onMore: n => (job.more = n) })
+          result = await completeWhole(used.provider, used.modelId, { ...request, ...room, signal: job.controller.signal, retry429: true, onRetry: info => { job.retry = info }, onDelta: delta => (job.partial += delta), onRestart: () => (job.partial = '') }, { proxy: proxyNow() }, { onMore: n => (job.more = n) })
         } catch (error) {
           if (job.controller.signal.aborted || error.status) throw error
           // The provider's own status and words go along: 从小说抽取 waits out a busy one, not a wrong key.
-          throw Object.assign(httpError(502, providerError(used.provider, error)), { providerStatus: error.providerStatus ?? 0, lasting: lastingError(error) })
+          throw Object.assign(httpError(502, providerError(used.provider, error)), { providerStatus: error.providerStatus ?? 0, quotaExhausted: Boolean(error.quotaExhausted), lasting: lastingError(error) })
         }
+        job.retry = null
         if (result.usage) Object.assign(size, { input: (result.usage.input ?? 0) + (result.usage.cacheRead ?? 0) + (result.usage.cacheWrite ?? 0) || size.input, output: result.usage.output ?? size.output, measured: true })
         unrecorded.push({ result, ref: used.ref })
         return result
@@ -495,17 +783,27 @@ export function createForge(store, { proxyNow = () => null, ledger = null, engin
       try {
         await work(ctx)
       } catch (error) {
+        lastError = error
         failure = job.controller.signal.aborted ? msg`已经停下了。` : error.message
       }
       // The job counts as running until its end is on disk: a draft read in
       // between would otherwise look like one cut off by a restart.
       try {
         await mutate(draft.id, fresh => {
+          if (job.superseded) {
+            if (!jobs.has(draft.id)) fresh.job = null
+            return
+          }
           fresh.job = null
           if (failure) {
-            fresh.error = { kind, message: failure }
+            const effectiveKind = job.kind || kind
+            fresh.error = { kind: effectiveKind, ...(job.step ? { step: job.step } : {}), message: failure }
+            if (lastError?.quotaExhausted || lastError?.providerStatus === 401 || lastError?.providerStatus === 403) fresh.error.quotaExhausted = true
+            if (lastError?.providerStatus) fresh.error.providerStatus = lastError.providerStatus
+            if (job.fill) fresh.error.fill = job.fill
+            if (swapped?.ref && (!job.step || job.step === first || throughout)) fresh.error.other = swapped.ref
             if (model) {
-              fresh.error.model = chosen?.ref ?? ''
+              fresh.error.model = (swapped?.ref && (!job.step || job.step === first || throughout) ? swapped.ref : chosen?.ref) ?? fresh.model ?? ''
               if (job.sizes.length) fresh.error.size = { input: sum(job.sizes, 'input'), output: sum(job.sizes, 'output'), measured: job.sizes.every(s => s.measured) }
             }
           }
@@ -517,7 +815,7 @@ export function createForge(store, { proxyNow = () => null, ledger = null, engin
         }).catch(() => {})
         await flush()
       } finally {
-        jobs.delete(draft.id)
+        if (jobs.get(draft.id) === job) jobs.delete(draft.id)
       }
     })()
     return draft
@@ -582,7 +880,7 @@ export function createForge(store, { proxyNow = () => null, ledger = null, engin
       // The guide is writing (a plan, the card): one thing at a time.
       busy: jobs.has(draft.id),
       error: session.error?.message ?? '',
-      estimate: { ready, model: ready ? (refLabel(ref, await store.getProviders()) ?? ref) : '', input, output: SKIN_OUTPUT, cost: ready ? estimateCost(ref.slice(ref.indexOf('/') + 1), { input, output: SKIN_OUTPUT }) : null },
+      estimate: { ready, model: ready ? (refLabel(ref, await textProviders(store)) ?? ref) : '', input, output: SKIN_OUTPUT, cost: ready ? estimateCost(ref.slice(ref.indexOf('/') + 1), { input, output: SKIN_OUTPUT }) : null },
     }
   }
 
@@ -606,7 +904,7 @@ export function createForge(store, { proxyNow = () => null, ledger = null, engin
    * references allows), the books whole beside the draft; the first round shortens the 梗概 that are longer than a
    * detail holds (once, so that the detail can be changed later for nothing), then talks.
    */
-  async function createCrossbook({ text, model, cardType, options, references, picks }) {
+  async function createCrossbook({ text, model, cardType, options, references, picks, actorIds, playerActorId, worldbookIds, referenceBookIds }) {
     const books = await loadBooks(picks, { getBook: id => store.getBook(id), read: () => novel.readyNovel() })
     let kept = keptMaterial(references)
     // Each book is one of the references: said here, where the page that shows them is a step back.
@@ -618,7 +916,10 @@ export function createForge(store, { proxyNow = () => null, ledger = null, engin
     const names = books.map(book => `《${book.name}》`).join('')
     const idea = clip(text, MAX_TEXT) || msg`我想做一张穿书卡，在${names}这几本书的世界之间穿越`
     const now = new Date().toISOString()
-    const draft = { id: newId(), createdAt: now, updatedAt: now, stage: 'discuss', model: clip(model, 200), cardType: '', options: cleanCardOptions(options, cardType), greetingCount: 0, front: {}, rounds: [{ user: { text: idea, picks: [], at: now }, assistant: null }], brief: emptyBrief(), references: kept, plan: null, card: null, job: null, error: null }
+    const cleanPcId = clip(playerActorId, 64)
+    const cleanOptions = cleanCardOptions(options, cardType, { hasPlayerActor: Boolean(cleanPcId) })
+    const coc7Start = cleanOptions.ruleSystem === COC7 && cleanPcId ? await cocSetupFromActor(cleanPcId) : null
+    const draft = { id: newId(), createdAt: now, updatedAt: now, stage: 'discuss', model: clip(model, 200), cardType: '', options: cleanOptions, actorIds: cleanCastIds(actorIds), playerActorId: cleanPcId, ...draftBookSelection({ worldbookIds, referenceBookIds }), ...(coc7Start ? { coc7Start } : {}), greetingCount: 0, front: {}, rounds: [{ user: { text: idea, picks: [], at: now }, assistant: null }], brief: emptyBrief(), references: kept, plan: null, card: null, job: null, error: null }
     draft.source = sourceSummary(books)
     await save(draft)
     // The shorter 梗概 a book was read with (从小说抽取's own) go along: not asked for again.
@@ -655,7 +956,8 @@ export function createForge(store, { proxyNow = () => null, ledger = null, engin
 
   async function discussWork(ctx, draft) {
     const persona = await store.getPersona()
-    const result = await ctx.call(discussRequest(draft.rounds, draft.brief, ctx.languages, { userName: persona.name, options: optionsOf(draft), references: draft.references }))
+    const [actors, references] = await Promise.all([resolveDraftActors(draft), resolveDraftReferences(draft)])
+    const result = await ctx.call(discussRequest(draft.rounds, draft.brief, ctx.languages, { userName: persona.name, options: optionsOf(draft), references, investigator: preparedInvestigator(draft), actors }))
     await ctx.update(fresh => {
       const read = readDiscussion(result.text, fresh.brief)
       if (!read.reply && !read.questions.length) throw new Error(msg`${ctx.label} 这次没有回出能读的内容${cutNote(result)}，再试一次，或者换个模型`)
@@ -667,15 +969,95 @@ export function createForge(store, { proxyNow = () => null, ledger = null, engin
   }
 
   /**
+   * Targeted missing-brick completion for the active plan version. Validates each
+   * brick separately, merges only valid missing fields, and discards late/stale results
+   * if the plan changed, switched options, or cancelled bricks in between.
+   */
+  async function runFillBricks(ctx, id, { targetBricks = null, targetVersion = null, targetPick = undefined } = {}) {
+    const snap = await load(id)
+    if (!snap.plan || ctx.superseded) return
+    if (targetVersion !== null && (snap.planVersion ?? 0) !== targetVersion) return
+    if (targetPick !== undefined && snap.planPick !== targetPick) return
+    const active = effectiveBricksOf(snap)
+    if (!active.length) return
+    const activeSet = new Set(active)
+    const candidates = (Array.isArray(targetBricks) && targetBricks.length ? targetBricks : active).filter(b => activeSet.has(b))
+    const missing = planBrickMissing(snap.plan, candidates)
+    if (!missing.length) return
+    const fillScope = {
+      bricks: missing,
+      planVersion: snap.planVersion ?? targetVersion ?? 0,
+      ...(targetPick !== undefined ? { planPick: targetPick } : snap.planPick !== undefined ? { planPick: snap.planPick } : {}),
+    }
+    ctx.kind('fill-bricks')
+    ctx.step('fill-bricks')
+    ctx.setFill?.(fillScope)
+    await ctx.update(fresh => {
+      if (ctx.superseded) return
+      fresh.autoFillVersion = fillScope.planVersion
+      if (fresh.job) fresh.job = { ...fresh.job, kind: 'fill-bricks', step: 'fill-bricks', fill: fillScope, ...(ctx.modelRef() ? { model: ctx.modelRef() } : {}) }
+    })
+    const request = fillBricksRequest(snap.plan, missing, { options: { ...optionsOf(snap), bricks: active }, hasPlayerActor: Boolean(clip(snap.playerActorId, 64)) })
+    const result = await ctx.call(request)
+    await ctx.update(fresh => {
+      if (ctx.superseded || !fresh.plan) return
+      if (targetVersion !== null && (fresh.planVersion ?? 0) !== targetVersion) return
+      if (targetPick !== undefined && fresh.planPick !== targetPick) return
+      const currentActive = effectiveBricksOf(fresh)
+      const currentSet = new Set(currentActive)
+      const stillTargeted = missing.filter(b => currentSet.has(b))
+      if (!stillTargeted.length) return
+      const { plan: updated, merged } = mergeBricksFill(result.text, fresh.plan, stillTargeted, {
+        options: { ...optionsOf(fresh), bricks: currentActive },
+        hasPlayerActor: Boolean(clip(fresh.playerActorId, 64)),
+      })
+      if (!merged.length) return
+      fresh.plan = updated
+      keepPick(fresh)
+      fresh.autoFillVersion = bumpPlanVersion(fresh)
+      if (fresh.card) fresh.card = alignCard(fresh.card, fresh.plan)
+    })
+  }
+
+  /**
    * @param language - the card's: 写作语言 for a new plan, the plan's own when revising.
    * @param names - { userName, said } for readPlan: the player's name as settled, and
    *   the words a revision answers (a new name counts only when they say it).
    */
-  async function planWork(ctx, request, language, names = {}) {
+  async function planWork(ctx, id, request, language, names = {}, { mode = '', askedText = '' } = {}) {
+    ctx.step('plan')
     const result = await ctx.call(request)
+    let savedVersion = null
+    let savedMissing = []
     await ctx.update(fresh => {
-      const plan = withCardOptions(readPlan(result.text, { language, ...names, scale: optionsOf(fresh).scale }), optionsOf(fresh))
-      if (!plan) throw planUnread(ctx, result)
+      const prev = fresh.plan
+      const activeBricks = effectiveBricksOf(fresh)
+      const parsed = readPlan(result.text, { language, ...names, scale: optionsOf(fresh).scale })
+      if (!parsed) throw planUnread(ctx, result)
+      if (mode === 'revise' && prev) {
+        if (!/(跳过|取消|关闭|启用|打开).{0,8}(问卷|建角)|skipCreation/i.test(askedText) && Array.isArray(prev.greetings) && Array.isArray(parsed.greetings)) {
+          parsed.greetings = parsed.greetings.map((g, i) => {
+            if (g.skipCreation !== undefined) return g
+            const matched = (prev.greetings.length === parsed.greetings.length ? prev.greetings[i] : null)
+              || prev.greetings.find(pg => pg.title && pg.title === g.title)
+            return matched?.skipCreation === true ? { ...g, skipCreation: true } : g
+          })
+        }
+        if (fresh.creationEdited && prev.creation?.fields?.length && activeBricks.includes('creation') && !/(问卷|捏人|建角|creation)/i.test(askedText)) {
+          parsed.creation = prev.creation
+        }
+      }
+      const plan = withCardOptions(parsed, { ...optionsOf(fresh), bricks: activeBricks })
+      if (plan.ruleSystem === COC7) {
+        const combat = withScenarioCombat(plan.coc7Combat, fresh.references, plan.characters)
+        if (combat) plan.coc7Combat = combat
+      }
+      const keptCombat = combatOf(fresh)
+      if (plan.ruleSystem === COC7 && keptCombat) {
+        const byName = new Map(keptCombat.roster.map(actor => [actor.name, actor]))
+        for (const actor of plan.coc7Combat?.roster ?? []) if (!byName.has(actor.name)) byName.set(actor.name, actor)
+        plan.coc7Combat = { ...keptCombat, roster: [...byName.values()].slice(0, MAX_COMBATANTS) }
+      }
       fresh.plan = plan
       fresh.planModel = ctx.label
       fresh.planPending = null
@@ -684,7 +1066,12 @@ export function createForge(store, { proxyNow = () => null, ledger = null, engin
       fresh.planPick = 0
       // A revision asked for from 状态栏与门面 comes back there.
       fresh.stage = fresh.stage === 'look' ? 'look' : 'plan'
+      savedVersion = bumpPlanVersion(fresh)
+      savedMissing = planBrickMissing(plan, activeBricks)
     })
+    if (savedMissing.length && !ctx.superseded) {
+      await runFillBricks(ctx, id, { targetBricks: savedMissing, targetVersion: savedVersion, targetPick: 0 })
+    }
   }
 
   /**
@@ -692,6 +1079,7 @@ export function createForge(store, { proxyNow = () => null, ledger = null, engin
    * from. None is a plan yet: the one picked is written whole (planOptionWork), and so is any other asked for after.
    */
   async function outlineWork(ctx, rounds, brief, options) {
+    ctx.step('outlines')
     const result = await ctx.call(outlineRequest(rounds, brief, ctx.languages, options))
     const outlines = readOutlines(result.text)
     if (outlines.length < 2) throw new Error(msg`${ctx.label} 写的提纲读不出来${cutNote(result)}，再试一次，或者换个模型`)
@@ -704,13 +1092,21 @@ export function createForge(store, { proxyNow = () => null, ledger = null, engin
   }
 
   /** One of the outlines written as a whole plan: it becomes the plan, and stays with its outline. */
-  async function planOptionWork(ctx, index, request, language, names) {
+  async function planOptionWork(ctx, id, index, request, language, names) {
+    ctx.step('plan')
     const result = await ctx.call(request)
+    let savedVersion = null
+    let savedMissing = []
     await ctx.update(fresh => {
       const option = fresh.planOptions?.[index]
       if (!option) throw new Error(msg`没有这一版方案`)
-      const plan = withCardOptions(readPlan(result.text, { language, ...names, scale: optionsOf(fresh).scale }), optionsOf(fresh))
+      const activeBricks = effectiveBricksOf(fresh)
+      const plan = withCardOptions(readPlan(result.text, { language, ...names, scale: optionsOf(fresh).scale }), { ...optionsOf(fresh), bricks: activeBricks })
       if (!plan) throw planUnread(ctx, result)
+      if (plan.ruleSystem === COC7) {
+        const combat = withScenarioCombat(plan.coc7Combat, fresh.references, plan.characters)
+        if (combat) plan.coc7Combat = combat
+      }
       option.plan = plan
       fresh.planPick = index
       fresh.plan = plan
@@ -718,7 +1114,46 @@ export function createForge(store, { proxyNow = () => null, ledger = null, engin
       fresh.planPending = null
       fresh.planWriting = null
       fresh.stage = 'plan'
+      savedVersion = bumpPlanVersion(fresh)
+      savedMissing = planBrickMissing(plan, activeBricks)
     })
+    if (savedMissing.length && !ctx.superseded) {
+      await runFillBricks(ctx, id, { targetBricks: savedMissing, targetVersion: savedVersion, targetPick: index })
+    }
+  }
+
+  async function suggestCombatFor(card, draft, chat, source) {
+    const existing = card ? (await rulebooks?.read(card.id))?.coc7Combat : await currentCombat(draft)
+    const draftRefs = draft ? await resolveDraftReferences(draft) : []
+    const references = [...draftRefs, ...(source ? [readMaterial(source)] : [])]
+    const request = combatRequest({
+      name: draft?.plan?.name ?? card.name,
+      context: JSON.stringify({
+        plan: draft?.plan ? {
+          summary: draft.plan.summary,
+          characters: draft.plan.characters.map(({ name, identity, relationship, role, aliases }) => ({ name, identity, relationship, role, aliases })),
+          events: draft.plan.events,
+          greetings: draft.plan.greetings,
+        } : null,
+        card: card ? {
+          description: card.description,
+          scenario: card.scenario,
+          opening: card.firstMes,
+          entries: card.book?.entries.filter(entry => entry.enabled !== false).map(entry => ({ name: entry.comment, text: entry.content })).slice(0, 32),
+        } : null,
+        recent: chat ? activePath(chat).filter(node => !node.deleted && !node.hidden).slice(-8).map(node => node.text) : [],
+      }).slice(0, 22000),
+      references,
+      known: existing?.roster,
+    })
+    const used = await target(draft ?? {})
+    const began = new Date().toISOString()
+    const result = await complete(used.provider, used.modelId, { ...request, signal: AbortSignal.timeout(120000) }, { proxy: proxyNow() })
+    if (chat) await ledger?.recordTurn(chat, { model: used.ref, usage: result.usage, createdAt: began }).catch(() => {})
+    else if (draft) await record(draft.id, result, used.ref).catch(() => {})
+    const found = withScenarioCombat(readCombat(result.text), references, draft?.plan?.characters)
+    if (!found) throw httpError(502, msg`没能读出参战角色表，请重试或手动添加`)
+    return found
   }
 
   /** The draft's plan changed by hand: the version it was picked from follows, so going back to it keeps the change. */
@@ -733,11 +1168,12 @@ export function createForge(store, { proxyNow = () => null, ledger = null, engin
    */
   function followGender(draft, briefBefore, plan = true) {
     const said = chosenUserGender(draft.brief)
-    if (said !== null && said !== chosenUserGender(briefBefore)) draft.options = cleanCardOptions({ ...optionsOf(draft), userGender: said })
+    if (said !== null && said !== chosenUserGender(briefBefore)) draft.options = cleanCardOptions({ ...optionsOf(draft), userGender: said }, draft.cardType, { hasPlayerActor: Boolean(clip(draft?.playerActorId, 64)) })
     const gender = optionsOf(draft).userGender ?? ''
     if (!plan || !draft.plan || (draft.plan.user_role.gender ?? '') === gender) return
     const before = draft.plan
     draft.plan = editUserGender(draft.plan, gender)
+    bumpPlanVersion(draft)
     keepPick(draft)
     if (draft.card) draft.card = redescribe(draft.card, before, draft.plan)
   }
@@ -764,8 +1200,10 @@ export function createForge(store, { proxyNow = () => null, ledger = null, engin
   async function writeWork(ctx, id) {
     const tries = new Map()
     for (;;) {
-      const loaded = await load(id)
-      const { plan, card, references, source: from } = loaded
+      const draft = await load(id)
+      const { plan, card } = draft
+      const references = await resolveDraftReferences(draft)
+      const investigator = preparedInvestigator(draft)
       const step = writeSteps(plan, card).find(s => !stepDone(s, card))
       if (!step) {
         await ctx.update(fresh => {
@@ -779,19 +1217,18 @@ export function createForge(store, { proxyNow = () => null, ledger = null, engin
       const attempt = (tries.get(step.id) ?? 0) + 1
       tries.set(step.id, attempt)
       if (attempt > STEP_TRIES) throw new Error(msg`「${step.label}」写了 ${STEP_TRIES} 次都没按格式写全，再试一次，或者换个模型`)
-      // 从小说开始: what the book has on the things this step writes of goes with the step's request.
-      const source = from && (step.names || step.greetings || step.id === 'fix') ? await sourceFor(loaded) : null
-      if (step.names) await writeEntries(ctx, plan, card, step, references, source)
-      else if (step.greetings) await writeGreetings(ctx, plan, card, references, source)
+      const source = draft.source && (step.names || step.greetings || step.id === 'fix') ? await sourceFor(draft) : null
+      if (step.names) await writeEntries(ctx, plan, card, step, references, source, investigator)
+      else if (step.greetings) await writeGreetings(ctx, plan, card, references, source, investigator)
       else if (step.id === 'review') await review(ctx, plan, card)
-      else if (step.id === 'fix') await fix(ctx, plan, card, references, source)
+      else if (step.id === 'fix') await fix(ctx, plan, card, references, source, investigator)
     }
   }
 
-  async function writeEntries(ctx, plan, card, step, references, source = null) {
+  async function writeEntries(ctx, plan, card, step, references, source, investigator) {
     const targets = card.entries.filter(e => step.names.includes(e.name) && !e.content)
     const written = card.entries.filter(e => e.content && e.type !== '状态')
-    const result = await ctx.call(entriesRequest(plan, targets, written, references, source))
+    const result = await ctx.call(entriesRequest(plan, targets, written, references, source, investigator))
     const found = matchWritten(readTagged(result.text, 'entry'), targets.map(t => t.name))
     if (!found.size) throw new Error(msg`${ctx.label} 没有按格式写出「${step.label}」${cutNote(result)}，再试一次，或者换个模型`)
     await ctx.update(fresh => {
@@ -799,11 +1236,11 @@ export function createForge(store, { proxyNow = () => null, ledger = null, engin
     })
   }
 
-  async function writeGreetings(ctx, plan, card, references, source = null) {
+  async function writeGreetings(ctx, plan, card, references, source, investigator) {
     const targets = plan.greetings.map((g, index) => ({ ...g, index })).filter(g => !card.greetings[g.index]?.text)
     const written = card.entries.filter(e => e.content && (e.type === '世界观' || (e.type === '角色' && !e.rephrase && e.part !== 'catalog')))
     const initial = plan.tracking.enabled ? YAML.stringify(initialState(plan)).trim() : ''
-    const result = await ctx.call(greetingsRequest(plan, targets, written, initial, references, source))
+    const result = await ctx.call(greetingsRequest(plan, targets, written, initial, references, source, investigator))
     const blocks = readTagged(result.text, 'greeting', 'index')
     const lone = targets.length === 1 && blocks.size === 1 ? [...blocks.values()][0] : null
     const found = targets.map(g => [g.index, blocks.get(String(g.index + 1)) ?? lone]).filter(([, text]) => text)
@@ -856,9 +1293,9 @@ export function createForge(store, { proxyNow = () => null, ledger = null, engin
     return applied
   }
 
-  async function fix(ctx, plan, card, references, source = null) {
+  async function fix(ctx, plan, card, references, source, investigator) {
     const pieces = piecesOf(card, card.pending).slice(0, FIX_PIECES)
-    const result = pieces.length ? await ctx.call(rewriteRequest(plan, card, pieces, references, source)) : null
+    const result = pieces.length ? await ctx.call(rewriteRequest(plan, card, pieces, references, source, investigator)) : null
     await ctx.update(fresh => {
       if (result) applyPieces(fresh.card, pieces, result.text, plan)
       fresh.card.pending = {}
@@ -876,20 +1313,111 @@ export function createForge(store, { proxyNow = () => null, ledger = null, engin
     return { name: c.name, kind, looks: c.looks_tags || c.appearance.join(', '), outfit: c.outfit_tags || c.outfit, scene: clip(description, 400) || plan.avatar.tags }
   }
 
+  async function draftBoundActors(draft) {
+    const bindings = cleanCastBindings(draft?.castBindings).filter(b => b.confirmed && b.mode !== 'local' && b.actorId)
+    const ids = [...new Set(bindings.map(b => b.actorId))]
+    if (!ids.length || !store?.actors?.get) return new Map()
+    return new Map(await Promise.all(ids.map(async id => {
+      const actor = await store.actors.get(id).catch(error => { if (error.status !== 404) throw error })
+      return [id, actor]
+    })))
+  }
+
+  async function npcVoiceRows(draft) {
+    const savedId = draft.card?.savedCardId
+    const saved = savedId ? await store.getCard(savedId).catch(error => { if (error.status !== 404) throw error }) : null
+    const roster = (saved?.media?.roster ?? []).filter(entry => !entry.whole)
+    const bindings = new Map(cleanCastBindings(draft.castBindings).filter(binding => binding.confirmed).map(binding => [binding.key, binding]))
+    const pc = draft.playerActorId && ![...bindings.values()].some(binding => binding.actorId === draft.playerActorId)
+      ? await store.actors?.get(draft.playerActorId).catch(error => { if (error.status !== 404) throw error }) : null
+    const pcNames = new Set([pc?.name, ...(pc?.aliases ?? [])].filter(Boolean).map(name => name.trim().toLowerCase()))
+    const boundActors = await draftBoundActors(draft)
+    return (draft.plan?.characters ?? []).flatMap(character => {
+      const key = character.id || character.name
+      const binding = bindings.get(key)
+      const names = [character.name, ...(character.aliases ?? [])].filter(Boolean)
+      const existing = roster.find(entry => entry.sourceKey && entry.sourceKey === character.id)
+        ?? roster.find(entry => binding?.actorId && entry.actorId === binding.actorId)
+        ?? roster.find(entry => !entry.sourceKey && [entry.name, ...String(entry.aliases ?? '').split(/[,，、]/)].some(name => names.includes(name.trim())))
+      const player = binding ? binding.mode !== 'local' && binding.kind === 'pc' : existing?.player || names.some(name => pcNames.has(name.trim().toLowerCase()))
+      if (!key || player) return []
+      const actor = binding?.mode !== 'local' && binding?.actorId ? boundActors.get(binding.actorId) : null
+      const manual = Object.hasOwn(draft.rosterVoices ?? {}, key)
+      const voice = manual ? draft.rosterVoices[key] : existing?.voice || actor?.voice || clip(draft.suggestedRosterVoices?.[key], 250) || ''
+      return [{ key, name: character.name, voice, ...(manual && !voice ? { keepDefault: true } : {}) }]
+    })
+  }
+
+  /** The plan's characters as the card's cast (角色名册), so 配图 and the visual novel know their looks and actorId links. */
+  function boundRosterOf(plan, draft = null, boundActors = null) {
+    const bindings = cleanCastBindings(draft?.castBindings)
+    const byKey = new Map(bindings.map(b => [b.key, b]))
+    const byName = new Map(bindings.filter(b => b.name).map(b => [b.name, b]))
+    const people = (plan?.characters ?? [])
+      .map(c => {
+        const key = clip(c.id, 64)
+        const binding = key ? (byKey.get(key) ?? null) : (byName.get(c.name) ?? null)
+        const confirmedCast = binding && binding.confirmed && (binding.mode === 'create' || binding.mode === 'link')
+        const actorId = confirmedCast ? binding.actorId : ''
+        const unlinked = binding?.mode === 'local'
+        const voiceKey = key || c.name
+        const manual = Object.hasOwn(draft?.rosterVoices ?? {}, voiceKey)
+        const actorVoice = actorId ? boundActors?.get(actorId)?.voice : ''
+        const suggestion = actorVoice ? '' : clip(draft?.suggestedRosterVoices?.[voiceKey], 250)
+        const hasVoiceEdit = !(confirmedCast && binding.kind === 'pc') && (manual || Boolean(suggestion))
+        const voice = hasVoiceEdit ? (manual ? draft.rosterVoices[voiceKey] : suggestion) : ''
+        if (!c.looks_tags && !actorId && !unlinked && !hasVoiceEdit) return null
+        return {
+          name: c.name,
+          aliases: (c.aliases ?? []).join('，'),
+          kind: /女|female|woman|girl/i.test(c.gender) ? 'girl' : /男|male|man|boy/i.test(c.gender) ? 'boy' : 'other',
+          player: confirmedCast && binding.kind === 'pc',
+          looks: c.looks_tags || '',
+          outfit: c.outfit_tags || '',
+          ...(hasVoiceEdit ? { voice } : {}),
+          ...(actorId ? { actorId } : {}),
+          ...(key ? { sourceKey: key } : {}),
+          ...(unlinked ? { _unlinked: true } : {}),
+        }
+      })
+      .filter(Boolean)
+    return [...people, ...formRoster(plan, people)]
+  }
 
   /**
    * The cast of a card saved before, with the plan's: someone new is added; someone
-   * already there (by name or alias) keeps everything set in 配图 (looks, LoRA, voice,
-   * 人设图) and only gets what is still empty there.
+   * already there (by stable sourceKey, actorId, or name/alias) keeps everything set in 配图
+   * (looks, LoRA, voice, 人设图) and updates/clears actorId bindings per current castBindings.
    */
-  function mergeRoster(roster = [], plan) {
+  function mergeRoster(roster = [], plan, draft = null, boundActors = null) {
     const out = roster.map(entry => ({ ...entry }))
     const names = entry => [entry.name, ...String(entry.aliases ?? '').split(/[,，、]/)].map(n => n.trim()).filter(Boolean)
-    for (const fresh of rosterOf(plan)) {
-      const known = out.find(entry => !entry.player && names(entry).some(n => names(fresh).includes(n)))
-      if (!known) out.push(fresh)
-      else {
+    for (const freshRaw of boundRosterOf(plan, draft, boundActors)) {
+      const { _unlinked, ...fresh } = freshRaw
+      const candidates = out.filter(entry => Boolean(entry.whole) === Boolean(fresh.whole))
+      const known =
+        (fresh.sourceKey ? candidates.find(entry => entry.sourceKey && entry.sourceKey === fresh.sourceKey) : null)
+        ?? (fresh.actorId ? candidates.find(entry => entry.actorId && entry.actorId === fresh.actorId) : null)
+        ?? (fresh.sourceKey
+          ? candidates.find(entry => !entry.sourceKey && !entry.player && names(entry).some(n => names(fresh).includes(n)))
+          : (candidates.find(entry => entry.player === fresh.player && names(entry).some(n => names(fresh).includes(n)))
+            ?? candidates.find(entry => !entry.player && names(entry).some(n => names(fresh).includes(n)))))
+      if (!known) {
+        if (!_unlinked || fresh.looks || fresh.outfit || fresh.voice) out.push(fresh)
+      } else {
+        // A voice picked in story settings after AI casting takes precedence when the draft is saved.
+        const manual = Object.hasOwn(draft?.rosterVoices ?? {}, fresh.sourceKey || fresh.name)
+        if (typeof fresh.voice === 'string' && !known.player && (manual || !known.voice)) known.voice = fresh.voice
         for (const key of ['aliases', 'looks', 'outfit']) if (!String(known[key] ?? '').trim()) known[key] = fresh[key]
+        if (fresh.sourceKey && !known.sourceKey) known.sourceKey = fresh.sourceKey
+        if (_unlinked) {
+          delete known.actorId
+          known.player = false
+        } else {
+          if (fresh.actorId) known.actorId = fresh.actorId
+          if (fresh.player) known.player = true
+          else if (fresh.sourceKey && known.sourceKey === fresh.sourceKey) known.player = false
+        }
         if (fresh.wardrobe && !known.wardrobe?.length) known.wardrobe = fresh.wardrobe
         // A 形态 already in the cast learns it is drawn whole.
         if (fresh.whole) known.whole = true
@@ -904,25 +1432,31 @@ export function createForge(store, { proxyNow = () => null, ledger = null, engin
     return draft
   }
 
-  async function startWrite(draft, other = '') {
+  async function startWrite(draft, other = '', resume = '') {
+    assertPlanBricksReady(draft)
+    if (draft.plan) {
+      draft.plan = ensureBrickFallbacks(draft.plan, effectiveBricksOf(draft))
+      if (draft.card) draft.card = alignCard(draft.card, draft.plan)
+    }
     draft.stage = 'write'
-    await run(draft, 'write', ctx => writeWork(ctx, draft.id), { other })
+    await run(draft, 'write', ctx => writeWork(ctx, draft.id), { other, resume })
     return view(draft)
   }
 
-  async function startRewrite(draft, target, note, other = '') {
+  async function startRewrite(draft, target, note, other = '', resume = '') {
     const pieces = piecesOf(draft.card, { [target]: [{ type: '', original: '', suggestion: note }] }).map(p => ({ ...p, issues: null, note }))
     if (!pieces.length) throw httpError(400, msg`找不到要改的那一段，或者它还是空的`)
     draft.lastRewrite = { target, note }
     await run(draft, 'rewrite', async ctx => {
       ctx.step(target)
-      const result = await ctx.call(rewriteRequest(draft.plan, draft.card, pieces, draft.references, await sourceFor(draft)))
+      const references = await resolveDraftReferences(draft)
+      const result = await ctx.call(rewriteRequest(draft.plan, draft.card, pieces, references, await sourceFor(draft), preparedInvestigator(draft)))
       await ctx.update(fresh => {
         if (!applyPieces(fresh.card, pieces, result.text, fresh.plan)) throw new Error(msg`${ctx.label} 没有按格式写出改好的内容${cutNote(result)}，再试一次`)
         fresh.card.checks = lintCard(fresh.card, fresh.plan.verbatim)
         fresh.lastRewrite = null
       })
-    }, { other })
+    }, { other, resume })
     return view(draft)
   }
 
@@ -1253,6 +1787,27 @@ export function createForge(store, { proxyNow = () => null, ledger = null, engin
   const novel = createNovel({ store, load, save, serial, run, jobs, cutNote, fileOf })
 
   return {
+    async suggestDraftCombat(id, source) {
+      const draft = await load(id)
+      if (optionsOf(draft).ruleSystem !== COC7 || !draft.plan) throw httpError(409, msg`先为 CoC7 调查写出方案`)
+      return suggestCombatFor(null, draft, null, source)
+    },
+
+    async suggestCardCombat(cardId, chatId = '', source) {
+      const card = await store.getCard(cardId)
+      const chat = chatId ? await store.getChat(chatId) : null
+      if (chat && chat.cardId !== card.id) throw httpError(400, msg`对话不属于这张角色卡`)
+      if ((await rulebooks?.read(card.id))?.system !== COC7 && chat?.coc7?.system !== COC7) throw httpError(409, msg`请先在角色卡的游戏规则里选 CoC7`)
+      const drafts = await readdir(dir).catch(error => { if (error.code === 'ENOENT') return []; throw error })
+      let matching = null
+      for (const file of drafts) {
+        if (!/^[\w-]+\.json$/.test(file)) continue
+        const draft = await load(file.slice(0, -5)).catch(() => null)
+        if (draft?.card?.savedCardId === cardId) { matching = draft; break }
+      }
+      return suggestCombatFor(card, matching, chat, source)
+    },
+
     ...novel,
     // 角色卡自检: a session of its own beside the card's 对话修改 one.
     ...createCheck({ store, load, save, serial, run, jobs, removeFile: id => rm(fileOf(id), { force: true }), cutNote, lookPrompt, trialReport: async cardId => (await load(trialSessionId(cardId)).catch(() => null))?.report ?? null }),
@@ -1278,9 +1833,13 @@ export function createForge(store, { proxyNow = () => null, ledger = null, engin
       const session = await serial(key, async () => {
         if (jobs.has(key)) throw httpError(409, msg`上一步还在进行，等它写完或先停下`)
         if (talkBusy.has(key)) throw httpError(409, msg`正在采用上一次的修改，等它好了再发`)
-        const { session } = await loadTalk(kind, id)
         talkBusy.add(key)
-        return session
+        try {
+          return (await loadTalk(kind, id)).session
+        } catch (error) {
+          talkBusy.delete(key)
+          throw error
+        }
       })
       try {
         const now = new Date().toISOString()
@@ -1436,7 +1995,7 @@ export function createForge(store, { proxyNow = () => null, ledger = null, engin
     },
 
     async get(id) {
-      return view(await load(id))
+      return draftView(await load(id))
     },
 
     /** 剧本 of the card being made: { plots, defaultPlot, greetings } (its openings, for a plot to start from one). */
@@ -1473,8 +2032,11 @@ export function createForge(store, { proxyNow = () => null, ledger = null, engin
      * A new draft from the first idea (with material to go by, the idea can wait); the first round starts right away.
      * @param references - what readReference gave the page before there was a draft.
      */
-    async create({ text, model, cardType, options, references, source } = {}) {
-      if (Array.isArray(source?.crossbook)) return createCrossbook({ text, model, cardType, options, references, picks: source.crossbook })
+    async create({ text, model, cardType, options, references, actorIds, playerActorId, worldbookIds, referenceBookIds, source } = {}, originalOpening = null) {
+      if (Array.isArray(source?.crossbook)) {
+        if (originalOpening) throw httpError(400, msg`原作开局请使用此时点已公开的资料。小说和穿书可单独创建故事。`)
+        return createCrossbook({ text, model, cardType, options, references, picks: source.crossbook, actorIds, playerActorId, worldbookIds, referenceBookIds })
+      }
       let kept = keptMaterial(references)
       // 从小说开始: the novel that was read ('novel'), or a worldbook kept here ({ bookId }), as what the card is made from.
       let book = null
@@ -1486,11 +2048,17 @@ export function createForge(store, { proxyNow = () => null, ledger = null, engin
         if (!book.entries.length) throw httpError(400, msg`这本世界书里没有能用的条目`)
       }
       if (book) kept = withReference(kept, novelReference(book.name, novelMaterial(book)))
-      const idea = clip(text, MAX_TEXT) || (book ? msg`我想照《${book.name}》做一张卡` : kept.length ? msg`我附了一些资料，想用它们做一张卡` : '')
+      const books = draftBookSelection({ worldbookIds, referenceBookIds })
+      const idea = clip(text, MAX_TEXT) || (originalOpening ? msg`我想从选好的原作起点开始创作` : book ? msg`我想照《${book.name}》做一张卡` : kept.length || books.worldbookIds.length || books.referenceBookIds.length ? msg`我附了一些资料，想用它们做一张卡` : '')
       if (!idea) throw httpError(400, msg`先说说你想要一张什么样的卡，一句话也行`)
       const now = new Date().toISOString()
       // `front`: a draft begun from now on has its 门面 (cover, pictures, phone) on till turned off; one from before has none.
-      const draft = { id: newId(), createdAt: now, updatedAt: now, stage: 'discuss', model: clip(model, 200), cardType: '', options: cleanCardOptions(options, cardType), greetingCount: 0, front: {}, rounds: [{ user: { text: idea, picks: [], at: now }, assistant: null }], brief: emptyBrief(), references: kept, plan: null, card: null, job: null, error: null }
+      const cleanPcId = clip(playerActorId, 64)
+      const cleanOptions = cleanCardOptions(options, cardType, { hasPlayerActor: Boolean(cleanPcId) })
+      const coc7Start = cleanOptions.ruleSystem === COC7 && cleanPcId ? await cocSetupFromActor(cleanPcId) : null
+      const draft = { id: newId(), createdAt: now, updatedAt: now, stage: 'discuss', model: clip(model, 200), cardType: '', options: cleanOptions, actorIds: cleanCastIds(actorIds), playerActorId: cleanPcId, ...books, ...(coc7Start ? { coc7Start } : {}), greetingCount: 0, front: {}, rounds: [{ user: { text: idea, picks: [], at: now }, assistant: null }], brief: emptyBrief(), references: kept, plan: null, card: null, job: null, error: null }
+      if (originalOpening && (source === 'novel' || source?.bookId || Array.isArray(source?.crossbook))) throw httpError(400, msg`原作开局请使用此时点已公开的资料。小说和穿书可单独创建故事。`)
+      if (originalOpening) draft.originalOpening = originalOpening
       // `stretches`: the titles of the stretches read, when each entry's place in the book is known: the card can then
       // take the book only as far as one of them (`until`, set from the plan page).
       const placed = book?.stretches?.length && book.entries.some(entry => entry.first) ? { stretches: book.stretches.map(title => clip(title, 60)) } : {}
@@ -1583,21 +2151,37 @@ export function createForge(store, { proxyNow = () => null, ledger = null, engin
     async retry(id, { model } = {}) {
       const draft = await load(id)
       const other = clip(model, 200)
-      const kind = draft.error?.kind ?? (draft.stage === 'plan' || draft.stage === 'look' ? 'plan' : 'discuss')
+      const resume = !other ? clip(draft.error?.other || draft.error?.model, 200) : ''
+      const kind = draft.error?.kind ?? (draft.stage === 'write' ? 'write' : (draft.stage === 'plan' || draft.stage === 'look') ? 'plan' : 'discuss')
+      if (kind === 'fill-bricks' || (kind === 'plan' && draft.error?.step === 'fill-bricks' && draft.plan)) {
+        const savedFill = draft.error?.fill
+        if (savedFill?.planVersion !== undefined && (draft.planVersion ?? 0) !== savedFill.planVersion) {
+          return view(await mutate(id, fresh => { fresh.error = null }))
+        }
+        return this.fillBricks(id, {
+          ...(Array.isArray(savedFill?.bricks) ? { bricks: savedFill.bricks } : {}),
+          ...(savedFill?.planVersion !== undefined ? { planVersion: savedFill.planVersion } : {}),
+          ...(savedFill?.planPick !== undefined ? { planPick: savedFill.planPick } : {}),
+          model: other,
+          resume,
+        })
+      }
       if (kind === 'plan') {
-        if (draft.planPending) return this.revise(id, draft.planPending, { other })
-        return this.plan(id, Number.isInteger(draft.planWriting) ? { option: draft.planWriting } : { variants: draft.planVariants === true }, { other })
+        if (draft.planPending) return this.revise(id, draft.planPending, { other, resume })
+        return this.plan(id, Number.isInteger(draft.planWriting) ? { option: draft.planWriting } : { variants: draft.planVariants === true }, { other, resume })
       }
       if (kind === 'write') {
+        assertPlanBricksReady(draft)
         // Same as 接着写: another version may have been picked since, so the card follows the plan first.
         if (draft.card && draft.plan) draft.card = alignCard(draft.card, draft.plan)
-        return startWrite(draft, other)
+        return startWrite(draft, other, resume)
       }
-      if (kind === 'rewrite' && draft.lastRewrite) return startRewrite(draft, draft.lastRewrite.target, draft.lastRewrite.note, other)
+      if (kind === 'rewrite' && draft.lastRewrite) return startRewrite(draft, draft.lastRewrite.target, draft.lastRewrite.note, other, resume)
       if (kind === 'avatar') return startAvatar(draft, draft.lastAvatar?.description, draft.lastAvatar?.choice)
       const last = draft.rounds.at(-1)
+      if (!last) throw httpError(409, msg`还没有写出这张卡`)
       if (last.assistant) last.assistant = null
-      await run(draft, 'discuss', ctx => discussWork(ctx, draft), { other })
+      await run(draft, 'discuss', ctx => discussWork(ctx, draft), { other, resume })
       return view(draft)
     },
 
@@ -1627,11 +2211,40 @@ export function createForge(store, { proxyNow = () => null, ledger = null, engin
     },
 
     /** The user's edits: the model to use, the sketch (values, locks, title), the stage to look at. */
-    async update(id, { model, brief, stage, tracking, userName, userGender, cardType, options, greetingCount, planPick, look, planList, front, sourceUntil, sourceTier, crossbookTiers } = {}) {
-      if (((tracking && typeof tracking === 'object') || typeof userName === 'string' || typeof userGender === 'string' || planPick !== undefined || look !== undefined || planList !== undefined || front !== undefined) && jobs.has(id)) throw httpError(409, msg`上一步还在进行，等它写完或先停下`)
-      const draft = await mutate(id, draft => {
+    async update(id, { model, brief, stage, tracking, userName, userGender, cardType, options, cancelBricks, actorIds, playerActorId, worldbookIds, referenceBookIds, greetingCount, greetingSkip, planPick, look, planList, planCreation, planRandomEvents, front, coc7Start, coc7Combat, sourceUntil, sourceTier, crossbookTiers, rosterVoice, fillMissingRosterVoices } = {}) {
+      const running = jobs.get(id)
+      // Changing the cutoff may overlap the first discussion turn. Writing, planning and filling need a stable cutoff.
+      const changesActiveSource = (sourceUntil !== undefined || sourceTier !== undefined || crossbookTiers !== undefined) && running?.kind !== 'discuss'
+      const modifiesPlan = (tracking && typeof tracking === 'object') || typeof userName === 'string' || typeof userGender === 'string' || planPick !== undefined || planList !== undefined || planCreation !== undefined || planRandomEvents !== undefined || coc7Combat !== undefined || greetingSkip !== undefined || changesActiveSource || (Array.isArray(cancelBricks) && cancelBricks.length)
+      const modifiesUI = look !== undefined || front !== undefined || rosterVoice !== undefined || fillMissingRosterVoices !== undefined
+      let wasSuperseded = false
+      let filledVoiceCount = 0
+      if ((modifiesPlan || modifiesUI) && running) {
+        if (modifiesPlan && isFillJob(running)) wasSuperseded = supersedeFillJob(id)
+        else throw httpError(409, msg`上一步还在进行，等它写完或先停下`)
+      } else if ((options !== undefined || cardType !== undefined || playerActorId !== undefined) && isFillJob(running)) {
+        wasSuperseded = supersedeFillJob(id)
+      }
+      const draft = await mutate(id, async draft => {
+        if (wasSuperseded) {
+          draft.job = null
+          draft.error = null
+        } else if (!jobs.has(id) && draft.job) {
+          draft.job = null
+        }
         const briefBefore = draft.brief
-        if (typeof model === 'string') draft.model = clip(model, 200)
+        const wasCoC7 = optionsOf(draft).ruleSystem === COC7
+        const bricksBefore = effectiveBricksOf(draft).join(',')
+        if (typeof model === 'string') {
+          const nextModel = clip(model, 200)
+          if (nextModel !== (draft.model ?? '')) {
+            draft.model = nextModel
+            if (draft.error?.other) delete draft.error.other
+            if (draft.error && 'model' in draft.error) draft.error.model = nextModel
+          } else {
+            draft.model = nextModel
+          }
+        }
         // 书里的内容带到哪一段为止 (0 = all of it): what is written from now on and what is saved go by it.
         // 穿书: each book's detail, by its place in the list; what is saved from now on goes by it.
         if (crossbookTiers && typeof crossbookTiers === 'object' && draft.source?.from === 'crossbook') {
@@ -1639,14 +2252,43 @@ export function createForge(store, { proxyNow = () => null, ledger = null, engin
         }
         if (sourceUntil !== undefined && draft.source?.stretches) {
           const until = Math.max(0, Math.min(draft.source.stretches.length, Math.round(Number(sourceUntil)) || 0))
-          draft.source = { ...draft.source, until: until >= draft.source.stretches.length ? 0 : until }
+          const next = until >= draft.source.stretches.length ? 0 : until
+          if (next !== (draft.source.until ?? 0) && draft.plan) bumpPlanVersion(draft)
+          draft.source = { ...draft.source, until: next }
         }
         // 从小说开始: how much of the book's entries the card takes when saved.
         if (sourceTier !== undefined && draft.source && draft.source.from !== 'crossbook') draft.source = { ...draft.source, tier: cleanSourceTier(sourceTier) }
         if (brief && typeof brief === 'object') draft.brief = editBrief(draft.brief, brief)
         // What kind of card, and how many openings: the next round and the next plan go by them.
-        if (typeof cardType === 'string') draft.options = cleanCardOptions(null, cardType)
-        if (options && typeof options === 'object') draft.options = cleanCardOptions(options)
+        if (actorIds !== undefined) draft.actorIds = cleanCastIds(actorIds)
+        if (worldbookIds !== undefined || referenceBookIds !== undefined) {
+          Object.assign(draft, draftBookSelection({
+            worldbookIds: worldbookIds === undefined ? draft.worldbookIds : worldbookIds,
+            referenceBookIds: referenceBookIds === undefined ? draft.referenceBookIds : referenceBookIds,
+          }))
+        }
+        if (typeof playerActorId === 'string') draft.playerActorId = clip(playerActorId, 64)
+        if (typeof cardType === 'string') draft.options = cleanCardOptions(null, cardType, { hasPlayerActor: Boolean(draft.playerActorId) })
+        if (options && typeof options === 'object') draft.options = cleanCardOptions(options, '', { hasPlayerActor: Boolean(draft.playerActorId) })
+        else if (typeof playerActorId === 'string') draft.options = cleanCardOptions(draft.options, draft.cardType, { hasPlayerActor: Boolean(draft.playerActorId) })
+        const picks = optionsOf(draft)
+        if (effectiveBricksOf(draft).join(',') !== bricksBefore && draft.plan) bumpPlanVersion(draft)
+        if (coc7Start !== undefined) {
+          if (picks.ruleSystem !== COC7) throw httpError(409, msg`请先在「玩法」里选 CoC7 调查`)
+          draft.coc7Start = investigatorSetup(coc7Start)
+        } else if (picks.ruleSystem === COC7 && !draft.coc7Start && draft.playerActorId) {
+          const fromPc = await cocSetupFromActor(draft.playerActorId)
+          if (fromPc) draft.coc7Start = fromPc
+        }
+        if ((picks.ruleSystem === COC7) !== wasCoC7) {
+          if (jobs.has(id)) throw httpError(409, msg`上一步还在进行，等它写完或先停下`)
+          if (draft.plan) {
+            draft.plan = withCardOptions(draft.plan, picks)
+            bumpPlanVersion(draft)
+            keepPick(draft)
+            if (draft.card) draft.card = alignCard(draft.card, draft.plan)
+          }
+        }
         if (greetingCount !== undefined) draft.greetingCount = cleanGreetingCount(greetingCount)
         // Another of the three versions: it becomes the plan (a card already started follows it when writing goes on).
         if (planPick !== undefined) {
@@ -1654,12 +2296,66 @@ export function createForge(store, { proxyNow = () => null, ledger = null, engin
           if (!option) throw httpError(400, msg`没有这一版方案`)
           if (!option.plan) throw httpError(409, msg`这一版还只有提纲，先把它写成方案`)
           draft.planPick = Number(planPick)
-          draft.plan = option.plan
+          draft.plan = (option.plan.ruleSystem === COC7) === (picks.ruleSystem === COC7)
+            ? option.plan
+            : withCardOptions(option.plan, picks)
+          bumpPlanVersion(draft)
+        }
+        if (coc7Combat !== undefined) {
+          if (picks.ruleSystem !== COC7 || !draft.plan) throw httpError(409, msg`先为 CoC7 调查写出方案`)
+          const known = (await currentCombat(draft))?.roster
+          draft.plan = { ...draft.plan, coc7Combat: cleanCombat(coc7Combat, { strict: true, known }) }
+          bumpPlanVersion(draft)
+          keepPick(draft)
         }
         // The player's gender set in the plan: the picks take it too, so a revision keeps it.
         if (typeof userGender === 'string') {
           if (!draft.plan) throw httpError(409, msg`还没有方案`)
-          draft.options = cleanCardOptions({ ...optionsOf(draft), userGender })
+          draft.options = cleanCardOptions({ ...optionsOf(draft), userGender }, draft.cardType, { hasPlayerActor: Boolean(clip(draft?.playerActorId, 64)) })
+        }
+        if (greetingSkip && typeof greetingSkip === 'object') {
+          if (!draft.plan) throw httpError(409, msg`还没有方案`)
+          const idx = Number(greetingSkip.index)
+          if (Number.isInteger(idx) && idx >= 0 && idx < (draft.plan.greetings?.length ?? 0)) {
+            draft.plan = {
+              ...draft.plan,
+              greetings: draft.plan.greetings.map((g, i) => (i === idx ? { ...g, ...(greetingSkip.skipCreation === true ? { skipCreation: true } : { skipCreation: false }) } : g)),
+            }
+            bumpPlanVersion(draft)
+            keepPick(draft)
+          }
+        }
+        // Explicit brick cancellation (e.g. from missingBricks prompt): sync options, plan, and card without dropping written story entries/openings.
+        if (Array.isArray(cancelBricks) && cancelBricks.length) {
+          const toCancel = cancelBricks.filter(brick => BRICKS.includes(brick))
+          if (toCancel.length) {
+            const dropSet = new Set(toCancel)
+            const hasPlayerActor = Boolean(clip(draft?.playerActorId, 64))
+            const remaining = effectiveBricksOf(draft).filter(brick => !dropSet.has(brick))
+            if (draft.options && typeof draft.options === 'object') {
+              draft.options = cleanCardOptions({ ...optionsOf(draft), bricks: remaining }, '', { hasPlayerActor })
+            } else {
+              const base = cleanCardOptions(null, draft.cardType, { hasPlayerActor })
+              if (draft.plan?.ruleSystem === COC7) base.ruleSystem = COC7
+              draft.options = cleanCardOptions({ ...base, bricks: remaining }, '', { hasPlayerActor })
+            }
+            if (draft.plan) {
+              draft.plan = withoutPlanBricks(draft.plan, toCancel)
+              bumpPlanVersion(draft)
+              keepPick(draft)
+              if (draft.card) {
+                const before = draft.card
+                let card = alignCard(before, draft.plan)
+                if (writeSteps(draft.plan, card).some(step => !stepDone(step, card))) {
+                  card = { ...card, writtenAt: null }
+                  if (draft.stage === 'polish') draft.stage = 'write'
+                } else {
+                  card = { ...card, reviewed: before.reviewed, fixed: before.fixed, pending: before.pending, checks: before.checks, writtenAt: before.writtenAt }
+                }
+                draft.card = card
+              }
+            }
+          }
         }
         // 你的性别 is one pick for the talk, the plan and the card: they follow it wherever it was changed (the
         // sketch's picks or its item, the plan, another version), unless a step is still writing from the plan.
@@ -1669,10 +2365,37 @@ export function createForge(store, { proxyNow = () => null, ledger = null, engin
         if (tracking && typeof tracking === 'object') {
           if (!draft.plan) throw httpError(409, msg`还没有方案`)
           draft.plan = editTracking(draft.plan, tracking)
+          bumpPlanVersion(draft)
           // The three colors changed by hand under a look of the card's own are that look's.
           if (draft.look && cleanPalette(tracking.palette)) draft.look = { ...draft.look, palette: cleanPalette(tracking.palette) }
           keepPick(draft)
           if (draft.card) draft.card = retrack(draft.card, draft.plan)
+        }
+        if (planCreation !== undefined) {
+          if (!draft.plan) throw httpError(409, msg`还没有方案`)
+          if (picks.ruleSystem === COC7 || Boolean(clip(draft?.playerActorId, 64))) {
+            throw httpError(409, msg`当前已绑定主角卡或选用 CoC7 规则，不能编辑开局问卷`)
+          }
+          draft.plan = editPlanCreation(draft.plan, planCreation)
+          draft.creationEdited = true
+          bumpPlanVersion(draft)
+          keepPick(draft)
+          if (draft.card) {
+            const before = draft.card
+            const aligned = alignCard(before, draft.plan)
+            draft.card = { ...aligned, writtenAt: before.writtenAt ?? null, reviewed: before.reviewed, fixed: before.fixed, pending: before.pending, checks: before.checks }
+          }
+        }
+        if (planRandomEvents !== undefined) {
+          if (!draft.plan) throw httpError(409, msg`还没有方案`)
+          draft.plan = editPlanRandomEvents(draft.plan, planRandomEvents)
+          bumpPlanVersion(draft)
+          keepPick(draft)
+          if (draft.card) {
+            const before = draft.card
+            const aligned = alignCard(before, draft.plan)
+            draft.card = { ...aligned, writtenAt: before.writtenAt ?? null, reviewed: before.reviewed, fixed: before.fixed, pending: before.pending, checks: before.checks }
+          }
         }
         // The plan's people, places, factions and events, changed by hand (no model call). A card already written keeps
         // what was written for what is still there; what was added, or is written from something changed, is to write (接着写).
@@ -1680,6 +2403,7 @@ export function createForge(store, { proxyNow = () => null, ledger = null, engin
           if (!draft.plan) throw httpError(409, msg`还没有方案`)
           const { plan, touched } = editPlanList(draft.plan, planList ?? {})
           draft.plan = plan
+          bumpPlanVersion(draft)
           keepPick(draft)
           if (draft.card) {
             const before = draft.card
@@ -1723,30 +2447,59 @@ export function createForge(store, { proxyNow = () => null, ledger = null, engin
         if (typeof userName === 'string') {
           if (!draft.plan) throw httpError(409, msg`还没有方案`)
           draft.plan = editUserName(draft.plan, userName)
+          bumpPlanVersion(draft)
           keepPick(draft)
         }
         // Going back keeps what is ahead: the plan stays while talking, the card while planning.
+        if (rosterVoice !== undefined) {
+          const key = rosterVoice?.key
+          if (draft.stage !== 'polish' || typeof rosterVoice?.voice !== 'string' || !(await npcVoiceRows(draft)).some(row => row.key === key)) {
+            throw httpError(400, msg`请在打磨阶段选择一位有效的 NPC 设置音色`)
+          }
+          draft.rosterVoices = { ...draft.rosterVoices, [key]: clip(rosterVoice.voice, 250) }
+          if (draft.suggestedRosterVoices) delete draft.suggestedRosterVoices[key]
+        }
+        if (fillMissingRosterVoices !== undefined) {
+          if (draft.stage !== 'polish' || !Array.isArray(fillMissingRosterVoices)) {
+            throw httpError(400, msg`请在打磨阶段选择一位有效的 NPC 设置音色`)
+          }
+          const missing = new Set((await npcVoiceRows(draft)).filter(row => !row.voice && !row.keepDefault).map(row => row.key))
+          const additions = []
+          for (const pick of fillMissingRosterVoices) {
+            const key = typeof pick?.key === 'string' ? pick.key : ''
+            const voice = clip(pick?.voice, 250)
+            if (!key || !voice || !missing.delete(key)) continue
+            additions.push([key, voice])
+          }
+          filledVoiceCount = additions.length
+          if (filledVoiceCount) draft.suggestedRosterVoices = { ...draft.suggestedRosterVoices, ...Object.fromEntries(additions) }
+        }
         const reachable = { discuss: true, plan: Boolean(draft.plan), look: Boolean(draft.plan), write: Boolean(draft.card), plot: Boolean(draft.card?.writtenAt), polish: Boolean(draft.card?.writtenAt) }
         if (STAGES.includes(stage) && reachable[stage]) draft.stage = stage
       })
+      let updated = draft
       // 从小说开始, taken only so far into the book: what each detail comes to is of that much of it.
       if (sourceUntil !== undefined && draft.source?.tiers && draft.source.from !== 'crossbook') {
         const book = await sourceFor(draft)
-        if (book) return view(await mutate(id, fresh => { fresh.source = { ...fresh.source, tiers: tierStats(book) } }))
+        if (book) updated = await mutate(id, fresh => { fresh.source = { ...fresh.source, tiers: tierStats(book) } })
       }
-      return view(draft)
+      const result = await draftView(updated)
+      if (fillMissingRosterVoices !== undefined) result.filledVoiceCount = filledVoiceCount
+      return result
     },
 
     /**
      * Write the talk up as a plan; `variants` (出三版来挑): three outlines first, to pick one from;
      * `option`: the outline at this place written as a whole plan.
      */
-    async plan(id, { variants = false, option } = {}, { other = '' } = {}) {
+    async plan(id, { variants = false, option } = {}, { other = '', resume = '' } = {}) {
+      supersedeFillJob(id)
       const draft = await load(id)
       if (!draft.rounds.some(r => r.assistant)) throw httpError(409, msg`先聊一轮再出方案`)
       // The last answer may still be waiting for a reply: plan from what was said.
       const rounds = draft.rounds.filter(r => r.assistant || r === draft.rounds.at(-1))
-      const options = { options: optionsOf(draft), greetings: draft.greetingCount, references: draft.references }
+      const [actors, references] = await Promise.all([resolveDraftActors(draft), resolveDraftReferences(draft)])
+      const options = { options: { ...optionsOf(draft), bricks: effectiveBricksOf(draft) }, greetings: draft.greetingCount, references, investigator: preparedInvestigator(draft), actors }
       const names = { userName: chosenUserName(draft.brief) }
       draft.planPending = null
       if (option !== undefined) {
@@ -1755,14 +2508,41 @@ export function createForge(store, { proxyNow = () => null, ledger = null, engin
         if (!picked?.outline) throw httpError(400, msg`没有这一版方案`)
         draft.planVariants = false
         draft.planWriting = index
-        await run(draft, 'plan', ctx => planOptionWork(ctx, index, planRequest(rounds, draft.brief, ctx.languages, { ...options, angle: picked.angle, outline: picked.outline }), ctx.languages.card, names), { other })
+        await run(draft, 'plan', ctx => planOptionWork(ctx, id, index, planRequest(rounds, draft.brief, ctx.languages, { ...options, angle: picked.angle, outline: picked.outline }), ctx.languages.card, names), { other, resume })
         return view(draft)
       }
       draft.planWriting = null
       draft.planVariants = variants === true
       await run(draft, 'plan', ctx => (variants === true
         ? outlineWork(ctx, rounds, draft.brief, options)
-        : planWork(ctx, planRequest(rounds, draft.brief, ctx.languages, options), ctx.languages.card, names)), { other })
+        : planWork(ctx, id, planRequest(rounds, draft.brief, ctx.languages, options), ctx.languages.card, names)), { other, resume })
+      return view(draft)
+    },
+
+    /** Targeted completion for one or all still-missing bricks on the current plan. */
+    async fillBricks(id, { bricks, planVersion, planPick, model, resume = '' } = {}) {
+      const draft = await load(id)
+      if (!draft.plan) throw httpError(409, msg`还没有方案`)
+      if (planVersion !== undefined && (draft.planVersion ?? 0) !== planVersion) {
+        return view(draft.error ? await mutate(id, fresh => { fresh.error = null }) : draft)
+      }
+      if (planPick !== undefined && draft.planPick !== planPick) {
+        return view(draft.error ? await mutate(id, fresh => { fresh.error = null }) : draft)
+      }
+      const active = effectiveBricksOf(draft)
+      const requested = Array.isArray(bricks) ? bricks.filter(b => active.includes(b)) : active
+      const targets = planBrickMissing(draft.plan, requested)
+      if (!targets.length) {
+        return view(draft.error ? await mutate(id, fresh => { fresh.error = null }) : draft)
+      }
+      const version = draft.planVersion ?? 0
+      const pick = draft.planPick
+      const fillScope = {
+        bricks: targets,
+        planVersion: version,
+        ...(pick !== undefined ? { planPick: pick } : {}),
+      }
+      await run(draft, 'fill-bricks', ctx => runFillBricks(ctx, id, { targetBricks: targets, targetVersion: version, targetPick: pick }), { other: clip(model, 200), resume, fill: fillScope })
       return view(draft)
     },
 
@@ -1788,11 +2568,12 @@ export function createForge(store, { proxyNow = () => null, ledger = null, engin
         const ideas = readIdeas(result.text)
         if (ideas.length) return { ideas }
       }
-      throw httpError(502, msg`${refLabel(chosen.ref, await store.getProviders()) ?? chosen.ref} 这次没给出能读的灵感，再试一次，或者换个模型`)
+      throw httpError(502, msg`${refLabel(chosen.ref, await textProviders(store)) ?? chosen.ref} 这次没给出能读的灵感，再试一次，或者换个模型`)
     },
 
     /** Revise the plan by the user's comments (per section and overall). */
-    async revise(id, { text, notes } = {}, { other = '' } = {}) {
+    async revise(id, { text, notes } = {}, { other = '', resume = '' } = {}) {
+      supersedeFillJob(id)
       const draft = await load(id)
       if (!draft.plan) throw httpError(409, msg`还没有方案`)
       const cleanNotes = (Array.isArray(notes) ? notes : []).map(n => ({ section: clip(n?.section, 40), text: clip(n?.text, 1000) })).filter(n => n.section && n.text)
@@ -1801,7 +2582,9 @@ export function createForge(store, { proxyNow = () => null, ledger = null, engin
       draft.planNotes = [...(draft.planNotes ?? []), { at: new Date().toISOString(), text: general, notes: cleanNotes }].slice(-20)
       draft.planPending = { text: general, notes: cleanNotes }
       const names = { userName: draft.plan.user_role.name ?? '', said: [general, ...cleanNotes.map(n => n.text)].join('\n') }
-      await run(draft, 'plan', ctx => planWork(ctx, reviseRequest(draft.rounds.filter(r => r.assistant), draft.plan, { text: general, notes: cleanNotes }, { options: optionsOf(draft), references: draft.references }), planLanguage(draft.plan), names), { other })
+      const [actors, references] = await Promise.all([resolveDraftActors(draft), resolveDraftReferences(draft)])
+      const options = { options: { ...optionsOf(draft), bricks: effectiveBricksOf(draft) }, references, investigator: preparedInvestigator(draft), actors }
+      await run(draft, 'plan', ctx => planWork(ctx, id, reviseRequest(draft.rounds.filter(r => r.assistant), draft.plan, { text: general, notes: cleanNotes }, options), planLanguage(draft.plan), names, { mode: 'revise', askedText: [general, ...cleanNotes.map(n => `${n.section}:${n.text}`)].join('\n') }), { other, resume })
       return view(draft)
     },
 
@@ -1812,11 +2595,16 @@ export function createForge(store, { proxyNow = () => null, ledger = null, engin
     async write(id, { restart = false } = {}) {
       const draft = await load(id)
       if (!draft.plan) throw httpError(409, msg`先出方案`)
+      assertPlanBricksReady(draft)
+      draft.plan = ensureBrickFallbacks(draft.plan, effectiveBricksOf(draft))
       if (!draft.card || restart) {
         const avatar = draft.card?.avatar ?? null
         const savedCardId = draft.card?.savedCardId ?? null
         // When it was saved stays: the card in the list is still that one, and the rewrite shows as not saved.
-        const saved = savedCardId ? { savedAt: draft.card.savedAt ?? null, savedStamp: draft.card.savedStamp ?? null, savedMark: draft.card.savedMark ?? null, savedPicture: draft.card.savedPicture ?? null } : {}
+        const saved = savedCardId ? {
+          savedAt: draft.card.savedAt ?? null, savedStamp: draft.card.savedStamp ?? null, savedMark: draft.card.savedMark ?? null,
+          savedPicture: draft.card.savedPicture ?? null, savedRuleSystem: draft.card.savedRuleSystem, savedCombat: draft.card.savedCombat,
+        } : {}
         draft.card = { ...newCard(draft.plan), avatar, savedCardId, ...saved }
       } else {
         // The plan may have been revised since the card was started: what is written stays, the rest follows the plan.
@@ -1938,60 +2726,107 @@ export function createForge(store, { proxyNow = () => null, ledger = null, engin
      * page to confirm and send again without it (a page from before this sends none and saves as it always did).
      */
     async saveCard(id, { avatar, ask = false } = {}) {
-      const draft = await requireCard(id)
-      if (jobs.has(id)) throw httpError(409, msg`正在写，等它写完再保存`)
-      if (!draft.card.greetings.some(g => g.text)) throw httpError(409, msg`开场白还没写`)
-      const match = IMAGE.exec(String(avatar ?? ''))
-      if (!match || match[1] !== 'png') throw httpError(400, msg`头像要转成 PNG 再保存`)
-      const old = draft.card.savedCardId ? await store.getCard(draft.card.savedCardId).catch(() => null) : null
-      // The saved card's picture: the save writes the draft's over it, so one set elsewhere counts as an edit too.
-      const before = old?.hasAvatar ? await readFile(store.avatarPath(old.id)).catch(() => null) : null
-      const beforeMark = pictureMark(before)
-      // A draft saved before the marks were kept cannot tell, and is not asked about.
-      const textChanged = Boolean(old && draft.card.savedMark && draft.card.savedMark !== writtenMark(old))
-      const pictureChanged = Boolean(old && draft.card.savedPicture && draft.card.savedPicture !== beforeMark)
-      if (ask && (textChanged || pictureChanged)) return { changedElsewhere: true, pictureChanged, card: cardSummary(old) }
-      const raw = cardJson(draft.plan, draft.card, { author: (await store.getPersona()).name, credits: creditsFor(draft), source: await sourceFor(draft) })
-      const png = writeCardPng(Buffer.from(match[2], 'base64'), raw)
-      // The picture it replaces, when not the one the last save wrote, goes into 抽图历史 as 修改角色卡's 换头像 does.
-      if (beforeMark && beforeMark !== (draft.card.savedPicture ?? pictureMark(png))) await history?.push(old.id, 'avatar', { buffer: before, at: await madeAt(store.avatarPath(old.id)), source: 'avatar' })
-      const card = normalizeCard(raw)
-      // 定制外观 put on the saved card elsewhere (修改角色卡) dresses the bar, whatever it shows: it stays unless the draft
-      // has a look of its own. One the last save wrote from this draft, and the draft has since taken off, goes.
-      const ownLook = card.statusBar?.skin ? skinClass(card.statusBar.skin.css) : ''
-      const elsewhere = old?.statusBar?.skin && skinClass(old.statusBar.skin.css) !== (draft.card.savedLook ?? '')
-      if (elsewhere && card.statusBar && !ownLook) {
-        card.statusBar = cleanStatusSpec({ ...card.statusBar, palette: old.statusBar.palette ?? card.statusBar.palette, skin: old.statusBar.skin })
-        // Its SillyTavern copy was written from the plan, before the look came back on.
-        card.regexScripts = withStatusCopy(card.regexScripts, card.statusBar, englishCard(planLanguage(draft.plan)))
-      }
-      // The plan's art style becomes the card's 画风 (配图), so its sprites and backgrounds agree; one set in 配图 stays.
-      const style = draft.plan.avatar?.style ?? ''
-      if (old) Object.assign(card, { id: old.id, media: { ...old.media, style: old.media?.style || style, roster: cleanCardMedia({ roster: mergeRoster(old.media?.roster, draft.plan) }).roster }, worldbookIds: old.worldbookIds ?? [], importedAt: old.importedAt, group: old.group ?? '', archived: old.archived === true, plots: old.plots ?? [], defaultPlot: old.defaultPlot ?? '', ...keptScriptSwitch(old) })
-      else card.media = cleanCardMedia({ style, roster: rosterOf(draft.plan) })
-      // 剧本 written here go in with it, in place of the card's own of the same id; the card's others stay.
-      if (draft.plots?.length) {
-        const mine = new Set(draft.plots.map(plot => plot.id))
-        card.plots = cleanPlots([...(card.plots ?? []).filter(plot => !mine.has(plot.id)), ...draft.plots])
-        if (draft.defaultPlot && card.plots.some(plot => plot.id === draft.defaultPlot)) card.defaultPlot = draft.defaultPlot
-      }
-      card.hasAvatar = true
-      // 建角页的图 drawn on the card before: the form written anew keeps them for the options it still has.
-      if (old) card.regexScripts = keepOptionPictures(card.regexScripts ?? [], old.regexScripts ?? [])
-      await store.saveCard(card, png)
-      // 战斗与成长: the plan's rules; what the bestiary has learned from play stays.
-      const game = rulebookOf(raw)
-      if (game) await rulebooks?.change(card.id, book => ({ ...game, foes: { ...game.foes, ...book.foes } }))
-      const saved = await mutate(id, fresh => {
-        fresh.card.savedCardId = card.id
-        fresh.card.savedAt = new Date().toISOString()
-        // Of the draft as written into the card (an edit that came in during the save shows as changed).
-        fresh.card.savedStamp = savedStamp(draft)
-        fresh.card.savedMark = writtenMark(card)
-        fresh.card.savedPicture = pictureMark(png)
-        fresh.card.savedLook = ownLook
+      return serial(id, async () => {
+        const draft = await requireCard(id)
+        if (jobs.has(id)) throw httpError(409, msg`正在写，等它写完再保存`)
+        if (!draft.card.greetings.some(g => g.text)) throw httpError(409, msg`开场白还没写`)
+        const match = IMAGE.exec(String(avatar ?? ''))
+        if (!match || match[1] !== 'png') throw httpError(400, msg`头像要转成 PNG 再保存`)
+        if (Object.keys(cleanPendingActorIds(draft.pendingActorIds)).length) {
+          throw httpError(409, msg`人物库写入尚未完成，请先重试确认人物绑定后再保存故事`)
+        }
+        assertPlanBricksReady(draft)
+        const old = draft.card.savedCardId ? await store.getCard(draft.card.savedCardId).catch(() => null) : null
+        // The saved card's picture: the save writes the draft's over it, so one set elsewhere counts as an edit too.
+        const before = old?.hasAvatar ? await readFile(store.avatarPath(old.id)).catch(() => null) : null
+        const beforeMark = pictureMark(before)
+        // A draft saved before the marks were kept cannot tell, and is not asked about.
+        const textChanged = Boolean(old && draft.card.savedMark && draft.card.savedMark !== writtenMark(old))
+        const pictureChanged = Boolean(old && draft.card.savedPicture && draft.card.savedPicture !== beforeMark)
+        const investigator = preparedInvestigator(draft)
+        const combat = old ? stagedCombat(draft) : combatOf(draft)
+        const current = await currentCombat(draft)
+        const compileBase = compilePlanFor(draft)
+        const plan = current ? { ...compileBase, coc7Combat: current } : compileBase
+        const raw = cardJson(plan, draft.card, { author: (await store.getPersona()).name, credits: creditsFor(draft), source: await sourceFor(draft), investigator })
+        const card = normalizeCard(raw)
+        assertCompiledBricksReady(raw, card, plan, draft.card, effectiveBricksOf(draft))
+        if (ask && (textChanged || pictureChanged)) return { changedElsewhere: true, pictureChanged, card: cardSummary(old) }
+        const png = writeCardPng(Buffer.from(match[2], 'base64'), raw)
+        // The picture it replaces, when not the one the last save wrote, goes into 抽图历史 as 修改角色卡's 换头像 does.
+        if (beforeMark && beforeMark !== (draft.card.savedPicture ?? pictureMark(png))) await history?.push(old.id, 'avatar', { buffer: before, at: await madeAt(store.avatarPath(old.id)), source: 'avatar' })
+        // 定制外观 put on the saved card elsewhere (修改角色卡) dresses the bar, whatever it shows: it stays unless the draft
+        // has a look of its own. One the last save wrote from this draft, and the draft has since taken off, goes.
+        const ownLook = card.statusBar?.skin ? skinClass(card.statusBar.skin.css) : ''
+        const elsewhere = old?.statusBar?.skin && skinClass(old.statusBar.skin.css) !== (draft.card.savedLook ?? '')
+        if (elsewhere && card.statusBar && !ownLook) {
+          card.statusBar = cleanStatusSpec({ ...card.statusBar, palette: old.statusBar.palette ?? card.statusBar.palette, skin: old.statusBar.skin })
+          // Its SillyTavern copy was written from the plan, before the look came back on.
+          card.regexScripts = withStatusCopy(card.regexScripts, card.statusBar, englishCard(planLanguage(draft.plan)))
+        }
+        // The plan's art style becomes the card's 画风 (配图), so its sprites and backgrounds agree; one set in 配图 stays.
+        const style = draft.plan.avatar?.style ?? ''
+        const draftBooks = cleanBookIds(draft.worldbookIds)
+        const nextBooks = old ? cleanBookIds([...(old.worldbookIds ?? []), ...draftBooks]) : draftBooks
+        const confirmedBindings = cleanCastBindings(draft.castBindings)
+        const hasConfirmedBindings = confirmedBindings.some(b => b.confirmed)
+        const activeBindings = confirmedBindings.filter(b => b.confirmed && (b.mode === 'create' || b.mode === 'link') && b.actorId)
+        const confirmedPc = activeBindings.find(b => b.kind === 'pc')?.actorId ?? ''
+        const confirmedNpcs = activeBindings.filter(b => b.kind !== 'pc').map(b => b.actorId)
+        const draftCast = cleanDefaultCast({
+          playerActorId: draft.playerActorId || confirmedPc,
+          actorIds: [...(draft.actorIds ?? []), ...confirmedNpcs],
+        })
+        const nextCast = hasConfirmedBindings ? draftCast : (draftCast ?? cleanDefaultCast(old?.defaultCast))
+        const boundActors = await draftBoundActors(draft)
+        if (old) Object.assign(card, { id: old.id, media: { ...old.media, style: old.media?.style || style, roster: cleanCardMedia({ roster: mergeRoster(old.media?.roster, draft.plan, draft, boundActors) }).roster }, worldbookIds: nextBooks, importedAt: old.importedAt, group: old.group ?? '', archived: old.archived === true, plots: old.plots ?? [], defaultPlot: old.defaultPlot ?? '', ...keptScriptSwitch(old), ...(nextCast ? { defaultCast: nextCast } : {}) })
+        else {
+          card.media = cleanCardMedia({
+            style,
+            roster: boundRosterOf(draft.plan, draft, boundActors)
+              .filter(entry => !entry._unlinked || entry.looks || entry.outfit || entry.voice)
+              .map(({ _unlinked, ...rest }) => rest),
+          })
+          card.worldbookIds = nextBooks
+          if (nextCast) card.defaultCast = nextCast
+        }
+        if (draft.plots?.length) {
+          const mine = new Set(draft.plots.map(plot => plot.id))
+          card.plots = cleanPlots([...(card.plots ?? []).filter(plot => !mine.has(plot.id)), ...draft.plots])
+          if (draft.defaultPlot && card.plots.some(plot => plot.id === draft.defaultPlot)) card.defaultPlot = draft.defaultPlot
+        }
+        card.hasAvatar = true
+        if (draft.originalOpening || old?.originalOpening) card.originalOpening = draft.originalOpening ?? old.originalOpening
+        // Keep existing option art for labels and options that still exist in the regenerated form.
+        if (old) card.regexScripts = keepOptionPictures(card.regexScripts ?? [], old.regexScripts ?? [])
+        await store.saveCard(card, png)
+        // 战斗与成长: the plan's rules; what the bestiary has learned from play stays.
+        const game = rulebookOf(raw)
+        const native = game && game.system !== COC7 ? game : null
+        const system = optionsOf(draft).ruleSystem
+        // Only a changed choice in the draft replaces a rule system set on the saved card.
+        const changeSystem = old ? system && system !== draft.card.savedRuleSystem : system === COC7
+        if (native || changeSystem || investigator || combat) {
+          await rulebooks?.change(card.id, book => ({
+            ...(native ? { ...native, foes: { ...native.foes, ...book.foes } } : {}),
+            ...(changeSystem ? { system } : {}),
+            ...(investigator ? { coc7Start: investigator } : {}),
+            ...(combat ? { coc7Combat: combat } : {}),
+          }))
+        }
+        draft.card.savedCardId = card.id
+        draft.card.savedAt = new Date().toISOString()
+        delete draft.rosterVoices
+        delete draft.suggestedRosterVoices
+        draft.card.savedStamp = savedStamp(draft)
+        draft.card.savedMark = writtenMark(card)
+        draft.card.savedPicture = pictureMark(png)
+        draft.card.savedLook = ownLook
+        if (system) draft.card.savedRuleSystem = system
+        if (combat) draft.card.savedCombat = combatStamp(combat)
+        await save(draft)
+        return { card: cardSummary(card), updated: Boolean(old), draft: await draftView(draft) }
       })
-      return { card: cardSummary(card), updated: Boolean(old), draft: view(saved) }
     },
 
     stop(id) {
@@ -2009,6 +2844,289 @@ export function createForge(store, { proxyNow = () => null, ledger = null, engin
       jobs.get(skinIdOf(id))?.controller.abort()
       await rm(fileOf(skinIdOf(id)), { force: true })
       return { ok: true }
+    },
+
+    /** Persist AI-generated plan characters as standalone actors and optionally bind them into this draft's cast. */
+    async saveDraftActors(id, { items = [], bindToDraft = true } = {}) {
+      if (!store?.actors?.save) throw httpError(501, msg`当前未启用独立人物存储`)
+      return serial(id, async () => {
+        const draft = await load(id)
+        if (draft.plan) stampPlanCharacterIds(draft.plan)
+        const planChars = draft.plan?.characters ?? []
+        const combatRoster = draft.plan?.coc7Combat?.roster ?? []
+        const wanted = Array.isArray(items) && items.length
+          ? items
+          : planChars.map(c => ({ key: c.id, name: c.name, kind: 'npc' }))
+        const existing = await store.actors.list().catch(() => [])
+        const actorsById = new Map(existing.map(a => [a.id, a]))
+        const alreadyBoundIds = new Set([...cleanCastIds(draft.actorIds), clip(draft.playerActorId, 64)].filter(Boolean))
+        const boundByName = new Map()
+        for (const a of existing) {
+          if (!alreadyBoundIds.has(a.id)) continue
+          for (const aliasKey of [a.name, ...(a.aliases ?? [])]) {
+            const trimmed = String(aliasKey ?? '').trim()
+            if (trimmed && !boundByName.has(trimmed)) boundByName.set(trimmed, a)
+          }
+        }
+        const prevBindings = cleanCastBindings(draft.castBindings)
+        const bindingMap = new Map(prevBindings.map(b => [b.key, b]))
+        const pendingMap = cleanPendingActorIds(draft.pendingActorIds)
+        const reservedIds = new Set([
+          ...actorsById.keys(),
+          ...prevBindings.map(b => b.actorId).filter(Boolean),
+          ...Object.values(pendingMap),
+        ])
+        const allocateActorId = () => {
+          let candidate = `actor_${randomBytes(6).toString('hex')}`
+          while (reservedIds.has(candidate)) candidate = `actor_${randomBytes(6).toString('hex')}`
+          reservedIds.add(candidate)
+          return candidate
+        }
+        const resolved = []
+        let dirtyPending = false
+        for (const req of wanted) {
+          const reqKey = clip(req?.key, 64)
+          const reqName = clip(req?.name, 40)
+          const planChar = reqKey
+            ? (planChars.find(c => c.id === reqKey) ?? {})
+            : ((reqName ? planChars.find(c => c.name?.trim() === reqName || (c.aliases ?? []).some(al => String(al ?? '').trim() === reqName)) : null) ?? {})
+          const name = reqName || clip(planChar.name, 40)
+          if (!name) continue
+          const hasExplicitKey = Boolean(reqKey || clip(planChar.id, 64))
+          const key = reqKey || clip(planChar.id, 64) || `char_name_${name}`
+          const explicitMode = CAST_BINDING_MODES.has(req?.mode) ? req.mode : ''
+          const mode = explicitMode || 'create'
+          // Only match prior bindings by exact stable key when a key exists so distinct same-name characters never cross-wire.
+          const prevBinding = hasExplicitKey
+            ? (bindingMap.get(key) ?? null)
+            : (bindingMap.get(key) ?? prevBindings.find(b => b.name && b.name === name) ?? null)
+          if (mode === 'link') {
+            const targetId = clip(req?.actorId, 64)
+            if (!targetId) throw httpError(400, msg`关联已有角色时要先选定人物卡`)
+            if (req?.confirmed !== true) throw httpError(409, msg`关联已有角色「${name}」前需要明确确认`)
+            const actor = actorsById.get(targetId) ?? (await store.actors.get(targetId).catch(() => null))
+            if (!actor) throw httpError(404, msg`选定的已有角色不存在`)
+            resolved.push({ mode: 'link', req, key, name, planChar, prevBinding, actor })
+            continue
+          }
+          if (mode === 'local') {
+            resolved.push({ mode: 'local', req, key, name, planChar, prevBinding })
+            continue
+          }
+          const prebound = !explicitMode ? boundByName.get(name) : null
+          if (prebound) {
+            resolved.push({ mode: 'prebound', req, key, name, planChar, prevBinding, actor: prebound })
+            continue
+          }
+          const kind = req?.kind === 'pc' ? 'pc' : 'npc'
+          const targetId = pendingMap[key]
+            || (prevBinding?.mode === 'create' && prevBinding.actorId ? prevBinding.actorId : '')
+            || allocateActorId()
+          if (pendingMap[key] !== targetId) {
+            pendingMap[key] = targetId
+            dirtyPending = true
+          }
+          resolved.push({ mode: 'create', req, key, name, kind, planChar, prevBinding, targetId })
+        }
+        // Persist pre-allocated target IDs in draft.pendingActorIds ONLY — keep active castBindings, actorIds & playerActorId untouched until every write succeeds.
+        if (dirtyPending) {
+          draft.pendingActorIds = cleanPendingActorIds(pendingMap)
+          await save(draft)
+        }
+
+        const created = []
+        const linked = []
+        const writtenCreates = new Map()
+        for (const item of resolved) {
+          if (item.mode !== 'create') continue
+          const { key, name, kind, planChar, targetId } = item
+          const appText = Array.isArray(planChar.appearance) ? planChar.appearance.filter(Boolean).join('；') : planChar.appearance
+          const look = [appText, planChar.outfit].filter(Boolean).join('；') || [planChar.looks_tags, planChar.outfit_tags].filter(Boolean).join('；')
+          const trait = typeof planChar.personality === 'string'
+            ? planChar.personality
+            : planChar.personality && typeof planChar.personality === 'object'
+              ? [planChar.personality.base, ...(planChar.personality.main ?? []), ...(planChar.personality.accent ?? [])].filter(Boolean).join('、')
+              : ''
+          const matchedCombat = combatRoster.find(r => r.name?.trim() === name || (planChar.name && r.name?.trim() === planChar.name))
+          const sheets = matchedCombat ? {
+            coc7: {
+              profile: 'investigator',
+              attributes: matchedCombat.attributes ?? {},
+              hp: matchedCombat.hp ?? 10,
+              mp: matchedCombat.attributes?.pow ? Math.floor(matchedCombat.attributes.pow / 5) : 10,
+              san: matchedCombat.attributes?.pow ?? 50,
+              luck: 50,
+              skills: matchedCombat.skills ?? {},
+              items: matchedCombat.weapon?.name ? [matchedCombat.weapon.name] : [],
+            },
+          } : {}
+          const existingOnDisk = actorsById.get(targetId) ?? (await store.actors.get(targetId).catch(() => null))
+          const payload = {
+            ...(existingOnDisk ? {} : { id: targetId }),
+            kind,
+            name,
+            aliases: Array.isArray(planChar.aliases) ? planChar.aliases : [],
+            summary: clip(planChar.identity || item.req?.summary || '', 160),
+            appearance: clip(look, 600),
+            personality: clip(trait || planChar.role || '', 600),
+            speechStyle: clip(planChar.voice || planChar.speech || '', 300),
+            background: clip(planChar.identity || '', 600),
+            sheets,
+          }
+          // Base persona lives in Actor Library; story-specific sprites, LoRA, voice & stage relations stay on the story card.
+          const actor = await store.actors.save(existingOnDisk ? targetId : null, payload)
+          actorsById.set(actor.id, actor)
+          writtenCreates.set(key, actor)
+          created.push(actor)
+        }
+
+        // All actor writes succeeded — atomically commit active bindings, release superseded IDs, and clear resolved pending reservations.
+        let boundNpcIds = [...cleanCastIds(draft.actorIds)]
+        let playerActorId = clip(draft.playerActorId, 64)
+        const attachActor = (actorId, roleKind) => {
+          if (!actorId) return
+          if (roleKind === 'pc') {
+            boundNpcIds = boundNpcIds.filter(x => x !== actorId)
+            playerActorId = actorId
+          } else {
+            if (playerActorId === actorId) playerActorId = ''
+            if (!boundNpcIds.includes(actorId)) boundNpcIds.push(actorId)
+          }
+        }
+        const releaseActorId = (staleId, activeKey) => {
+          if (!staleId) return
+          const stillUsed = [...bindingMap.values()].some(b => b.key !== activeKey && (b.mode === 'create' || b.mode === 'link') && b.actorId === staleId)
+          if (stillUsed) return
+          boundNpcIds = boundNpcIds.filter(x => x !== staleId)
+          if (playerActorId === staleId) playerActorId = ''
+        }
+        for (const item of resolved) {
+          const { mode, req, key, name, prevBinding } = item
+          delete pendingMap[key]
+          if (mode === 'local') {
+            bindingMap.set(key, { key, mode: 'local', actorId: '', kind: req?.kind === 'pc' ? 'pc' : 'npc', name, confirmed: true })
+            if (bindToDraft && prevBinding?.actorId) releaseActorId(prevBinding.actorId, key)
+            continue
+          }
+          if (mode === 'link') {
+            const { actor } = item
+            const roleKind = req?.kind === 'pc' || req?.kind === 'npc' ? req.kind : (actor.kind === 'pc' ? 'pc' : 'npc')
+            bindingMap.set(key, { key, mode: 'link', actorId: actor.id, kind: roleKind, name, confirmed: true })
+            if (bindToDraft) {
+              if (prevBinding?.actorId && prevBinding.actorId !== actor.id) releaseActorId(prevBinding.actorId, key)
+              attachActor(actor.id, roleKind)
+            }
+            linked.push(actor)
+            continue
+          }
+          if (mode === 'prebound') {
+            const { actor } = item
+            const roleKind = req?.kind === 'pc' || actor.kind === 'pc' ? 'pc' : 'npc'
+            bindingMap.set(key, { key, mode: 'link', actorId: actor.id, kind: roleKind, name, confirmed: true })
+            if (bindToDraft) attachActor(actor.id, roleKind)
+            linked.push(actor)
+            continue
+          }
+          const actor = writtenCreates.get(key)
+          const roleKind = item.kind
+          bindingMap.set(key, { key, mode: 'create', actorId: actor.id, kind: roleKind, name, confirmed: true })
+          if (bindToDraft) {
+            if (prevBinding?.actorId && prevBinding.actorId !== actor.id) releaseActorId(prevBinding.actorId, key)
+            attachActor(actor.id, roleKind)
+          }
+        }
+        const cleanedPending = cleanPendingActorIds(pendingMap)
+        if (Object.keys(cleanedPending).length) draft.pendingActorIds = cleanedPending
+        else delete draft.pendingActorIds
+        draft.castBindings = cleanCastBindings([...bindingMap.values()])
+        if (bindToDraft) {
+          draft.actorIds = cleanCastIds(boundNpcIds)
+          draft.playerActorId = clip(playerActorId, 64)
+          draft.options = cleanCardOptions(draft.options, draft.cardType, { hasPlayerActor: Boolean(draft.playerActorId) })
+        }
+        await save(draft)
+        return { created, linked, bindings: draft.castBindings, draft: await draftView(draft) }
+      })
+    },
+
+    /** Extract Forge plan/written world setting & lore entries into a standalone worldbook and optionally mount onto draft & saved card. */
+    async extractWorldbook(id, { name = '', mount = true } = {}) {
+      if (!store?.saveBook) throw httpError(501, msg`当前未启用世界书存储`)
+      return serial(id, async () => {
+        const draft = await load(id)
+        if (!draft.plan && !draft.card) throw httpError(409, msg`先出方案再沉淀世界书`)
+        const customName = clip(name, 100)
+        const baseTitle = clip(draft.plan?.name || draft.brief?.title || msg`新故事`, 80)
+        const bookName = customName || `${baseTitle} · 世界书`
+
+        const rawEntries = []
+        const writtenEntries = (draft.card?.entries ?? []).filter(e => e.type !== '状态' && clip(e.content, 20000))
+        if (writtenEntries.length) {
+          writtenEntries.forEach((e, i) => {
+            rawEntries.push({
+              uid: String(i),
+              comment: clip(e.name, 120) || msg`条目 ${i + 1}`,
+              content: String(e.content ?? '').trim(),
+              keys: Array.isArray(e.keys) ? e.keys : [],
+              constant: Boolean(e.alwaysOn),
+              selective: !e.alwaysOn && Boolean(e.keys?.length),
+              enabled: true,
+              order: 100 + i,
+            })
+          })
+        } else if (draft.plan) {
+          const w = draft.plan.world ?? {}
+          const overviewLines = [
+            w.kind ? `类型：${w.kind}` : '',
+            w.overview ? `概述：${w.overview}` : '',
+            ...(w.rules ?? []).map(r => `规则：${r}`),
+          ].filter(Boolean).join('\n')
+          if (overviewLines) {
+            rawEntries.push({ uid: '0', comment: msg`世界设定总览`, content: overviewLines, keys: [], constant: true, selective: false, enabled: true, order: 10 })
+          }
+          for (const place of w.places ?? []) {
+            if (!place?.name) continue
+            const txt = [place.description, place.scenes?.length ? `场所：${place.scenes.join('、')}` : ''].filter(Boolean).join('\n')
+            if (txt) rawEntries.push({ uid: String(rawEntries.length), comment: `地点 · ${place.name}`, content: txt, keys: [place.name, ...(place.aliases ?? [])].filter(Boolean), constant: false, selective: true, enabled: true, order: 20 + rawEntries.length })
+          }
+          for (const faction of w.factions ?? []) {
+            if (!faction?.name) continue
+            const txt = [faction.description, faction.members?.length ? `成员：${faction.members.join('、')}` : ''].filter(Boolean).join('\n')
+            if (txt) rawEntries.push({ uid: String(rawEntries.length), comment: `势力 · ${faction.name}`, content: txt, keys: [faction.name], constant: false, selective: true, enabled: true, order: 30 + rawEntries.length })
+          }
+          for (const hist of w.history ?? []) {
+            const txt = [hist.event, hist.impact ? `影响：${hist.impact}` : ''].filter(Boolean).join('\n')
+            if (txt) rawEntries.push({ uid: String(rawEntries.length), comment: clip(hist.event, 40) || msg`往事`, content: txt, keys: [], constant: true, selective: false, enabled: true, order: 40 + rawEntries.length })
+          }
+          for (const ev of draft.plan.events ?? []) {
+            if (!ev?.name) continue
+            const txt = [ev.when ? `时机：${ev.when}` : '', ev.content].filter(Boolean).join('\n')
+            if (txt) rawEntries.push({ uid: String(rawEntries.length), comment: `事件 · ${ev.name}`, content: txt, keys: [ev.name, ...(ev.keywords ?? [])].filter(Boolean), constant: false, selective: Boolean(ev.keywords?.length), enabled: true, order: 50 + rawEntries.length })
+          }
+        }
+        if (!rawEntries.length) throw httpError(409, msg`当前方案或草稿里还没有可导出的设定内容`)
+
+        const existingBook = draft.extractedBookId && !customName
+          ? await store.getBook(draft.extractedBookId).catch(() => null)
+          : null
+        const normalized = normalizeBook({ name: bookName, description: draft.plan?.summary ?? '', entries: rawEntries }, bookName, { standalone: true })
+        if (existingBook) normalized.id = existingBook.id
+        const savedBook = await store.saveBook(normalized)
+
+        draft.extractedBookId = savedBook.id
+        if (mount !== false) {
+          draft.worldbookIds = cleanBookIds([...(draft.worldbookIds ?? []), savedBook.id])
+          if (draft.card?.savedCardId && store?.getCard && store?.saveCard) {
+            const card = await store.getCard(draft.card.savedCardId).catch(() => null)
+            if (card && !(card.worldbookIds ?? []).includes(savedBook.id)) {
+              card.worldbookIds = cleanBookIds([...(card.worldbookIds ?? []), savedBook.id])
+              await store.saveCard(card)
+            }
+          }
+        }
+        await save(draft)
+        return { book: savedBook, entryCount: savedBook.entries.length, draft: await draftView(draft) }
+      })
     },
 
     // ─── 定制外观 in the plan ───────────────────────────────────────────────

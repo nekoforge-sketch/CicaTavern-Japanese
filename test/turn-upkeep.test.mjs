@@ -243,3 +243,13 @@ test('自动补写选项: off, or a reply that has them, asks nothing more; one 
   assert.equal(tip.raw, written)
   assert.equal(tip.rewroteChoices, undefined)
 })
+
+test('a new installation does not fill a deliberate pause in a casual scene', async t => {
+  const fake = await provider(t, { story: written })
+  const { turn } = await app(t, fake, { settings: { autoFillChoices: undefined } })
+  const events = await turn()
+  assert.ok(fake.asked[0].includes('闲聊省略 <choices>'))
+  assert.equal(fake.asked.length, 1)
+  assert.equal(events.some(e => e.type === 'choosing'), false)
+  assert.equal(tipOf(events).raw, written)
+})

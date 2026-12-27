@@ -45,8 +45,8 @@ const COMFY = /^comfy-workflow(-[\w-]+)?\.json$/
 
 // Settings by the kind they go with; never: this device's own.
 const SETTINGS_OF = { presets: ['presetId', 'basic', 'vn', 'basicEdits', 'vnEdits'], books: ['globalBookIds'], providers: ['model', 'media'] }
-export const LOCAL_SETTINGS = new Set(['listen', 'proxy', 'subscription', 'privacyNotice'])
-const LOCAL_MEDIA = ['comfyUrl', 'sdUrl', 'ttsUrl']
+export const LOCAL_SETTINGS = new Set(['listen', 'proxy', 'subscription', 'privacyNotice', 'localEmbedding'])
+const LOCAL_MEDIA = ['comfyUrl', 'sdUrl', 'ttsUrl', 'sttUrl', 'sttLocalModel']
 const SECRET_NAME = /key|token|secret|pass|auth|cookie/i
 const settingsKind = key => Object.keys(SETTINGS_OF).find(kind => SETTINGS_OF[kind].includes(key)) ?? 'settings'
 const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value)

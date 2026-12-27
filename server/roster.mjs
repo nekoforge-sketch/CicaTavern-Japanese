@@ -13,6 +13,8 @@ import { msg } from './i18n.mjs'
 export const ROSTER_MAX = 48
 const KINDS = ['girl', 'boy', 'other']
 const ID = /^[a-z0-9]{6,16}$/
+const ACTOR_ID = /^[\w-]{1,64}$/
+const SOURCE_KEY = /^[\w:-]{1,64}$/
 // At most this many [Name] lines are used; more people go unnamed into the scene.
 const FRAME_MAX = 6
 
@@ -83,6 +85,8 @@ export function cleanRoster(input) {
     if (!id || ids.has(id)) id = randomBytes(5).toString('hex')
     ids.add(id)
     player ||= isPlayer
+    const actorId = text(raw.actorId, 64)
+    const sourceKey = text(raw.sourceKey, 64)
     out.push({
       id,
       name: name || '主角',
@@ -99,6 +103,8 @@ export function cleanRoster(input) {
       loraStrength: cleanStrength(raw.loraStrength),
       // Their lines read aloud in this voice ('' = the card's dialogue voice); as long as a card's.
       voice: text(raw.voice, 250),
+      ...(actorId && ACTOR_ID.test(actorId) ? { actorId } : {}),
+      ...(sourceKey && SOURCE_KEY.test(sourceKey) ? { sourceKey } : {}),
       ...(cleanVolume(raw.volume) !== 100 ? { volume: cleanVolume(raw.volume) } : {}),
       // How their lines are said when a reply gives no [voice:语气:] of its own ('' = as the voice says them).
       ...(cleanTone(raw.tone) ? { tone: cleanTone(raw.tone) } : {}),

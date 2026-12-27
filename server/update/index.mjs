@@ -149,6 +149,7 @@ export function createUpdater({
 } = {}) {
   root = canonical(root)
   const kind = features?.updates ?? null
+  const customBuild = kind === 'zip' && existsSync(path.join(root, 'custom-build'))
   const allowHttp = LOCAL.test(feed)
   // A local test feed goes with a local mirror or none, never the real one.
   if (allowHttp && mirror && !LOCAL.test(mirror)) mirror = null
@@ -157,6 +158,7 @@ export function createUpdater({
   // Why this copy cannot install by itself, or null.
   const notInstallable = () => {
     if (kind !== 'zip') return kind === 'apk' ? null : msg`这个版本不用应用内更新`
+    if (existsSync(path.join(root, 'custom-build'))) return msg`此本地定制版通过兼容升级包更新`
     if (platform !== 'win32') return msg`应用内更新只支持 Windows 发布包`
     if (!isInstall(root)) return msg`这份 CicaTavern 不是从发布包运行的（比如从源码运行），用 git pull 或到发布页下载更新`
     return null
@@ -175,7 +177,7 @@ export function createUpdater({
   // A package (or the phone app's own copy, which android/scripts/stage-node.mjs
   // stamps) keeps its state on disk; a source checkout keeps it in memory rather
   // than write into the tree.
-  const persist = kind === 'apk' ? existsSync(path.join(root, 'stamp.txt')) : kind === 'zip' && isInstall(root)
+  const persist = kind === 'apk' ? existsSync(path.join(root, 'stamp.txt')) : kind === 'zip' && !customBuild && isInstall(root)
   // The fixed CicaTavern folder beside the versions, a link to this one (install.mjs): made or moved here on start,
   // unless the player deleted it (fixedChoice).
   const fixedReady = persist && kind === 'zip' && platform === 'win32' ? keepFixed().catch(() => null) : Promise.resolve(null)
@@ -201,7 +203,7 @@ export function createUpdater({
   }
   async function load() {
     if (saved) return saved
-    saved = { autoCheck: true, checkedAt: 0, latest: null, error: null, skipped: null, staged: null, ...(persist ? await readJson(path.join(await stateFolder(), 'state.json'), {}) : {}) }
+    saved = { autoCheck: !customBuild, checkedAt: 0, latest: null, error: null, skipped: null, staged: null, ...(persist ? await readJson(path.join(await stateFolder(), 'state.json'), {}) : {}) }
     return saved
   }
   async function save(patch) {
@@ -223,9 +225,9 @@ export function createUpdater({
     const state = await load()
     const latest = state.latest
     const newer = Boolean(latest && compareVersions(latest.version, version) > 0)
-    const ready = kind === 'zip' ? staged(state) : null
+    const ready = kind === 'zip' && !notInstallable() ? staged(state) : null
     const result = persist && kind === 'zip' ? await readJson(path.join(await stateFolder(), 'result.json')) : null
-    if (result?.ok && result.mode === 'update') await cleanAfterUpdate(state, result)
+    if (result?.ok && result.mode === 'update' && !notInstallable()) await cleanAfterUpdate(state, result)
     return {
       enabled: true,
       kind,

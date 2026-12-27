@@ -13,8 +13,8 @@ export const NAI_MODELS = [
   ['nai-diffusion-4-5-full', 'V4.5 Full'],
   ['nai-diffusion-4-5-curated', 'V4.5 Curated'],
 ]
-const METHOD_TEXT = { openai: t`OpenAI 兼容图片接口（gpt-image 等）`, gemini: t`Gemini 原生生图`, novelai: 'NovelAI', comfy: 'ComfyUI', sdwebui: 'SD WebUI / Forge' }
-const NEED_TEXT = { provider: t`还没选供应商`, token: t`还没填令牌`, workflow: t`还没设置：导入工作流，或者在简单模式里选模型`, address: t`还没设地址` }
+const METHOD_TEXT = { openai: t`OpenAI 兼容图片接口（gpt-image 等）`, qwen: t`千问原生生图（Qwen-Image / Token Plan 月度套餐）`, gemini: t`Gemini 原生生图`, novelai: 'NovelAI', comfy: 'ComfyUI', sdwebui: 'SD WebUI / Forge' }
+const NEED_TEXT = { provider: t`还没选供应商`, 'qwen-native': t`Token Plan 请选千问原生生图`, token: t`还没填令牌`, workflow: t`还没设置：导入工作流，或者在简单模式里选模型`, address: t`还没设地址` }
 const naiName = id => NAI_MODELS.find(([value]) => value === id)?.[1] ?? id
 
 /** "NovelAI · V5 Full", "gpt-image-1": how a picked drawing is named while it runs. */
@@ -44,7 +44,7 @@ export function initDrawChoice({ api, el, guard, openSettings }) {
    * frame), or null when closed without drawing.
    */
   /** @param options.batch - for several pictures (做成视觉小说): the note says so. */
-  async function pick({ title, action = t`画`, note = '', batch = false } = {}) {
+  async function pick({ title, action = t`画`, note = '', batch = false, description = null } = {}) {
     const choices = await load()
     dialog = dialog ?? (document.body.appendChild(el('dialog', { class: 'dialog draw-choice', 'aria-label': t`这一张怎么画` })))
     const chosen = startingChoice(choices)
@@ -53,6 +53,9 @@ export function initDrawChoice({ api, el, guard, openSettings }) {
       const methodOf = () => choices.find(c => c.id === chosen.backend)
       const modelBox = el('div', { class: 'dc-model' })
       const go = el('button', { type: 'submit', class: 'btn primary', text: action })
+      const instructions = description === null ? null : el('textarea', {
+        text: description, rows: 2, maxlength: 400, placeholder: t`例如：侧脸、暖色灯光、手绘风`,
+      })
 
       function renderModel() {
         const method = methodOf()
@@ -106,6 +109,7 @@ export function initDrawChoice({ api, el, guard, openSettings }) {
       const form = el('form', { method: 'dialog', class: 'dc-form' }, [
         el('h3', { text: title || t`这一张怎么画` }),
         note ? el('p', { class: 'hint', text: note }) : null,
+        instructions ? el('label', { class: 'dc-field' }, [el('span', { text: t`头像要求（选填）` }), instructions]) : null,
         el('fieldset', { class: 'dc-methods' }, [el('legend', { text: t`画图方式` }), ...methods]),
         modelBox,
         el('p', { class: 'hint', text: batch ? t`只用于这一批，不改「配图与朗读」里的设置。` : t`只用于这一张，不改「配图与朗读」里的设置。` }),
@@ -120,7 +124,9 @@ export function initDrawChoice({ api, el, guard, openSettings }) {
         event.preventDefault()
         const method = methodOf()
         if (!method?.ready) return
-        finish({ body: choiceBody(chosen, choices), label: labelOf(method, chosen.model) })
+        const body = choiceBody(chosen, choices)
+        if (instructions) body.description = instructions.value.trim()
+        finish({ body, label: labelOf(method, chosen.model) })
       })
       dialog.replaceChildren(form)
       dialog.addEventListener('close', () => resolve(done), { once: true })

@@ -7,6 +7,7 @@ import { DEFAULT_SKILLS, HOLD_KINDS, HOLD_KIND_IDS, QTE_TYPES, SKILLS, cleanAdds
 import { INSIGHT_NEEDS, MAX_PINNED, MIRROR, PLAIN_PIN, cleanGuard, cleanGuardTable, cleanInsight, cleanPin, cleanSkillAs, insightAdded, mirrorName } from './guard.js'
 import { branded, brandsRead, brandsView, fallsView, plightAdded, plightEased, plightRead, plightView } from './plight.js'
 import { ailsOn, chanceOf, clampDc, judge, modifierOf, rollD20, seedOf, worstAil } from './dice.js'
+import { COC7 } from './coc7.js'
 import { PLAYER_FORMS, PRACTICE_DC, WEAR_SLOTS, cleanGear, freeSlot, gearOf, practiceNeeds, slotFits } from './growth.js'
 import { SKIP_POINTS, bigsOwed, bonusOf, canTake, checkBonus, cleanGrowth, cleanPerks, fightBonus, grownMost, growsOn, perkFor, perkOf, perksOn, perksOwed, skillGrowth } from './growth.js'
 import { BENCH_SHARE, betterTalent, born, bornAttributes, catchUp, grownBy, leastTalent, liftOf, nextTalent, raisedNeeds, raisesOn, rankOf, reshaped, talentOf, talentRaised, wildLevel } from './raise.js'
@@ -182,6 +183,7 @@ export function cleanRulebook(value) {
     attributes[id] = Number.isFinite(stored) ? Math.min(MAX_ATTRIBUTE, Math.max(MIN_ATTRIBUTE, Math.round(stored))) : AVERAGE
   }
   return {
+    ...(book.system === COC7 ? { system: COC7 } : {}),
     level: LEVELS.includes(book.level) ? book.level : 'off',
     // 题材: what the rule window shows as picked; what it set is below.
     theme: typeof book.theme === 'string' ? book.theme.slice(0, 20) : '',
@@ -1309,6 +1311,55 @@ export const untouchedMarks = (book, sheet, state) => MARK_FIELDS.filter(field =
 /** What the card's variables are told of the 处境 and 印记 a reply settled, where they say otherwise. */
 export function marksWrites(book, state, sheet) {
   return MARK_FIELDS.filter(field => book.bindings?.[field] && !markAgrees(book, sheet, state, field)).map(field => ({ op: 'replace', path: book.bindings[field], value: MARK_VIEWS[field](sheet) }))
+}
+
+/** Build a starting Native RPG game sheet seeded from a bound Player Actor's `sheets.native`. */
+export function sheetFromNativeActor(book, native) {
+  const base = startSheet(book)
+  if (!isRecord(native)) return base
+  const clean = cleanRulebook(book)
+  const named = attributeNames(book)
+  const attributes = { ...base.attributes }
+  const attrText = typeof native.attributes === 'string' ? native.attributes : ''
+  if (attrText.trim()) {
+    for (const m of attrText.matchAll(/([A-Za-z\u4e00-\u9fa5]{1,12})\s*[:：=]?\s*(\d{1,2})/g)) {
+      const id = attributeOf(m[1], named) ?? (ATTRIBUTES.some(a => a.id === m[1].toLowerCase()) ? m[1].toLowerCase() : null)
+      const val = Number(m[2])
+      if (id && Number.isFinite(val)) attributes[id] = Math.min(MAX_ATTRIBUTE, Math.max(MIN_ATTRIBUTE, Math.round(val)))
+    }
+  }
+  const shortName = raw => {
+    const s = String(raw ?? '').trim()
+    return (s.split(/[：:]/)[0] || s).trim().slice(0, 40)
+  }
+  const skills = [...base.skills]
+  for (const s of Array.isArray(native.skills) ? native.skills : []) {
+    const name = shortName(s)
+    if (name && !skills.includes(name) && skills.length < 40) skills.push(name)
+  }
+  let things = [...base.things]
+  for (const item of [...(Array.isArray(native.equipment) ? native.equipment : []), ...(Array.isArray(native.items) ? native.items : [])]) {
+    const name = shortName(item)
+    if (name && !things.some(t => t.name === name)) things = gain(things, { name, count: 1 })
+  }
+  const conditions = [...base.conditions]
+  for (const st of Array.isArray(native.statuses) ? native.statuses : []) {
+    const name = shortName(st).slice(0, 12)
+    if (name && !conditions.some(c => c.name === name) && conditions.length < MAX_CONDITIONS) {
+      conditions.push({ name, stat: '', size: 'light' })
+    }
+  }
+  const power = native.rank && clean.ranks.length ? rankPower(clean.ranks, String(native.rank)) : null
+  const level = power !== null ? power + 1 : base.level
+  return keptSheet({
+    ...base,
+    level,
+    attributes,
+    skills,
+    things,
+    conditions,
+    ...(clean.sanity ? { sanity: startSanity(attributes), maxSanity: MAX_SANITY } : {}),
+  })
 }
 
 /** A sheet as a reply keeps it: a rank in words is the card's, read again each time. */

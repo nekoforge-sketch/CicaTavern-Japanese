@@ -81,7 +81,7 @@ async function fakeProvider(t) {
     const lastUser = JSON.stringify((json.messages ?? json.input).at(-1))
     // 「标签写错」: a state block closed with MVU's tag, as some models write it.
     // flags.lead: what the reply starts with (thinking after a 预填 that opened its tag).
-    const text = (flags.lead ?? '') + (lastUser.includes('暂停扮演') ? flags.summaryText || SUMMARY : lastUser.includes('标签写错') ? `第 ${++count} 次回复${CROSSED}` : `第 ${++count} 次回复<hide>变量${count}</hide>`)
+    const text = flags.story ?? (flags.lead ?? '') + (lastUser.includes('暂停扮演') ? flags.summaryText || SUMMARY : lastUser.includes('标签写错') ? `第 ${++count} 次回复${CROSSED}` : `第 ${++count} 次回复<hide>变量${count}</hide>`)
     const half = Math.ceil(text.length / 2)
     res.writeHead(200, { 'content-type': 'text/event-stream' })
     const send = (data, event) => res.write(`${event ? `event: ${event}\n` : ''}data: ${typeof data === 'string' ? data : JSON.stringify(data)}\n\n`)
@@ -371,7 +371,7 @@ test('compaction too long even in halves: read again in parts under the start of
   assert.match(last.messages[0].content, /只保留了开头部分/)
 })
 
-test('compaction and rollbacks: compacted with turns folded behind it, they come back with the archive in front; a new version of the compacted reply keeps it', async t => {
+test('compaction and rollbacks: compacted with turns folded behind it, they come back with the archive in front; an identical version of the compacted reply keeps its summary', async t => {
   const { fake, store, turn, engine, chat } = await setup(t, 'openai-completions')
   await turn('一')
   const { chat: two } = await turn('二')
@@ -397,13 +397,15 @@ test('compaction and rollbacks: compacted with turns folded behind it, they come
   assert.equal(chatView(await store.getChat(fresh.id)).compactBlock, 'start')
   await assert.rejects(engine.compactChat(fresh.id), /这段对话还不到 2 轮/)
 
-  // A new version of the reply the story was compacted into: the archive goes with it.
+  // A plain archive can be reused when the model repeats the very same reply.
   await turn('五')
   await turn('六')
   const tip = activePath(await engine.compactChat(chat.id)).at(-1)
+  fake.flags.story = tip.text
   await engine.runTurn(chat.id, { userNodeId: tip.parent }, () => {})
   const redone = activePath(await store.getChat(chat.id)).at(-1)
   assert.notEqual(redone.id, tip.id)
+  assert.equal(redone.text, tip.text)
   assert.match(redone.compaction.summary, /桂花拿铁/)
 })
 
@@ -1857,4 +1859,53 @@ test('a stream that has said it is over is let go after END_GRACE_MS, though its
     assert.equal(result.truncated, false, `${cases[i].api}: a whole answer, not one cut off`)
     assert.ok(result.usage, `${cases[i].api}: its tokens kept`)
   })
+})
+
+test('regeneration keeps a changed reply separate from a previous summary', async t => {
+  const { store, turn, engine, chat } = await setup(t, 'openai-completions')
+  await turn('一')
+  await turn('二')
+  const prior = activePath(await engine.compactChat(chat.id)).at(-1)
+  await engine.runTurn(chat.id, { userNodeId: prior.parent }, () => {})
+  const loaded = await store.getChat(chat.id)
+  const next = activePath(loaded).at(-1)
+  assert.notEqual(next.text, prior.text)
+  assert.equal(next.compaction, undefined)
+  assert.equal(loaded.nodes[prior.id].compaction.summary, prior.compaction.summary)
+})
+
+test('even an identical reply must not inherit the other branch’s memory checkpoint', async t => {
+  const { fake, store, turn, engine, chat } = await setup(t, 'openai-completions')
+  await store.saveSettings({ memory: { enabled: true } })
+  fake.flags.summaryText = SUMMARY + '\n<记忆条目>\n[事件] 桂花拿铁 | 桂花, 拿铁\n小雨谈起了桂花拿铁。\n</记忆条目>'
+  await turn('一')
+  await turn('二')
+  const prior = activePath(await engine.compactChat(chat.id)).at(-1)
+  assert.ok(prior.compaction.memory)
+  fake.flags.story = prior.text
+  await engine.runTurn(chat.id, { userNodeId: prior.parent }, () => {})
+  const loaded = await store.getChat(chat.id)
+  const next = activePath(loaded).at(-1)
+  assert.equal(next.text, prior.text)
+  assert.notEqual(next.id, prior.id)
+  assert.equal(next.compaction, undefined)
+  assert.deepEqual(loaded.nodes[prior.id].compaction.memory, prior.compaction.memory)
+})
+
+test('a hidden archive cannot be used by a newly visible version of the same reply', async t => {
+  const { fake, store, turn, engine, chat } = await setup(t, 'openai-completions')
+  await turn('一')
+  await turn('二')
+  const current = await engine.compactChat(chat.id)
+  const prior = activePath(current).at(-1)
+  // The UI disallows hiding a checkpoint. Imported data can still carry both fields.
+  prior.hidden = true
+  await store.saveChat(current)
+  fake.flags.story = prior.text
+  await engine.runTurn(chat.id, { userNodeId: prior.parent }, () => {})
+  const reopened = await store.getChat(chat.id)
+  const next = activePath(reopened).at(-1)
+  assert.equal(reopened.nodes[prior.id].compaction.summary, prior.compaction.summary)
+  assert.equal(next.text, prior.text)
+  assert.equal(next.compaction, undefined)
 })

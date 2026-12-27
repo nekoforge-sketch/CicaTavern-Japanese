@@ -301,7 +301,7 @@ test('an overdue fight suits the scene, and brings on a foe drawn for it', () =>
   const quiet = Array.from({ length: 5 }, () => ({ ...said }))
   const { text } = turn({ foes: ['灰狼'], spot: 'a' }, quiet)
   assert.match(text, /敌人可以是灰狼/)
-  assert.match(text, /这条作废/)
+  assert.match(text, /闲聊和安全场合略过，不专门安排冲突/)
   const after = [{ ...said, battle: { over: 'won', foes: '灰狼 ×2' } }, ...quiet]
   assert.match(turn({ foes: ['灰狼', '山贼'], spot: 'a' }, after).text, /敌人可以是山贼/, 'not the one just fought')
   assert.match(turn({ foes: ['灰狼'], spot: 'a' }, after).text, /敌人可以是灰狼/, 'unless there is no other')

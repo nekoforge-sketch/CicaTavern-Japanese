@@ -508,23 +508,41 @@ test('a world draw the rule no longer reads can be put back', () => {
   assert.match(found.changes[0].after, /\[WORLD_MOVE\]\n- 抽到「/)
 })
 
+function legacyForm() {
+  const card = newBrickCard()
+  assert.ok(card.creation?.fields?.length)
+  assert.doesNotMatch(card.firstMes, /<CreationPage\/>/)
+  card.alternateGreetings.unshift(card.firstMes)
+  card.firstMes = '<CreationPage/>'
+  delete card.creation
+  return card
+}
+
+test('native creation opens the first story greeting even without the compatibility script', () => {
+  const card = newBrickCard()
+  card.regexScripts = card.regexScripts.filter(script => !script.findRegex.includes('CreationPage'))
+  assert.ok(card.creation.fields.length)
+  assert.match(card.firstMes, /她把便当推了过来/)
+  assert.ok(!checkCard(card).some(item => item.rule.startsWith('creation-')))
+})
+
 test('a form that cannot show, that nothing opens on, or that no rule reads', () => {
-  const off = newBrickCard()
+  const off = legacyForm()
   off.regexScripts.find(script => script.findRegex.includes('CreationPage')).disabled = true
   const stopped = checkCard(off).find(item => item.rule === 'creation-page')
   assert.equal(stopped.level, 'error')
   assert.equal(stopped.changes[0].enabled, true)
 
-  const gone = newBrickCard()
+  const gone = legacyForm()
   gone.regexScripts = gone.regexScripts.filter(script => !script.findRegex.includes('CreationPage'))
   assert.deepEqual(checkCard(gone).find(item => item.rule === 'creation-page').changes, [])
 
-  const unused = newBrickCard()
+  const unused = legacyForm()
   unused.firstMes = '她把便当推过来。'
   unused.alternateGreetings = []
   assert.ok(checkCard(unused).some(item => item.rule === 'creation-unused'))
 
-  const unread = newBrickCard()
+  const unread = legacyForm()
   unread.book.entries = unread.book.entries.filter(entry => !entry.keys.includes('【建角】'))
   assert.ok(checkCard(unread).some(item => item.rule === 'creation-rule'))
 })

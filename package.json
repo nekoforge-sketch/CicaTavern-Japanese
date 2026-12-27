@@ -9,8 +9,10 @@
     "cicatavern": "bin/start.mjs"
   },
   "scripts": {
-    "start": "node bin/start.mjs --open",
+    "start": "node bin/f1-preview.mjs",
     "test": "node --test test/*.test.mjs",
+    "verify:fast": "powershell -ExecutionPolicy Bypass -File scripts/verify.ps1 -Mode fast",
+    "verify:full": "powershell -ExecutionPolicy Bypass -File scripts/verify.ps1 -Mode full",
     "package": "node scripts/stage-release.mjs --zip"
   },
   "engines": {

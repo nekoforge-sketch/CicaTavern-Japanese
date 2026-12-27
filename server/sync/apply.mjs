@@ -278,7 +278,11 @@ export function createApplier(store, items, { root: syncRoot, isBusy = () => fal
         await store.updateSettings(async current => {
           await sure()
           // This device's own addresses stay.
-          if (patch.media && typeof patch.media === 'object') patch.media = { ...patch.media, ...Object.fromEntries(items.LOCAL_MEDIA.filter(name => current.media?.[name] !== undefined).map(name => [name, current.media[name]])) }
+          if (patch.media && typeof patch.media === 'object') {
+            const portable = Object.fromEntries(Object.entries(patch.media).filter(([key]) => !items.LOCAL_MEDIA.includes(key)))
+            const local = Object.fromEntries(items.LOCAL_MEDIA.filter(name => current.media?.[name] !== undefined).map(name => [name, current.media[name]]))
+            patch.media = { ...portable, ...local }
+          }
           // What is known of the workshop's code only grows: forgotten, it would no longer be held.
           if (patch.pluginWriters) patch.pluginWriters = joinWriters(current.pluginWriters, patch.pluginWriters)
           if (patch.workshopRegexSeen) patch.workshopRegexSeen = [...new Set([...(current.workshopRegexSeen ?? []), ...patch.workshopRegexSeen])].slice(-2000)

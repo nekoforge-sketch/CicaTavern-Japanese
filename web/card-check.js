@@ -5,7 +5,7 @@
 // one or all that went in together. Only safe fixes come ticked for 一键采用. The last 试玩体检's problems have a
 // section of their own: a model is asked for changes to them only by their buttons, and they can be fixed by hand.
 import { t } from '/i18n.js'
-import { EFFECTS, SHOWS, STATUS_THEMES, backdropLayers, cleanMap, cleanStatusSpec, colorContrast, lookTokensUsed, statusPages, triedExtreme, withTried } from '/shared/status.js'
+import { EFFECTS, SHOWS, STATUS_THEMES, backdropLayers, cleanMap, cleanSkinCss, cleanStatusSpec, colorContrast, lookTokensUsed, skinBgConflicts, statusPages, stripSkinBg, triedExtreme, withTried } from '/shared/status.js'
 import { getPath, unwrap } from '/shared/vars.js'
 import { runsOnPage } from '/shared/th-api.js'
 import { laidOut, layoutTakes, statusBar } from '/status.js'
@@ -110,17 +110,109 @@ function artNotes(spec, takes, info) {
  *   tried in the preview are kept under on this device (the card's id) }
  */
 export function statusEditor(el, change, edit, { spare = [], state = {}, redraw, design = null, tryKey = '' }) {
-  edit.spec = edit.spec ?? (structuredClone(change.spec))
+  edit.spec = edit.spec ?? structuredClone(change.spec)
   edit.paged = edit.paged ?? (statusPages(edit.spec).length > 0)
+  edit.compare = edit.compare ?? 'after'
   const { spec } = edit
   const preview = el('div', { class: 'status-preview cc-status-preview' })
+  const bgNotice = el('div', { class: 'cc-skin-bg-notice', hidden: true })
   edit.tryKey = tryKey
-  const drawPreview = () => {
-    const shown = cleanStatusSpec(spec)
-    preview.replaceChildren((shown && statusBar(el, shown, triedState(edit, state), { collapsible: false, note: triedNote(edit), art: edit.lookArt ?? null })) || el('p', { class: 'hint', text: t`还没有要显示的项。` }))
+  const parseRgb = text => {
+    const m = /^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([\d.]+))?\s*\)/i.exec(String(text ?? ''))
+    return m ? [Number(m[1]), Number(m[2]), Number(m[3]), m[4] === undefined ? 1 : Number(m[4])] : null
   }
-  // 定制外观的图 came (skinPanel loads them): the preview is drawn again with them.
+  const hexDiff = (rgb, hex) => {
+    if (!rgb || !/^#[0-9a-f]{6}$/i.test(hex)) return 999
+    const target = [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16))
+    return Math.max(Math.abs(rgb[0] - target[0]), Math.abs(rgb[1] - target[1]), Math.abs(rgb[2] - target[2]))
+  }
+  const updateBgNotice = bar => {
+    if (!spec.skin || edit.compare === 'before') {
+      bgNotice.hidden = true
+      bgNotice.replaceChildren()
+      return
+    }
+    const conflicts = skinBgConflicts(spec.skin.css)
+    let renderedOverride = false
+    if (bar && bar.isConnected) {
+      const barStyle = getComputedStyle(bar)
+      const rgb = parseRgb(barStyle.backgroundColor)
+      const targetHex = spec.skin.bg || spec.palette?.bg || ''
+      const lum = rgb ? (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]) / 255 : 0
+      const targetDark = /^#[0-9a-f]{6}$/i.test(targetHex) && (0.2126 * parseInt(targetHex.slice(1, 3), 16) + 0.7152 * parseInt(targetHex.slice(3, 5), 16) + 0.0722 * parseInt(targetHex.slice(5, 7), 16)) / 255 < 0.35
+      if (spec.skin.bg) {
+        renderedOverride = barStyle.backgroundImage !== 'none' || hexDiff(rgb, spec.skin.bg) > 28
+        if (!renderedOverride && targetDark) {
+          for (const g of bar.querySelectorAll('.status-group')) {
+            const gs = getComputedStyle(g)
+            const grgb = parseRgb(gs.backgroundColor)
+            const glum = grgb ? (0.2126 * grgb[0] + 0.7152 * grgb[1] + 0.0722 * grgb[2]) / 255 : 0
+            if (gs.backgroundImage !== 'none' || (grgb && grgb[3] > 0.2 && glum > 0.65)) { renderedOverride = true; break }
+          }
+        }
+      } else if (targetHex && rgb) {
+        renderedOverride = barStyle.backgroundImage !== 'none' || hexDiff(rgb, targetHex) > 28 || (targetDark && lum > 0.6)
+      }
+    }
+    const openCssEdit = () => {
+      edit.editSkinCss = true
+      redraw()
+    }
+    if (spec.skin.bg && !renderedOverride) {
+      bgNotice.hidden = false
+      bgNotice.replaceChildren(el('p', { class: 'cc-skin-bg-ok', text: t`已生效（实际渲染已应用背景 ${spec.skin.bg}；布局、字体、边框、装饰与开场封面保持原样）` }))
+      return
+    }
+    if (spec.skin.bg && renderedOverride) {
+      bgNotice.hidden = false
+      bgNotice.replaceChildren(el('div', { class: 'cc-skin-bg-warn' }, [
+        el('p', { text: t`当前定制外观 CSS 仍在渲染时盖住了指定背景（${spec.skin.bg}）。建议清除冲突背景或直接修改外观 CSS。` }),
+        el('div', { class: 'cc-actions' }, [
+          el('button', { type: 'button', class: 'btn small', text: t`清除外观冲突背景`, onclick: () => {
+            const stripped = stripSkinBg(spec.skin.css)
+            if (stripped) {
+              spec.skin = { ...spec.skin, css: stripped }
+              redraw()
+            }
+          } }),
+          el('button', { type: 'button', class: 'btn ghost small', text: t`修改外观 CSS`, onclick: openCssEdit }),
+        ]),
+      ]))
+      return
+    }
+    if (conflicts.length > 0 || renderedOverride) {
+      bgNotice.hidden = false
+      bgNotice.replaceChildren(el('div', { class: 'cc-skin-bg-warn' }, [
+        el('p', { text: t`当前定制外观「${spec.skin.name || t`定制外观`}」CSS 自带固定背景（${conflicts.length} 处规则），可能会覆盖配色底色。可用下方「状态栏背景」单独覆盖，保留布局与纹饰。` }),
+        el('div', { class: 'cc-actions' }, [
+          spec.palette?.bg ? el('button', { type: 'button', class: 'btn small', text: t`只改状态栏背景为 ${spec.palette.bg}`, onclick: () => {
+            spec.skin = { ...spec.skin, bg: spec.palette.bg.toLowerCase() }
+            edit.compare = 'after'
+            redraw()
+          } }) : null,
+          el('button', { type: 'button', class: 'btn ghost small', text: t`修改外观 CSS`, onclick: openCssEdit }),
+        ].filter(Boolean)),
+      ]))
+      return
+    }
+    bgNotice.hidden = true
+    bgNotice.replaceChildren()
+  }
+  const drawPreview = () => {
+    const activeSpec = edit.compare === 'before' && change.spec ? change.spec : spec
+    const shown = cleanStatusSpec(activeSpec)
+    const note = edit.compare === 'before' && change.spec ? t`预览 · 修改前` : triedNote(edit)
+    const bar = shown ? statusBar(el, shown, triedState(edit, state), { collapsible: false, remembers: false, note, art: edit.lookArt ?? null }) : null
+    preview.replaceChildren(bar || el('p', { class: 'hint', text: t`还没有要显示的项。` }))
+    updateBgNotice(bar)
+    if (bar && typeof requestAnimationFrame === 'function') requestAnimationFrame(() => updateBgNotice(bar))
+  }
+  // Redraw when the skin panel delivers the custom artwork.
   edit.onArt = drawPreview
+  const compareBar = change.spec ? el('div', { class: 'cc-compare-tabs', role: 'tablist', 'aria-label': t`前后效果对比` }, [
+    el('button', { type: 'button', role: 'tab', class: 'cc-compare-tab', 'aria-selected': String(edit.compare === 'after'), text: t`修改后效果`, onclick: () => { edit.compare = 'after'; redraw() } }),
+    el('button', { type: 'button', role: 'tab', class: 'cc-compare-tab', 'aria-selected': String(edit.compare === 'before'), text: t`对比修改前`, onclick: () => { edit.compare = 'before'; redraw() } }),
+  ]) : null
   // 试数值: the preview, and a look being designed under it, with other values than the card starts with.
   const tryout = tryoutBar(el, edit, { spec: () => spec, state, key: tryKey, onChange: () => {
     drawPreview()
@@ -224,6 +316,86 @@ export function statusEditor(el, change, edit, { spare = [], state = {}, redraw,
     spec.fields.push(structuredClone(left.find(field => field.path === adding.value)))
     redraw()
   } }, [el('option', { value: '', text: t`加一项…` }), ...left.map(field => el('option', { value: field.path, text: field.label ? `${field.label} (${field.path})` : field.path }))])
+  const skinBgPanel = () => {
+    if (!spec.skin) return null
+    const hexRe = /^#[0-9a-f]{6}$/i
+    const current = spec.skin.bg || ''
+    const initial = hexRe.test(current) ? current : (hexRe.test(spec.palette?.bg ?? '') ? spec.palette.bg : '#1a1c24')
+    const picker = el('input', { type: 'color', class: 'cc-skin-bg-picker', value: initial, 'aria-label': t`状态栏背景颜色` })
+    const hexInput = el('input', { type: 'text', class: 'cc-skin-bg-hex', value: current, maxlength: 7, placeholder: '#1a1c24', 'aria-label': t`状态栏背景十六进制色值` })
+    const applyBg = value => {
+      const clean = String(value ?? '').trim().toLowerCase()
+      if (!hexRe.test(clean)) return
+      spec.skin = { ...spec.skin, bg: clean }
+      picker.value = clean
+      hexInput.value = clean
+      edit.compare = 'after'
+      redraw()
+    }
+    picker.addEventListener('input', () => {
+      const clean = picker.value.toLowerCase()
+      spec.skin = { ...spec.skin, bg: clean }
+      hexInput.value = clean
+      edit.compare = 'after'
+      drawPreview()
+    })
+    picker.addEventListener('change', () => applyBg(picker.value))
+    hexInput.addEventListener('input', () => {
+      const clean = hexInput.value.trim().toLowerCase()
+      if (hexRe.test(clean)) {
+        spec.skin = { ...spec.skin, bg: clean }
+        picker.value = clean
+        edit.compare = 'after'
+        drawPreview()
+      }
+    })
+    hexInput.addEventListener('change', () => applyBg(hexInput.value))
+    const cssBox = edit.editSkinCss ? el('div', { class: 'cc-skin-css-edit' }, (() => {
+      const area = el('textarea', { rows: 6, value: spec.skin.css, 'aria-label': t`定制外观 CSS` })
+      return [
+        area,
+        el('div', { class: 'cc-actions' }, [
+          el('button', { type: 'button', class: 'btn small', text: t`清除外观固定背景`, onclick: () => {
+            const stripped = stripSkinBg(area.value)
+            if (!stripped) return
+            area.value = stripped
+            spec.skin = { ...spec.skin, css: stripped }
+            edit.compare = 'after'
+            redraw()
+          } }),
+          el('button', { type: 'button', class: 'btn primary small', text: t`应用外观 CSS`, onclick: () => {
+            const clean = cleanSkinCss(area.value)
+            if (!clean) return
+            spec.skin = { ...spec.skin, css: clean }
+            edit.editSkinCss = false
+            edit.compare = 'after'
+            redraw()
+          } }),
+          el('button', { type: 'button', class: 'btn ghost small', text: t`收起`, onclick: () => { edit.editSkinCss = false; redraw() } }),
+        ]),
+      ]
+    })()) : null
+    return el('div', { class: 'cc-skin-bg' }, [
+      el('div', { class: 'cc-skin-bg-head' }, [
+        el('strong', { text: t`状态栏背景` }),
+        el('small', { class: 'hint', text: t`仅改状态栏主体、分组卡片与背包详情面板背景；保留布局、字体、边框、装饰、强调色与开场封面。` }),
+      ]),
+      el('div', { class: 'cc-skin-bg-controls' }, [
+        el('label', { class: 'cc-skin-bg-pick' }, [picker, el('span', { text: current ? t`当前：${current}` : t`未单独覆盖` })]),
+        hexInput,
+        spec.palette?.bg && spec.palette.bg.toLowerCase() !== current ? el('button', { type: 'button', class: 'btn small', text: t`按配色底色 ${spec.palette.bg} 覆盖`, onclick: () => applyBg(spec.palette.bg) }) : null,
+        current ? el('button', { type: 'button', class: 'btn ghost small', text: t`还原外观原背景`, onclick: () => {
+          const next = { ...spec.skin }
+          delete next.bg
+          spec.skin = next
+          edit.compare = 'after'
+          redraw()
+        } }) : null,
+        el('button', { type: 'button', class: 'btn ghost small', text: edit.editSkinCss ? t`收起外观 CSS` : t`编辑外观 CSS`, onclick: () => { edit.editSkinCss = !edit.editSkinCss; redraw() } }),
+      ].filter(Boolean)),
+      cssBox,
+    ].filter(Boolean))
+  }
   drawPreview()
   // The picture of the card's map (the 场景 called 地图), where there is one: asked for once, then drawn again with it.
   if (design?.api && design.cardId && edit.mapSrc === undefined && spec.fields.some(field => field.show === 'map')) {
@@ -236,9 +408,12 @@ export function statusEditor(el, change, edit, { spare = [], state = {}, redraw,
     }, () => {})
   }
   return [
+    compareBar,
     preview,
+    bgNotice,
     tryout,
     el('div', { class: 'cc-status-top' }, [title, theme, layout]),
+    spec.skin ? skinBgPanel() : null,
     spec.palette ? colors() : null,
     design ? skinPanel(el, edit, { state, redraw, kept: change.spec.skin?.css ?? '', ...design }) : null,
     pictures,
@@ -1211,7 +1386,7 @@ export function initCardCheck({ api, el, toast, guard, getChat, isGenerating, op
     dialog.replaceChildren(
       el('div', { class: 'forge cc' }, [
         el('header', { class: 'forge-head' }, [
-          el('div', { class: 'forge-titles' }, [el('h2', { text: t`检查这张卡` }), view.sub]),
+          el('div', { class: 'forge-titles' }, [el('h2', { text: t`检查故事` }), view.sub]),
           el('div', { class: 'forge-tools' }, [el('button', { type: 'button', class: 'btn ghost icon', title: t`关闭`, 'aria-label': t`关闭`, html: ICON_CLOSE, onclick: () => dialog.close() })]),
         ]),
         view.main,
@@ -1376,7 +1551,7 @@ export function initCardCheck({ api, el, toast, guard, getChat, isGenerating, op
       state.data.ownBar ? t`这张卡的状态栏是它自己的正则或脚本画的，这里调不了样式。` : '',
       facts.attachedBooks ? t`另外挂了 ${facts.attachedBooks} 本独立世界书，这里只查卡自带的。` : '',
       facts.remote.length ? t`美化要联网加载：${facts.remote.slice(0, 3).join(t`、`)}${facts.remote.length > 3 ? t` 等 ${facts.remote.length} 处` : ''}。` : '',
-      state.fromForge ? t`这张卡是「创作角色卡」做的：在那边再点「更新这张卡」，会换回草稿里的内容，这里的修改不保留。` : '',
+      state.fromForge ? t`这张卡是「创建故事」做的：在那边再点「更新这张卡」，会换回草稿里的内容，这里的修改不保留。` : '',
     ].filter(Boolean)
     return el('section', { class: 'cc-summary' }, [
       el('h3', { text: verdict(findings) }),
@@ -1778,7 +1953,7 @@ export function initCardCheck({ api, el, toast, guard, getChat, isGenerating, op
           : null,
       error?.kind === 'check-brick' && !state.pending ? el('div', { class: 'forge-error' }, [el('p', { text: error.message })]) : null,
       items.length ? el('div', { class: 'cc-items' }, items.map(item => itemBlock(item))) : null,
-      el('p', { class: 'hint', text: t`世界动态、日程、关系网、路线与结局、背包和册子、建角页要用到变量，只能在「创作角色卡」做新卡时选。` }),
+      el('p', { class: 'hint', text: t`世界动态、日程、关系网、路线与结局、背包和册子、建角页要用到变量，只能在「创建故事」做新卡时选。` }),
     ].filter(Boolean))
   }
 

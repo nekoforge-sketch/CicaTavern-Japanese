@@ -254,11 +254,11 @@ test('the rule says when it is void, and offers nothing in its place', () => {
   const plan = planOf({ random_events: EVENTS }, cleanCardOptions({ bricks: ['events'] }))
   const text = stateContent({ part: 'events' }, plan)
   assert.match(text, /- 抽到「无」：这条作废，这一轮不安排任何意外。\n/, 'a draw of nothing offers nothing')
-  assert.match(text, /才作废，也不要换成别的事/)
-  // A drawn event is not voided by a tense scene: it comes in smaller, it is in this turn's story, and the model looks back for it.
-  assert.match(text, /场面再紧、话正说到一半也不作废/)
-  assert.match(text, /否则这件事这一轮必须写进正文/)
-  assert.match(text, /写完回头看一眼：正文里有没有这件事？没有就补上再交。\n<\/random_event_rules>$/)
+  assert.match(text, /本轮的抽取结果是备选事件/)
+  assert.match(text, /追问、谈心、拒绝、练习或场合不符时可以略过这次抽取/)
+  assert.match(text, /发生条件齐备且与眼前行动自然相连时，写出能被在场人察觉的征兆，留给玩家回应/)
+  assert.doesNotMatch(text, /场面再紧、话正说到一半也不作废|这一轮必须写进正文|没有就补上再交/)
+  assert.match(text, /\n<\/random_event_rules>$/)
   assert.ok(!/改放|改成|窗外|照抄|本轮抽到[^：]/.test(text), 'no other event in its place, and no word about copying the rule')
 })
 

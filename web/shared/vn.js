@@ -3,6 +3,7 @@
 // Shared with the server (server/scenes.mjs matches places) and the tests, so
 // it keeps to what the phone app's Node has: no \p{…}, Intl or normalize().
 import { FOLD_TAG, timeBoxOf } from './basic.js'
+import { cleanOutfitName } from './outfits.js'
 import { CG_KINDS, EFFECT_KINDS, faceOf, markEffects } from './stage.js'
 import { getPath } from './vars.js'
 import { OPS, varHolds } from './plot.js'
@@ -493,10 +494,11 @@ function beatsOf(row, max, said = []) {
         lead = start + cut
       }
     }
-    let end = quote.index + quote[0].length
+    const quoteEnd = quote.index + quote[0].length
+    let end = quoteEnd
     // What follows the last quote stays with it when short (「…」她笑了笑。).
     if (i === quotes.length - 1 && plainOf(hidden.slice(end)).length <= 30) end = row.length
-    out.push({ kind: 'dialogue', text: row.slice(lead, end), at: quote.index, before: row.slice(lead, quote.index), after: row.slice(quote.index + quote[0].length, i === quotes.length - 1 ? row.length : quotes[i + 1].index) })
+    out.push({ kind: 'dialogue', text: row.slice(lead, end), at: quote.index, quote: row.slice(quote.index, quoteEnd), before: row.slice(lead, quote.index), after: row.slice(quoteEnd, i === quotes.length - 1 ? row.length : quotes[i + 1].index) })
     start = end
   })
   if (start < row.length) for (const text of packNarration(row.slice(start), max)) out.push({ kind: 'narration', text })
@@ -529,6 +531,7 @@ const LONE_MARK = /^\s*(?:\*\*)?【\s*([^【】|｜\n]{1,24}?)\s*[|｜]\s*([^【
 const OPENS_QUOTE = /^\s*(?:<[^<>]+>\s*)*[“「『"]/
 // 【效果|震屏】 (or 【效果|闪白|发抖】), anywhere.
 const EFFECT_MARK = /(?:\*\*)?【\s*([^【】|｜\n]{1,8}?)\s*[|｜]\s*([^【】\n]{1,40}?)\s*】(?:\*\*)?/g
+const OUTFIT_MARK = /^\s*(?:\*\*)?【\s*换装\s*[|｜]\s*([^【】|｜\n]{1,40}?)\s*[|｜]\s*([^【】|｜\n]{1,48}?)\s*】(?:\*\*)?\s*$/ // i18n-ignore: story markup
 // A mark still being written at the end of a reply coming in.
 const OPEN_MARK = /(?:\*\*)?【[^【】\n]{0,40}$|(?:\*\*)?【[^【】\n]{1,40}[|｜][^【】\n]{0,40}】(?:\*\*)?\s*[：:]?\s*$/
 
@@ -650,6 +653,13 @@ function takeEffects(text) {
   return { text: rest, effects }
 }
 
+function outfitMark(row) {
+  const match = OUTFIT_MARK.exec(row)
+  if (!match) return null
+  const name = cleanOutfitName(match[2])
+  return name ? { character: match[1].trim(), name } : null
+}
+
 /**
  * One line's marks taken out: the line as read, who says the quote starting
  * at each place in it ({ at, name, face }), and the effects asked for. A mark
@@ -684,6 +694,7 @@ export function markSpeakers(text, wrap = name => `${name}：`, { partial = fals
   const out = []
   let label = ''
   lines.forEach((line, i) => {
+    if (outfitMark(line)) return
     const { text: rest, effects } = takeEffects(line)
     if (effects && !rest.replace(/\*/g, '').trim()) return
     const lone = LONE_MARK.exec(rest)
@@ -730,9 +741,10 @@ function castName(name, names) {
  * `where` ({ time, place, weather }); a rule between scenes (---) goes.
  * @param names - speakerNames().
  * @param partial - the reply is still coming in (its last line may be cut short).
+ * @param includeQuote - include the spoken words and their surrounding narration.
  * @returns {{ kind: 'narration'|'dialogue'|'option'|'scene', text: string, plain: string, speaker: string|null, where?: object }[]}
  */
-export function splitLines(text, { names = [], max = 90, partial = false } = {}) {
+export function splitLines(text, { names = [], max = 90, partial = false, includeQuote = false } = {}) {
   const source = withOptionsOnly(withoutFolds(text).replace(/<(script|style)\b[\s\S]*?<\/\1>/gi, ''))
   const rows = []
   for (const paragraph of source.split(/\n{2,}/)) {
@@ -752,8 +764,15 @@ export function splitLines(text, { names = [], max = 90, partial = false } = {})
   const lines = []
   const marksOf = []
   let carried = null
+  let outfits = []
   let lone = null
   rows.forEach((row, i) => {
+    const outfit = outfitMark(row)
+    if (outfit) {
+      outfits.push(outfit)
+      carried = joinEffects(carried, takeEffects(row).effects)
+      return
+    }
     const mark = takeMarks(row, { partial: partial && i === rows.length - 1 })
     let effects = joinEffects(carried, mark.effects)
     if (!plainOf(mark.text).trim() || (mark.lone && OPENS_QUOTE.test(rows[i + 1] ?? ''))) {
@@ -768,8 +787,9 @@ export function splitLines(text, { names = [], max = 90, partial = false } = {})
       return
     }
     lines.push(mark.text)
-    marksOf.push({ says: mark.says, lone, effects })
+    marksOf.push({ says: mark.says, lone, effects, outfits })
     carried = null
+    outfits = []
     lone = null
   })
   const story = withoutMarks(source)
@@ -791,10 +811,12 @@ export function splitLines(text, { names = [], max = 90, partial = false } = {})
   let memoryLeft = 0
   // Effects asked for on a row that shows nothing (a rule, a header line), for the next line shown.
   let effectsDue = null
+  let outfitsDue = []
   lines.forEach((row, i) => {
     const unfinished = partial && i === lines.length - 1
     const marks = marksOf[i]
     effectsDue = joinEffects(effectsDue, marks.effects)
+    if (marks.outfits.length) outfitsDue.push(...marks.outfits)
     recent.row = i
     const turnFrom = answering
     answering = null
@@ -831,12 +853,21 @@ export function splitLines(text, { names = [], max = 90, partial = false } = {})
     // Marked quotes are spoken, however short: those a mark leads, and the first one after a mark on the row before.
     const said = marks.says.map(mark => mark.at)
     if (marks.lone) said.push(masked(row).search(QUOTE))
+    if (includeQuote) {
+      for (const match of masked(row).matchAll(QUOTE)) {
+        if (/[：:]\s*$/.test(plainOf(row.slice(0, match.index)))) said.push(match.index)
+      }
+    }
     beatsOf(row, max, said).forEach((beat, b) => {
       let speaker = null
       let face = null
+      let words
       if (beat.kind === 'dialogue') {
         noteNamed(beat.before, noted, recent)
-        const quoted = plainOf(beat.text.slice(beat.before.length, beat.text.length - beat.after.length))
+        const quoted = plainOf(beat.quote)
+        const lead = includeQuote ? plainOf(beat.before).trim() : ''
+        const leadName = /[：:]$/.test(lead) ? labelOf(lead, names) : null
+        const explicit = leadName?.drop ? leadName.name : /^([一-鿿ぁ-ヿ])[：:]$/.exec(lead)?.[1]
         // 【名字|表情】 says who, and how they look (a mark alone on the row before: its first quote).
         const mark = marks.says.find(said => said.at === beat.at) ?? (marks.lone && !marks.lone.used ? marks.lone : null)
         let from = null
@@ -847,7 +878,7 @@ export function splitLines(text, { names = [], max = 90, partial = false } = {})
           face = mark.face
         } else {
           const pronoun = pronounNear(beat.before, beat.after)
-          speaker = guessSpeaker(beat.before, beat.after, names) ?? label ?? (pronoun ? byPronoun(pronoun, names, recent) : null) ?? rowSpeaker
+          speaker = explicit ?? guessSpeaker(beat.before, beat.after, names) ?? label ?? (pronoun ? byPronoun(pronoun, names, recent) : null) ?? rowSpeaker
           // Nothing around it on its line: the lines either side. Right after another quote, it answers that one or
           // the same one goes on: its words say which, else as the line before went (else the player is answered).
           const bare = !plainOf(beat.before).trim() && !plainOf(beat.after).replace(/[\s~～…。！？!?，,]/g, '')
@@ -873,12 +904,20 @@ export function splitLines(text, { names = [], max = 90, partial = false } = {})
         if (who && noted.includes(who)) noteNamed(who.keys[0], [who], recent)
         noteNamed(beat.after, noted, recent)
         answering = { speaker, quote: quoted, answered: by ? speaker !== from.name : undefined }
+        if (includeQuote) {
+          words = {
+            quote: quoted.slice(1, -1).trim(),
+            lead: explicit ? '' : lead,
+            tail: plainOf(beat.text.slice(beat.before.length + beat.quote.length)).trim(),
+          }
+        }
       } else {
         noteNamed(beat.text, noted, recent)
         answering = null
       }
-      beats.push({ kind: beat.kind, text: beat.text, speaker, ...(memory ? { memory } : {}), ...(face ? { expression: face } : {}), ...(effectsDue ? { effects: effectsDue } : {}) })
+      beats.push({ kind: beat.kind, text: beat.text, speaker, words, ...(memory ? { memory } : {}), ...(face ? { expression: face } : {}), ...(effectsDue ? { effects: effectsDue } : {}), ...(outfitsDue.length ? { outfits: outfitsDue } : {}) })
       effectsDue = null
+      outfitsDue = []
     })
     label = named?.name ?? null
   })
@@ -888,10 +927,12 @@ export function splitLines(text, { names = [], max = 90, partial = false } = {})
     text: texts[i],
     plain: plainOf(beat.text).trim(),
     speaker: beat.speaker,
+    ...beat.words,
     ...(beat.where ? { where: beat.where } : {}),
     ...(beat.memory ? { memory: true } : {}),
     ...(beat.expression ? { expression: beat.expression } : {}),
     ...(beat.effects ? { effects: beat.effects } : {}),
+    ...(beat.outfits ? { outfits: beat.outfits } : {}),
   }))
 }
 

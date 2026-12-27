@@ -6,3 +6,4 @@ const notInTheKit = name => () => {
 }
 export const activePath = notInTheKit('activePath')
 export const latestState = notInTheKit('latestState')
+export const participatingActorIds = notInTheKit('participatingActorIds')

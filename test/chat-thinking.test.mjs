@@ -16,8 +16,9 @@ async function tavern(t) {
     server.closeAllConnections?.()
     server.close()
   })
-  return async (where, method = 'GET', body) => {
+  return async (where, method = 'GET', body, expectedStatus) => {
     const res = await fetch(`http://127.0.0.1:${server.address().port}/api${where}`, { method, headers: { 'content-type': 'application/json', 'x-agent-tavern': '1' }, body: body ? JSON.stringify(body) : undefined })
+    if (expectedStatus) assert.equal(res.status, expectedStatus)
     return res.json()
   }
 }
@@ -41,11 +42,21 @@ test('a chat keeps its own 思考, and the models list says what each follows by
   const made = await call('/cards/import', 'POST', { filename: 'c.json', data: Buffer.from(JSON.stringify(card)).toString('base64') })
   const chat = await call('/chats', 'POST', { cardId: made.card?.id ?? made.id })
   assert.equal(chat.thinking, null, 'a new chat follows')
+  assert.deepEqual(of(local.id + '/m1').reasoningEfforts, [])
+  await call('/chats/' + chat.id, 'PUT', { thinking: 'xhigh' }, 400)
+  assert.equal((await call('/chats/' + chat.id)).thinking, null, 'unknown effort support leaves the chat alone')
+  const supported = await call('/providers', 'POST', { name: '百炼', api: 'openai-completions', baseURL: 'https://dashscope.aliyuncs.com/compatible-mode/v1', apiKey: 'x', models: ['qwen4-max'] })
+  const model = supported.id + '/qwen4-max'
+  const picked = (await call('/models')).choices.find(choice => choice.id === model)
+  assert.deepEqual(picked.reasoningEfforts, ['off', 'low', 'high', 'xhigh'])
+  assert.equal((await call('/chats/' + chat.id, 'PUT', { model })).model, model)
   assert.equal((await call(`/chats/${chat.id}`, 'PUT', { thinking: 'xhigh' })).thinking, 'xhigh')
   assert.equal((await call(`/chats/${chat.id}`)).thinking, 'xhigh')
   assert.equal((await call(`/chats/${chat.id}`, 'PUT', { title: '改名' })).thinking, 'xhigh', 'other changes leave it')
   assert.equal((await call(`/chats/${chat.id}`, 'PUT', { thinking: 'off' })).thinking, 'off')
-  assert.equal((await call(`/chats/${chat.id}`, 'PUT', { thinking: 'loud' })).thinking, null, 'nothing it knows: back to following')
+  await call('/chats/' + chat.id, 'PUT', { thinking: 'loud' }, 400)
+  assert.equal((await call('/chats/' + chat.id)).thinking, 'off', 'an invalid level cannot erase a valid choice')
+  assert.equal((await call('/chats/' + chat.id, 'PUT', { thinking: null })).thinking, null, 'explicitly follow model settings')
   const settings = await call('/settings')
   assert.deepEqual([settings.thinking, settings.effort], ['adaptive', 'high'], 'the settings untouched')
 })
