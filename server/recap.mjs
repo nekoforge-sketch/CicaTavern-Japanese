@@ -36,6 +36,16 @@ ${note ? `${note}\n` : ''}只输出存档本身，放在 <剧情存档> 和 </�
   return extra ? `${text.replace(/只输出存档本身，(放在 <剧情存档> 和 <\/剧情存档> 之间。)$/, '先写存档，$1')}\n\n${extra}` : text
 }
 
+// Standalone character conversations use the direct transport, but have no assistant task list.
+export function actorSummaryInstruction(note, extra) {
+  return [
+    '【这条是整理对话的请求】请在 <剧情存档> 和 </剧情存档> 之间简要写下这段对话，供原人物下次接着聊。',
+    '保留双方身份、称呼、当前场景、仍有效的约定和没说完的话。区分实际知情人，已经更正的事以最新说法为准。不要续写对白。',
+    note,
+    extra,
+  ].filter(Boolean).join('\n\n')
+}
+
 /** The same for 直连对话: a conversation to carry on, not a story. The tags are the ones the archive is read by. */
 export const directSummaryInstruction = (note = '') => `【这一条是系统请求，不要回答之前的问题】
 这段对话要换到新的上下文里继续，之前的记录会被这份摘要代替。请写一份摘要，包括：

@@ -9,7 +9,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { originalMaterials } from './original-materials.mjs'
 import { currentStoryBricks } from './scene-response.mjs'
 import { replyPaceRule } from './reply-pace.mjs'
-import { branchExperiences, readTurnMemory, resolveActorFocus, storyOutput, stripTurnInstruction, turnInstruction, viewpointPath } from './turn-memory.mjs'
+import { branchExperiences, dialogueHistory, readTurnMemory, resolveActorFocus, storyOutput, stripTurnInstruction, turnInstruction, viewpointPath } from './turn-memory.mjs'
 import { extractedVoiceCue, voiceCueInstruction, withoutVoiceCue } from '../web/shared/voice-narration.js'
 import { activePath, booksForCard, chatPicks, childrenOf, compactBlock, departedCharactersOnPath, editMessage as editChatMessage, forgetDeleted, mountedInitWrites, participatingActorIds, pathTo, pendingTransitionsOnPath, playerOf, playerPersonaFor, presetFor, scriptsOf, selectNode } from './chats.mjs'
 import { hasPrefixRules, renderPresetTailParts } from './presets.mjs'
@@ -53,7 +53,7 @@ import { originalAt, originalRelationshipAt, originalReferenceAllowed, originalS
 import { originalEntryVisibility, originalHistoryPolicy, originalHistoryVisibility } from './original-visibility.mjs'
 import { authoredOriginalEntryAllowed, originalForgeActor } from './original-forge.mjs'
 import { completeWhole, goesRound, joinContinued, joinedStream } from './whole.mjs'
-import { directSummaryInstruction, extractSummary, keptArchive, looksLikeArchive, MIN_TURNS, recapBlock, recentExchanges, storyPath, storyTurns, summaryInstruction, turnsSinceCompaction, withoutHidden } from './recap.mjs'
+import { actorSummaryInstruction, directSummaryInstruction, extractSummary, keptArchive, looksLikeArchive, MIN_TURNS, recapBlock, recentExchanges, storyPath, storyTurns, summaryInstruction, turnsSinceCompaction, withoutHidden } from './recap.mjs'
 import { contextUsed, limitFromError, thresholdFor, toolNote, windowOf, withToolNote } from './context.mjs'
 import { promptParts } from './prompt-parts.mjs'
 
@@ -360,6 +360,8 @@ function compactionRecap(node, story, names, scripts, chat) {
 const ownPreset = chat => !chat.presetId || isBuiltinPreset(chat.presetId)
 
 // 应用帮助 (直连对话): on unless the chat turned it off.
+const actorDialogue = chat => chat.cardId === DIRECT_CARD && chat.isActorChat === true
+const tracksExperiences = chat => chat.cardId !== DIRECT_CARD || actorDialogue(chat)
 const helpOn = chat => chat.cardId === DIRECT_CARD && chat.appHelp !== false
 
 /**
@@ -403,16 +405,16 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
    * latest compaction on `path` folded away, and once until the next one: the message carrying an
    * entry stays in the context.
    */
-  function listenerFor(path, input, roster, viewpoint, originalPlayer) {
-    const { focus, singleActor, records } = resolveActorFocus(path, { input, roster, viewpoint, originalPlayer })
+  function listenerFor(path, input, roster, viewpoint, originalPlayer, dialogue = false) {
+    const { focus, singleActor, records } = resolveActorFocus(path, { input, roster, viewpoint, originalPlayer, dialogue })
     return { roster, focusActors: focus, singleActor, experiences: records }
   }
 
-  function recallFor(path, input, settings, newSession, names = null, { roster = [], viewpoint = '', originalPlayer = '' } = {}) {
+  function recallFor(path, input, settings, newSession, names = null, { roster = [], viewpoint = '', originalPlayer = '', scanPath = path, dialogue = false } = {}) {
     const compacted = path.findLast(node => node.compaction)
     const snapshot = compacted ? memoryOf(path) : null
     if (!snapshot) return []
-    const seen = withoutHidden(storyPath(path))
+    const seen = withoutHidden(storyPath(scanPath))
     return recallEntries(snapshot, {
       path,
       compactedTurns: Number(compacted.compaction.turns) || 0,
@@ -420,7 +422,7 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
       scanText: scanWindow(seen, settings.scanDepth, input),
       focusText: `${input}\n${seen.at(-1)?.text ?? ''}`,
       budget: settings.memory.budget,
-      ...listenerFor(path, input, roster, viewpoint, originalPlayer),
+      ...listenerFor(path, input, roster, viewpoint, originalPlayer, dialogue),
     })
   }
 
@@ -450,15 +452,31 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
   }
 
   async function directPrompt(chat, parent, input, files) {
-    const path = pathTo(chat, parent.id)
+    const branch = pathTo(chat, parent.id)
+    const actors = actorDialogue(chat) ? await store.actors.getMany(participatingActorIds(chat)) : null
+    const roster = actors?.map(({ name, aliases }) => ({ name, aliases }))
+    const path = actors ? dialogueHistory(branch, { input, roster }) : branch
     const start = Math.max(0, path.findLastIndex(node => node.compaction))
     const newSession = Boolean(path[start].compaction) && !withoutHidden(path.slice(start + 1)).some(node => node.role === 'user')
     const recap = newSession ? compactionRecap(path[start], storyPath(path.slice(0, start + 1)), chat.names, [], chat) : ''
     // Sections a message since the last compaction carried are still in what the model reads.
     const given = new Set(path.slice(start + 1).flatMap(node => node.helpIds ?? []))
     const found = helpOn(chat) ? retrieve(await appHelp(), input, given) : { ids: [], text: '' }
+    const settings = await store.getSettings()
+    const dialogue = actors ? { castActors: actors, roster } : {}
+    if (actors && settings.memory?.enabled) {
+      // Re-select for every speaker. These notes are sent once and never cached in a user message.
+      // Match entries to the original evidence even if this speaker cannot see
+      // the verbatim exchange (one turn can include both shared and private facts).
+      const recalled = recallFor(branch, input, settings, true, chat.names, { roster, scanPath: path, dialogue: true })
+      dialogue.recalled = recalled.map(entry => entry.id)
+      dialogue.recalledTitles = recalled.map(entry => entry.title)
+      const earlier = recalled.length ? '\n<往事>\n' + replaceMacros(memoryText(recalled), chat.names) + '\n</往事>' : ''
+      dialogue.turnNotes = earlier + turnInstruction({ path: branch, input, roster, memory: true, dialogue: true })
+    }
     return {
-      settings: await store.getSettings(),
+      ...dialogue,
+      settings,
       prompt: [recap, referenceBlock(files), found.text, input].filter(Boolean).join('\n\n'),
       input,
       injected: [],
@@ -998,7 +1016,8 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
     const [card, preset, globalScripts, regexSets] = await Promise.all([store.getCard(chat.cardId).catch(() => null), presetFor(store, chat.presetId), store.getRegex(), store.getRegexSets()])
     const scripts = scriptsOf(card, preset, globalScripts, regexSets, chat.regexChanges)
     const macros = text => replaceMacros(text, chat.names)
-    const path = narratorPath(pathTo(chat, parent.id), viewpoint, chat.names.user)
+    const branch = narratorPath(pathTo(chat, parent.id), viewpoint, chat.names.user)
+    const path = actorDialogue(chat) && replay ? dialogueHistory(branch, replay) : branch
     let start = 0
     path.forEach((node, index) => {
       if (node.compaction) start = index
@@ -1019,7 +1038,7 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
     const memorySnapshot = path[start]?.compaction ? memoryOf(path) : null
     const memoryState = memorySnapshot && turns.some(node => node.role === 'user' && (node.recalled?.length || String(node.prompt ?? '').includes('<往事>')))
       ? recalledMemoryState(path, memorySnapshot, chat.names,
-        replay && listenerFor(path, replay.input, replay.roster, viewpoint, chat.names.user))
+        replay && listenerFor(path, replay.input, replay.roster, viewpoint, chat.names.user, actorDialogue(chat)))
       : null
     const messages = turns.map((node, index) => {
       if (node.role === 'user') {
@@ -1028,7 +1047,12 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
         if (viewpoint) return { role: 'user', content: node.text }
         // Stable guidance is part of the original cached prefix. Recalled facts and viewpoint
         // instructions apply only to the single turn for which they were selected.
-        const stored = node.prompt ?? node.text
+        let stored = node.prompt ?? node.text
+        // The first message after compression may carry the previous listener's recap.
+        // The opener below gets a fresh one using the current listener's visible path.
+        if (actorDialogue(chat) && replay && path[start]?.compaction && stored !== node.text && stored.startsWith('<前情提要>')) {
+          stored = stored.replace(/^<前情提要>[\s\S]*?<\/前情提要>\n\n/, '')
+        }
         let prompt = currentStoryBricks(stored.includes('<turn_memory>') ? stripTurnInstruction(stored) : stored, choiceRules)
         if (memoryState) prompt = cleanStaleMemoryBlock(prompt, node, memoryState)
         // A searched turn keeps its 联网 note while 联网 is on (the history stays as sent, the cache hits); with it
@@ -1108,7 +1132,9 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
    */
   async function summarizeInParts(target, chat, history, signal, carry = '', depth = 0, options = {}) {
     const { maxChars = Infinity, system = chat.systemPrompt, onPart = () => {}, extra = '', note = '' } = options
-    const instruction = { role: 'user', content: chat.cardId === DIRECT_CARD ? directSummaryInstruction(note) : summaryInstruction(chat.names, extra, note) }
+    const content = actorDialogue(chat) ? actorSummaryInstruction(note, extra)
+      : chat.cardId === DIRECT_CARD ? directSummaryInstruction(note) : summaryInstruction(chat.names, extra, note)
+    const instruction = { role: 'user', content }
     const lead = carry
       ? [
           { role: 'user', content: `<前情提要>\n下面是这段故事更早部分的剧情存档，之后是接着发生的原文。写存档时把这份前情一并写进去。\n<剧情存档>\n${carry}\n</剧情存档>\n</前情提要>` },
@@ -1309,7 +1335,7 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
       // Regenerating reuses the recorded prompt verbatim, so the fork's prefix
       // (and its worldbook injections) matches the original attempt exactly.
       const preparing = span('prompt')
-      const languageInstruction = userNode ? '' : learningLanguageInstruction((await learningPreferences?.load(chat.id))?.language)
+      const languageInstruction = userNode && !actorDialogue(chat) ? '' : learningLanguageInstruction((await learningPreferences?.load(chat.id))?.language)
       const parentPath = pathTo(chat, parent.id)
       const transitionScopePath = continued
         ? pathTo(chat, continued.id)
@@ -1318,7 +1344,7 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
             : parentPath)
       const branchPendingTransitions = pendingTransitionsOnPath(chat, transitionScopePath)
       const branchDeparted = departedCharactersOnPath(chat, parentPath)
-      let prepared = userNode && userNode.source !== 'native-realtime' && !versionedOriginal
+      let prepared = userNode && userNode.source !== 'native-realtime' && !versionedOriginal && !actorDialogue(chat)
         ? {
             settings: await store.getSettings(),
             prompt: withCastTransitionPrompt(userNode.prompt, {
@@ -1332,7 +1358,7 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
             ...(userNode.presetTail ? { presetTail: userNode.presetTail } : {}),
             ...(userNode.prefill ? { prefill: userNode.prefill } : {}),
           }
-        : await preparePrompt(chat, parent, text, { marks, outfits, rules, coc, files, startWrites, languageInstruction, originalState: turnOriginalState, originalMaterials: turnMaterials })
+        : await preparePrompt(chat, parent, text, { marks, outfits, rules, coc, files: userNode?.files ?? files, startWrites, languageInstruction, originalState: turnOriginalState, originalMaterials: turnMaterials })
       if (userNode && !versionedOriginal && chat.cardId !== DIRECT_CARD) {
         const card = await store.getCard(chat.cardId)
         prepared.roster = [...(card.media?.roster ?? []), ...await store.actors.getMany(participatingActorIds(chat))]
@@ -1425,7 +1451,7 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
         ;({ prepared, compacted, trimmed, fork, resumedInPlace } = before)
         run = before.options
       }
-      const actorHistory = await liveActorHistory(chat, parentPath, text, prepared, turnViewpoint)
+      const actorHistory = (prepared.turnNotes ?? '') + await liveActorHistory(chat, parentPath, text, prepared, turnViewpoint)
       emit({
         type: 'start',
         fork,
@@ -1458,7 +1484,7 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
         }
         shown += delta
         const story = smartVoice ? withoutVoiceCue(shown, true) : shown
-        const spoken = chat.cardId === DIRECT_CARD ? story : storyOutput(story, true)
+        const spoken = tracksExperiences(chat) ? storyOutput(story, true) : story
         const visible = relationship ? withoutOriginalReport(spoken, { streaming: true }) : spoken
         if (visible.length > visibleLength) emit({ type: 'delta', text: visible.slice(visibleLength) })
         visibleLength = visible.length
@@ -1807,9 +1833,9 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
       const cue = smartVoice ? extractedVoiceCue(outcome.reply) : undefined
       const reply = smartVoice ? withoutVoiceCue(outcome.reply, true).trimEnd() : outcome.reply
       const written = continued && !outcome.joined ? joinContinued(continued.text, reply) : reply
-      const spoken = chat.cardId === DIRECT_CARD ? written : storyOutput(written, Boolean(cut || outcome.api?.truncated))
+      const spoken = tracksExperiences(chat) ? storyOutput(written, Boolean(cut || outcome.api?.truncated)) : written
       const playable = relationship ? withoutOriginalReport(spoken).trimEnd() : spoken
-      if (relationship && !displayText(playable)) throw httpError(502, msg`模型没有返回正文`)
+      if ((relationship || actorDialogue(chat)) && !displayText(playable)) throw httpError(502, msg`模型没有返回正文`)
 
       // Re-read and saved with no other change to the chat in between (a picture drawn, the card's variables):
       // what came meanwhile stays.
@@ -2034,9 +2060,13 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
         }
         // A checkpoint belongs to the exact reply it summarized. A new sibling
         // inherits the common ancestors and can acquire its own checkpoint later.
-        if (prepared.settings.memory?.enabled && fresh.cardId !== DIRECT_CARD && !cut && !gate && !coCReply?.check && !outcome.api?.truncated) {
+        if (prepared.settings.memory?.enabled && tracksExperiences(fresh) && !cut && !gate && !coCReply?.check && !outcome.api?.truncated) {
           const scope = versionedOriginal ? parentPath.filter(n => originalHistoryVisibility(turnOriginalState, n, { relationship: originalRelationshipAt(fresh, turnOriginalState), contextKey: turnContextKey }).allowed) : narratorPath(parentPath, turnViewpoint, fresh.names.user)
-          const experiences = readTurnMemory(written, { viewpoint: turnViewpoint, input: userNode.text, prose: visibleStoryText(node.display), roster: prepared.roster, previous: branchExperiences(scope), priorScene: visibleStoryText(scope.at(-1)?.display).slice(-600) })
+          const experiences = readTurnMemory(written, {
+            viewpoint: turnViewpoint, input: userNode.text, prose: visibleStoryText(node.display), roster: prepared.roster,
+            previous: branchExperiences(scope), priorScene: visibleStoryText(scope.at(-1)?.display).slice(-600),
+            dialogue: actorDialogue(fresh),
+          })
           if (experiences.length) node.experiences = experiences
         }
         // Reuse only an identical leaf's plain archive. Changed passages and snapshots
@@ -3061,7 +3091,7 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
     const api = isProviderRef(modelFor(chat, prepared.settings))
     const inPlace = subscription?.inPlace(chat, parent) ?? false
     if (prepared.shouldCompact && (api || inPlace)) prepared = await preparePrompt(chat, parent, String(input ?? ''), { forceFull: true, marks, outfits, rules, coc })
-    prepared.prompt += await liveActorHistory(chat, pathTo(chat, parent.id), input, prepared, rules?.heroes?.now)
+    prepared.prompt += (prepared.turnNotes ?? '') + await liveActorHistory(chat, pathTo(chat, parent.id), input, prepared, rules?.heroes?.now)
     // The 预填 goes on its own, as the reply's start: shown after the message, said so.
     const shown = prepared.prefill ? `${prepared.prompt}\n\n${msg`【预填：作为模型回复的开头发送；模型不接受时附在这条消息后面】`}\n${prepared.prefill}` : prepared.prompt
     return { prompt: blockSent(shown, await store.getBlockWords()), injected: prepared.injectedTitles, templateErrors: prepared.templateErrors }

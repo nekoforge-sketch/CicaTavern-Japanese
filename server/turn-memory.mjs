@@ -194,7 +194,7 @@ function reconcileExperiencesWithMemory(rows, path) {
       : { ...exp, note: match.text }
   })
 }
-const protocol = '在所有正文、选项和状态块之后，若本轮形成或改变了值得记住的约定、偏好、关系或事实，末尾另写 <turn_memory>[{"people":["实际知情人的姓名"],"basis":"亲历","kind":"约定","state":"持续","note":"谁和谁约好了什么、何时适用","quote":"本轮玩家或可见正文里连续的原话","keys":["中文和对白语言的主题词"],"replaces":""}]</turn_memory>。多人仅在确实共享同一信息时并列，私下所知、转述和推测分开写。basis 选亲历/转述/猜测；kind 选约定/偏好/关系/事实/线索；state 选持续/待办/当场/完成/取消。一次性的约定用待办；履行或改变旧事填给出的记录 ID。要求和已接受的约定分清。旁观者只知道自己实际听见或看见的部分；缺席者和仅被提到的人不列入。没有值得记的事就省略。'
+const protocol = '若本轮形成或改变了值得记住的约定、偏好、关系或事实，末尾另写 <turn_memory>[{"people":["实际知情人的姓名"],"basis":"亲历","kind":"约定","state":"持续","note":"谁和谁约好了什么、何时适用","quote":"本轮玩家或可见正文里连续的原话","keys":["中文和对白语言的主题词"],"replaces":""}]</turn_memory>。多人仅在确实共享同一信息时并列，私下所知、转述和推测分开写。basis 选亲历/转述/猜测；kind 选约定/偏好/关系/事实/线索；state 选持续/待办/当场/完成/取消。一次性的约定用待办；履行或改变旧事填给出的记录 ID。要求和已接受的约定分清。旁观者只知道自己实际听见或看见的部分；缺席者和仅被提到的人不列入。没有值得记的事就省略。'
 export const stripTurnInstruction = text => String(text ?? '').replace(/\n*<本轮互动>[\s\S]*?<\/本轮互动>/g, '')
 export function storyOutput(text, streaming = false) {
   const s = String(text ?? '')
@@ -227,11 +227,14 @@ function mentioned(index, text) {
   const s = norm(text)
   return uniq([...index].filter(([key, name]) => name && s.includes(key)).map(([,name]) => name))
 }
-export function readTurnMemory(raw, { input, prose, roster = [], previous = [], priorScene = '', viewpoint = '' }) {
+export function readTurnMemory(raw, { input, prose, roster = [], previous = [], priorScene = '', viewpoint = '', dialogue = false }) {
   const data = []
   const index = castIndex(roster)
   const direct = norm(input + '\n' + prose)
   const grounded = mentioned(index, input + '\n' + prose)
+  const prior = mentioned(index, priorScene)
+  // In a one-to-one chat the interlocutor need not repeat their name every turn.
+  const soleSpeaker = dialogue && roster.length === 1 ? index.get(norm(roster[0]?.name)) : ''
   const quotes = [norm(input), norm(prose)]
   for (const match of String(raw).matchAll(/<turn_memory>([\s\S]*?)<\/turn_memory>/gi)) {
     let rows
@@ -244,12 +247,11 @@ export function readTurnMemory(raw, { input, prose, roster = [], previous = [], 
       const q = norm(quote)
       if (!note || q.length < 3 || !quotes.some(s => s.includes(q))) continue
       const suggested = Array.isArray(row.people) ? row.people : []
-      const prior = mentioned(index, priorScene)
       const people = uniq(suggested.slice(0, 8).map(v => {
         const name = short(v, 48), key = norm(name)
         if (!key || (index.has(key) && !index.get(key))) return ''
         const canonical = index.get(key) ?? name
-        if (grounded.includes(canonical) || direct.includes(key)) return canonical
+        if (canonical === soleSpeaker || grounded.includes(canonical) || direct.includes(key)) return canonical
         // A reply to the one established speaker can use pronouns throughout.
         return !grounded.length && prior.length === 1 && prior[0] === canonical ? canonical : ''
       }))
@@ -325,8 +327,10 @@ export function castActorsIndex(roster = [], rows = []) {
 export function mentionedActors(index, text) {
   return mentioned(index, text)
 }
-function selectExperiences(rows, input, roster, last, currentTurn, { allowSingleCastFallback = false, fallbackInput = '', ongoingOnly = false, excludeSourceIds = null, limit = 12 } = {}) {
-  const { index, allActors, singleActor } = castActorsIndex(roster, rows)
+function selectExperiences(rows, input, roster, last, currentTurn, { allowSingleCastFallback = false, fallbackInput = '', ongoingOnly = false, excludeSourceIds = null, limit = 12, dialogue = false } = {}) {
+  // Former members remain valid witnesses to the past, never the current speaker.
+  const { index, allActors } = castActorsIndex(roster, dialogue ? [] : rows)
+  const singleActor = allActors.length <= 1 && (!dialogue || rows.every(r => r.people.every(p => allActors.includes(p))))
   const explicit = mentioned(index, input)
   const ambiguous = !explicit.length && [...index].some(([key, name]) => !name && norm(input).includes(key))
   const speaker = [...last.matchAll(/【([^【】|｜]{1,48})[|｜][^】]*】/gu)].at(-1)?.[1]
@@ -370,30 +374,66 @@ function selectExperiences(rows, input, roster, last, currentTurn, { allowSingle
 }
 
 /** Shared experience selection used by both text turns and realtime voice reconnects. */
-export function selectBranchExperiences(path, { input = '', fallbackInput = '', roster = [], viewpoint = '', originalPlayer = '', allowSingleCastFallback = false, ongoingOnly = false, excludeSourceIds = null, limit = 12 } = {}) {
+export function selectBranchExperiences(path, { input = '', fallbackInput = '', roster = [], viewpoint = '', originalPlayer = '', allowSingleCastFallback = false, ongoingOnly = false, excludeSourceIds = null, limit = 12, dialogue = false } = {}) {
   const visible = viewpointPath(path, viewpoint, originalPlayer)
   const last = visibleStoryText(withoutHidden(visible).at(-1)?.display ?? '').slice(-600)
   const visibleIds = viewpoint ? new Set(visible.map(n => n.id)) : null
   const rawRecords = branchExperiences(path).filter(r => !visibleIds || visibleIds.has(r.sourceId) || r.people.some(name => norm(name) === norm(viewpoint)))
   const records = limit === 0 ? rawRecords : reconcileExperiencesWithMemory(rawRecords, visible)
-  const selection = selectExperiences(records, input, roster, last, storyTurns(visible), { allowSingleCastFallback, fallbackInput, ongoingOnly, excludeSourceIds, limit })
+  const selection = selectExperiences(records, input, roster, last, storyTurns(visible), { allowSingleCastFallback, fallbackInput, ongoingOnly, excludeSourceIds, limit, dialogue })
   // Resolve other book entries against original evidence, never the text of an applied correction.
   return { ...selection, records: rawRecords }
 }
 
 /** Resolve active cast focus and branch experiences with the exact same rules as turnInstruction. */
-export function resolveActorFocus(path, { input = '', fallbackInput = '', roster = [], viewpoint = '', originalPlayer = '', allowSingleCastFallback = true } = {}) {
-  return selectBranchExperiences(path, { input, fallbackInput, roster, viewpoint, originalPlayer, allowSingleCastFallback, limit: 0 })
+export function resolveActorFocus(path, { input = '', fallbackInput = '', roster = [], viewpoint = '', originalPlayer = '', allowSingleCastFallback = true, dialogue = false } = {}) {
+  return selectBranchExperiences(path, { input, fallbackInput, roster, viewpoint, originalPlayer, allowSingleCastFallback, dialogue, limit: 0 })
 }
 
-export function turnInstruction({path, input, roster = [], memory, pace = '', viewpoint = '', originalPlayer = ''}) {
+// A direct dialogue replays the actual chat, including the latest archive. Do not
+// reintroduce an aside excluded by the knower filter via those two other channels.
+export function dialogueHistory(path, { input, roster }) {
+  if (!path.some(node => node.experiences?.length)) return path
+  const { focus, records } = resolveActorFocus(path, { input, roster, dialogue: true })
+  const present = roster.map(actor => actor.name).filter(Boolean)
+  const audience = focus.length ? focus : present
+  const excluded = new Set()
+  const corrected = reconcileExperiencesWithMemory(records, path)
+  for (const [i, row] of records.entries()) {
+    // The book replaces a fact, but the original words can also occur in the
+    // archived summary and recent exchanges. Leave the saved conversation intact.
+    if (corrected[i].note !== row.note ||
+        (row.people.length && (!audience.length || audience.some(name => !row.people.includes(name))))) {
+      excluded.add(row.sourceId)
+    }
+  }
+  if (!excluded.size) return path
+  let mixed = false
+  return path.map(node => {
+    const omit = excluded.has(node.id)
+    mixed ||= omit
+    // A single unstructured summary cannot be reliably divided by speaker.
+    // Keep the checkpoint and its scoped memory book, but use visible recent lines instead.
+    const obscure = mixed && node.compaction
+    if (!omit && !obscure) return node
+    return {
+      ...node,
+      ...(omit ? { hidden: true } : {}),
+      ...(obscure ? { compaction: { ...node.compaction, summary: '' } } : {}),
+    }
+  })
+}
+
+export function turnInstruction({ path, input, roster = [], memory, pace = '', viewpoint = '', originalPlayer = '', dialogue = false }) {
   const found = memory
-    ? selectBranchExperiences(path, { input, roster, viewpoint, originalPlayer, allowSingleCastFallback: true }).items
+    ? selectBranchExperiences(path, { input, roster, viewpoint, originalPlayer, dialogue, allowSingleCastFallback: true }).items
     : []
-  const parts = [sceneRule, '人物可有自己的态度、主动性和界限。没人目睹、听说或被告知的事，只供作者把握连续性。', pace]
+  const parts = dialogue
+    ? ['保持当前人物的口吻和聊天形式。只按各自亲历或被告知的内容回应，不替其他人回忆。']
+    : [sceneRule, '人物可有自己的态度、主动性和界限。没人目睹、听说或被告知的事，只供作者把握连续性。', pace]
   if (viewpoint) parts.push('本轮玩家扮演「' + viewpoint + '」，请从这位主角亲历或被告知的内容承接。不同主角的私下交谈只归其实际知情人。')
   if (found.length) parts.push('相关人物在这条分支的经历。结合本轮语义自然使用，与当前闲聊无关的旧约定不要硬翻出来或强行转题，只让列出的知情人使用所知内容。', JSON.stringify(found.map(({id, people, kind, state, basis, note}) => ({id, people, kind, state, basis, note}))))
-  if (memory) parts.push(protocol)
+  if (memory) parts.push((dialogue ? '在回复正文之后，' : '在所有正文、选项和状态块之后，') + protocol)
   return '\n<本轮互动>\n' + parts.filter(Boolean).join('\n') + '\n</本轮互动>'
 }
 

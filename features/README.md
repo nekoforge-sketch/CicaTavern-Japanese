@@ -18,6 +18,7 @@
 | 12 | **Story continuity across versions** | `server/memory.mjs`, `server/turn-memory.mjs`, `server/voice/realtime-context.mjs`, `server/original-visibility.mjs` | test/memory-branch-recall.test.mjs, test/fusion-continuity.test.mjs | Reopen a synthetic R2 branch after a save, check hidden sources and actor scope |
 | 13 | **3.1.0 art styles, saved outfits and portable settings** | server/art-styles.mjs, server/scenes.mjs, server/card-pack.mjs, server/sync/items.mjs | test/art-styles.test.mjs, test/fusion-continuity.test.mjs | File ownership, backup and device-local settings checks |
 | 14 | **Actor settlement scope and replay protection** | `web/actors.js`, `server/http.mjs`, `server/actors.mjs`, `server/actor-history.mjs`, `server/engine.mjs`, `server/forge/prompts.mjs` | `test/actor-settlement-scope.test.mjs` | Confirm once, reject stale previews, replay each branch and player, check sharing and locks |
+| 15 | **Actor chat memory across turns** | `server/engine.mjs`, `server/turn-memory.mjs`, `server/recap.mjs` | `test/actor-chat-memory.test.mjs`, `test/actor-memory-fixture.mjs` | Inspect complete requests before and after compression, speaker changes, reload and regeneration |
 
 ## Maintenance Rule
 Whenever you add a user-facing feature or rename a core module, update this table in the same commit so agents never guess entry points or verification targets.
